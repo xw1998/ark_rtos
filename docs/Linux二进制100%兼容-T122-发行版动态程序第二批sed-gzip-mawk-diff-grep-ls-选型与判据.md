@@ -174,20 +174,124 @@ loong64 包原件，不重编译、不改字节），把它们的动态依赖库
 
 ### 4.1 实现改动
 
-（读数后回填）
+- **本批不改生产代码与测试**：4 个 boot 的全部正向命令 `[lxstat]` 均 `enosys=0`、`efault=0`，实跑未暴露新的
+  syscall 缺口；`kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` 与 `tools/` 下
+  任何入库脚本均未改动（§2.6 为条件项，未触发；局部回归仍照跑，读数见 §4.4）。
+- **镜像**：按 T119 同一组 `EXTRA_CFLAGS` 重建 QEMU LA64 动态档镜像（`ARKRTOS_ELF_INTERP_ROOT = "/mnt/ram"`、
+  `WIN_VA = 0x120000000`、`ARKRTOS_USE_DYNLOAD=1`、`ARKRTOS_LINUX_ABI_SYSSTAT=1`、`ARKRTOS_USE_PAGING_FILEMAP=1`、
+  `ARKRTOS_USE_PAGING_DEMAND=1`、`ARKRTOS_QEMU_APP_SIZE=0x800000u`、`ARKRTOS_USE_LINUX_SCHED=1`），构建日志
+  `EXIT=0`、0 warning，镜像 4 914 720 B。
+- **过程（临时目录，不入库）**：宿主上传用 `tools/realbin_run.py` 的临时副本（只在临时目录加了 `send_raw`
+  15 s 超时与 `PRE:`/`PUT-BEGIN:`/`PUT-END:`/`CMD:` 进度行，便于观察 4 MB 卷上逐块 `fs put` 的进度；仓库内
+  `tools/realbin_run.py` 未改）。4 个 boot 每次启动重新格式化卷，各自只上传自己的闭包（见 §1.1）；每个 boot
+  都以 `ls /mnt/ram`、`rm /mnt/ram/cap.bin`、`mkdir /mnt/ram/lib64` 三条 `--pre` 开场。
 
 ### 4.2 样本、签名副本与夹具 sha256
 
-（读数后回填）
+| 文件 | 原件大小 | 原件 sha256（与 §1.1 冻结表一致） | 签名副本大小 | 签名副本 sha256 |
+|---|---|---|---|---|
+| `ld-linux-loongarch-lp64d.so.1` | 201 280 | `e8ce26a0eaecb95a05a402193654b0d0252857bc223e050bb2809682bc602b66` | 201 312 | `bf2e663f4455e73d734bd43befe1964ccd4bc6fd942ab4fee484abfd92f87762` |
+| `libc.so.6` | 1 853 352 | `69ee41612864715f5049b95b023c4432099d58ce9592f8082da1bbc3ca79e759` | 1 853 384 | `03f8374450b12cd52875c152d4979379c1ceb48c2accca2a3a1cc40eb533a2e2` |
+| `libm.so.6` | 788 344 | `62b896e0f0149d12cdb0513cb6aff93c204ad71f40d772da81f0786380742571` | 788 376 | `d63f2245e3a9ed7d3cc07938df6deb6e5f659c0f06c0a6e6476c0b5c9d1d06a4` |
+| `sed` | 199 888 | `219143db7e2f7c8fd7a8642ffe71d47d3428ae612af11bef34c3e53449f4e0f9` | 199 920 | `bf42570a8f3748768340786e18b82f49d23c76e94f860496417f31cf471940e6` |
+| `gzip` | 133 952 | `8e53b74258b3f2f2a74f52efcdbd43c22f72834c6bbecd41c11cbe50ba7ecbc5` | 133 984 | `f1017d1999f05ea196ea50b279d705853cff93e77240060c20b4a221bdf943ed` |
+| `mawk` | 199 096 | `512639fa169862136820848eb730b7d47971c2c518773687f7c2dbc2450276a1` | 199 128 | `067240fa11343fec11aa3e88e30dc281c5cb5414212d131a496ffa0488f64ff7` |
+| `diff` | 199 944 | `144fc9c5dfc2613ec8670e69db00fd1f0c43f2de46f5f551855818d7b5ffc93b` | 199 976 | `7502b473df20d8d725ad9f5b869016c1213c1fd0c1f2cd2614415292aafb5d56` |
+| `grep` | 264 344 | `16d9c1e865e0752a6db365c1943c3e9eaef3e2a2fc84b747f995db525ec99fb9` | 264 376 | `482b355e0de13b9dbba6ddfb2b771ad17ecbf97980b51019afa44f39a28648e3` |
+| `ls` | 199 424 | `49d4d6fd19544b4059246f5bb1b949384322320b4991853db429d359dcc147d5` | 199 456 | `3b97a6fa07dedb2058131bf0f2165f6fe248091cd687f8d2dd7fd78454aed655` |
+| `libselinux.so.1` | 264 264 | `898ca3f949353ae65232dda9c9f6df97d1fb0e996f60c31d4be23dc9f480fb77` | 264 296 | `690ebb4decb22e83dbdaded16470b3bcb6a52f0e787ce91078dbb7edaafdc9ce` |
+| `libacl.so.1` | 67 296 | `7e611edd0838ea927f817c74bc732f3eed8a1341b6f391d51620640b76403af7` | 67 328 | `6c800b7dad44c85c35fef78641f041c6e2c932f3a23bf701c49fd015cdc04fe0` |
+| `libcap.so.2` | 67 640 | `60138cb3763b9d8ebbbfc6d6c4da3c129e797e3e6f0e074775c9510fa90b4301` | 67 672 | `04fe7a686bc90ffb6ae3c327612893853bbd5f88daf4acbfaec91014516ddaf8` |
+| `libpcre2-8.so.0` | 788 960 | `9ccedd73c1df5f8edead9782830ef1bd7b1c3557ede65fc0efe09f8694434b91` | 788 992 | `1da866fb0b5a321780be4226fee6c27a96ba3f7e94d09c842e5615b4eeb04f51` |
+
+副本与原件只差尾部 32 B 签名（大小均 +32）。夹具（宿主生成，放进卷根）：
+
+| 夹具 | 大小 | sha256 |
+|---|---|---|
+| `lines.txt`（`banana`/`apple`/`cherry`） | 20 | `64112a2c204881f4aac7da9ffd84a2b0412a193ae9b3773cbab04ff947d2b92c` |
+| `lines2.txt`（`banana`/`APPLE`/`cherry`） | 20 | `845c62fb09b40f5922018692a3f59a055c24890b9989596acb06418b631da7f2` |
+| `awk1.awk`（`{ print NR, $1 }`） | 17 | `a4c7842704bf197674782296e93895050f1d9ba9d089c92c457cc3d297e85ecc` |
+| `hello.txt.gz` | 37 | `2b8ea66c6eec2dd56922a2ec7d4080599c1b0672d13c66ec4dfbcf2790cc8556` |
+| `hello.txt`（卷上预置，未改） | 17 | `c045930cb41c95b02754dcee03b4816855998987e6fa60a64677d87998d9f676` |
 
 ### 4.3 QEMU 实跑读数（L2，2026-12-26）
 
-（读数后回填）
+4 个 boot（A/B/C/D）各自一次启动、一次串口会话，逐条命令间隔 `--wait 8` 秒。下表「输出」只摘判据关心的行；
+`[lxstat]` 是该命令后立即发 `lxstat` 的读数。
+
+| # | 命令 | 输出 | 退出码 | `[lxstat]` |
+|---|---|---|---|---|
+| A1 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/gzip -dc /mnt/ram/hello.txt.gz` | `ark la64 vfs ok` | 0 | `handled=31 enosys=0 efault=0 other=1 mprotect=4` |
+| A2 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/mawk -f /mnt/ram/awk1.awk /mnt/ram/lines.txt` | `1 banana` / `2 apple` / `3 cherry` | 0 | `handled=49 enosys=0 efault=0 other=5 mprotect=6` |
+| A3 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/diff /mnt/ram/lines.txt /mnt/ram/lines2.txt` | `2c2` / `< apple` / `---` / `> APPLE` | 1 | `handled=53 enosys=0 efault=0 other=15 mprotect=4` |
+| A4 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/diff /mnt/ram/lines.txt /mnt/ram/lines.txt` | 无输出 | 0 | `handled=44 enosys=0 efault=0 other=14 mprotect=4` |
+| A5 | `exec /mnt/ram/gzip -dc /mnt/ram/hello.txt.gz`（无 `LD_LIBRARY_PATH`） | `error while loading shared libraries: libc.so.6: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| B1 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/sed -n 2p /mnt/ram/lines.txt` | `apple` | 0 | `handled=67 enosys=0 efault=0 other=4 mprotect=10` |
+| B2 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/sed s/banana/BANANA/ /mnt/ram/lines.txt` | `BANANA` / `apple` / `cherry` | 0 | `handled=67 enosys=0 efault=0 other=4 mprotect=10` |
+| B3 | `exec /mnt/ram/sed -n 2p /mnt/ram/lines.txt`（无 `LD_LIBRARY_PATH`） | `error while loading shared libraries: libacl.so.1: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| B4 | `rm /mnt/ram/libc.so.6` 后再跑 B1 | `error while loading shared libraries: libc.so.6: cannot open shared object file: No such file or directory` | 127 | `handled=24 enosys=0 efault=0 other=11 mprotect=2` |
+| C1 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/grep -n apple /mnt/ram/lines.txt` | `2:apple` | 0 | `handled=58 enosys=0 efault=0 other=16 mprotect=6` |
+| C2 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/grep -c a /mnt/ram/lines.txt` | `2` | 0 | `handled=58 enosys=0 efault=0 other=16 mprotect=6` |
+| C3 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/grep zzz /mnt/ram/lines.txt` | 无输出 | 1 | `handled=56 enosys=0 efault=0 other=15 mprotect=6` |
+| C4 | `exec /mnt/ram/grep -n apple /mnt/ram/lines.txt`（无 `LD_LIBRARY_PATH`） | `error while loading shared libraries: libpcre2-8.so.0: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| D1 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/ls /mnt/ram/hello.txt` | `/mnt/ram/hello.txt` | 0 | `handled=65 enosys=0 efault=0 other=11 mprotect=10` |
+| D2 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/ls /mnt/ram` | 24 行（含 `hello.txt`、`libc.so.6`、`ls`、`lines.txt`、`libselinux.so.1`、`libcap.so.2`、`libpcre2-8.so.0`、`lib64`，其余为卷上预置 blob），无 `cannot access` 之类错误行 | 0 | `handled=69 enosys=0 efault=0 other=11 mprotect=10` |
+| D3 | `exec /mnt/ram/ls /mnt/ram/hello.txt`（无 `LD_LIBRARY_PATH`） | `error while loading shared libraries: libselinux.so.1: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+
+- **§2.1–2.5 逐条**：Boot A 4 条正向（A1–A4）输出、退出码（0/0/1/0）、`enosys=0`、`efault=0`、`handled` = 31 / 49 /
+  53 / 44 均 ≥10 ✅；Boot B B1/B2 输出 `apple` 与 `BANANA`/`apple`/`cherry`、退出码 0、`handled` 67 ≥10 ✅，B4
+  `rm libc.so.6` 后 127 ✅；Boot C C1 `2:apple`、C2 `2`、C3 无输出且退出码 1、`handled` 58 / 58 / 56 ≥10 ✅；
+  Boot D D1 `/mnt/ram/hello.txt`、D2 退出码 0 且列名齐全、无错误行、`handled` 65 / 69 ≥10 ✅；通用反假绿 5 条
+  （A5/B3/C4/D3 各去掉 `LD_LIBRARY_PATH`，B4 删 `libc.so.6`）全部 127、无挂死 ✅。
+- **实测口径说明（B3）**：`ARKRTOS_ELF_INTERP_ROOT = "/mnt/ram"` 时 `ld.so` 仍能从卷根找到 `libc.so.6`，所以
+  `sed` 无 `LD_LIBRARY_PATH` 时先报缺的是 `libacl.so.1`（不是 `libc.so.6`）；`ls` 同理先报缺 `libselinux.so.1`，
+  `grep` 先报缺 `libpcre2-8.so.0`，只有 `gzip`（只依赖 libc）报缺 `libc.so.6`。判据只要求「退出码 127」，按实测登记。
+- **直方图（正向命令，按 `lxstat` 显示名；`statx(291)`、`mincore(232)`、`prctl(167)`、`sigaltstack(132)`、
+  `statfs(43)` 在 `g_lxstat_names[]` 中无名字，显示为 `?`）**：
+  - A1 gzip：`brk×3 faccessat×1 openat×3 read×3 statx(291)×2 mmap×5 munmap×1 mprotect×4 close×3 set_tid_address
+    set_robust_list rseq prlimit64 getrandom write exit_group`。
+  - A2 mawk：`brk×3 faccessat×1 openat×4 read×6 statx×4 mmap×9 munmap×4 mprotect×6 close×6 set_tid_address
+    set_robust_list rseq prlimit64 getrandom clock_gettime×1 ioctl×3`。
+  - A3 diff（有差异）：`brk×3 faccessat×1 openat×4 read×5 statx×4 mmap×5 munmap×1 mprotect×4 close×4
+    set_tid_address set_robust_list rseq prlimit64 getrandom mincore(232)×23 sigaltstack(132)×1`。
+  - A4 diff（同文件）：`brk×3 faccessat×1 openat×3 read×1 statx×2 mmap×5 munmap×1 mprotect×4 close×3
+    set_tid_address set_robust_list rseq prlimit64 getrandom mincore×23 sigaltstack×1`。
+  - B1/B2 sed：`brk×3 faccessat×3 openat×5 read×6 statx×6 mmap×16 munmap×7 mprotect×10 close×6 set_tid_address
+    set_robust_list rseq prlimit64 getrandom statfs(43)×1 ioctl×1`。
+  - C1/C2 grep：`brk×3 faccessat×1 openat×4 read×4 statx×6 mmap×8 munmap×3 mprotect×6 close×5 set_tid_address
+    set_robust_list rseq prlimit64 getrandom mincore×23 sigaltstack×1`；C3 grep（无匹配）少 1 条 `statx`（×5）。
+  - D1 ls（单文件）：`brk×3 faccessat×3 openat×4 read×4 statx×7 mmap×16 munmap×7 mprotect×10 close×6
+    set_tid_address set_robust_list rseq prlimit64 getrandom prctl(167)×6 statfs×1`；D2（目录）多 1 条 `openat`
+    与 1 条 `close`（各 ×5 / ×7）。
+- **负返回（正常探测失败，不是缺口）**：A1 `faccessat -2 ×1`；A2 `faccessat -2`、`clock_gettime -38`（见下）、
+  `ioctl -25 ×3`；A3/A4 `mincore -12 ×7 / ×8`（缓冲区探测超出映射窗口）与 `ioctl -25`；B1/B2 `faccessat -2 ×3`、
+  `ioctl -25 ×1`；C1/C2 `mincore -12 ×6`、`statx -2 ×1`、`ioctl -25 ×1`；C3 `mincore -12 ×7`、`statx -2 ×1`；
+  D1/D2 `prctl -22 ×4`（见下）、`faccessat -2 ×2`、`ioctl -25 ×2`；5 条反假绿（A5/B3/B4/C4/D3）都是
+  `openat -2 ×4` + `statx -2 ×4`（B4 另有 `openat -2` 的前缀失败）。
+- **两处如实登记（不在本批判据内，不改实现）**：① mawk 的 `clock_gettime(CLOCK_REALTIME=0)` 回 `-38`（`-ENOSYS`），
+  是既有约定（`lx_clock_gettime()`：本机无墙钟，不拿开机时长冒充墙钟），mawk 容错后输出正确；② `ls` 经 libcap 调
+  `prctl(PR_CAPBSET_READ=23, cap)` 探测 capability bounding set，本层 `lx_prctl()` 只认 comm/dumpable/no_new_privs
+  等少数 option，未知 option 按 Linux 同义回 `-EINVAL`（`-22`），`ls` 正常继续。
+- **过程读数**：4 个 boot 各一次串口会话即通过，无重跑；单次上传 4 MB 卷上约 3.0–3.4 MB 逐块 `fs put`（256 B/块、
+  每块等 ACK）约 5–6 分钟，Boot A 结束时内核 tick≈370 000 ms。串口零 `FAIL`/`FATAL`。
 
 ### 4.4 局部验证读数
 
-（读数后回填）
+- 宿主局部档（32 位 mingw32，仅 `linuxabi`/`linuxabifork`/`linuxabifutex` 三档，未跑覆盖率门禁）：
+  `CASE linuxabi rc=0 checks=LINUX-ABI HOST OK 14558 checks, 0 failed nfail=0`、
+  `CASE linuxabifork rc=0 checks=LINUX-ABI HOST OK 17201 checks, 0 failed nfail=0`、
+  `CASE linuxabifutex rc=0 checks=LINUX-ABI HOST OK 15755 checks, 0 failed nfail=0`（本批未改源码与断言，读数与 T121 一致）。
+- 告警：`tools/warn_gate.py` `WARN-GATE OK`（322 个宿主可编 TU，十二条告警选项零告警）、`EXIT=0`。
+- 文档检查：回填后 `check_encoding_eol()`、`check_doc_index()` 均通过（局部检查，未跑全量 `ci_gate`）。
 
 ### 4.5 提交、工作区与未达成项
 
-（读数后回填）
+- **提交链**（均逐文件 `git add`、只推 `origin master`）：`b751be7`（T122 起批冻结：本判据 + `docs/README.md`/
+  `docs/README.en.md` 索引行）+ 回填提交（本 §4 + 已知限制 zh/en + 路线图 1 行 + 欠账盘点 blob 法）。**无独立实现提交**
+  （本批未改生产代码与测试，如实登记）。
+- **工作区**：回填提交只含上述 5 个文档文件；214 项历史未跟踪残留原样保留、不入提交、不删除。
+- **未达成项 / 边界**：① 只 QEMU L2 证据，不声称真机；② 4 MB 卷容量限制使本批分 4 个 boot、只覆盖 6 个程序，
+  `bash`、`lua5.4`、`tar`、`sqlite3` 等更大样本仍未跑（留待后续批次，需扩卷或换更大存储几何）；③ 本批实跑观测到
+  `prctl(PR_CAPBSET_READ)` 回 `-EINVAL`、`clock_gettime(CLOCK_REALTIME)` 回 `-ENOSYS` 两处，均不在本批判据内、
+  不影响样本输出，如实登记不改实现；④ 未跑全量 `ci_gate` 与 13 档覆盖率并集（待用户许可；并集沿用 T118：
+  24252/24647 = 98.3974%、未覆盖 395 行）。
