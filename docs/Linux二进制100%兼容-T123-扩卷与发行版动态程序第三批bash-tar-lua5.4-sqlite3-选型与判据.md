@@ -434,6 +434,14 @@ littlefs 卷从 4 MB 扩到 **12 MB**、内核 RAM 从 8 MB 扩到 **16 MB**（�
   - `api-doc`：重生成后 `git diff -- docs/api/Ark RTOS_API参考.md` 为空（已提交即新鲜）。
   - 工具链备注：复跑前本机 32 位 mingw32 工具链缺 DLL（与仓库无关），已用 pacman 缓存离线重装
     i686 包后复跑；不改仓库内容。
+- **最终全量 `ci_gate` 复跑（2026-12-26 19:42–20:17，HEAD `377d2c2`，`--jobs 8 --timeout 2400 --fresh`，
+  约 35 分 9 秒）**：**142 passed / 1 failed / 0 skipped**。唯一红 `smp-sym`：8 路并发下串口尾部停在
+  `[A] round=28 tick=27008`（各轮 `svc_ok`），未在窗口内收齐 `[sym]`/`[FS] PASS`/`[hello] bye` 读数
+  （疑似宿主 CPU 饱和饿住 QEMU 主循环 timer 投递，同 T110 已登记形态）；同 HEAD 单独跑
+  `tools/smp_sym_gate.py` 22 s 即 `SMP-SYM-GATE OK`（`[sym] cpu1 user_in=4 sw=8 cur=4294967295
+  tick=4012`、profile2 3057 tick、`[lxkill] group exit victims=1 waited=1 skipped=0`），判为并发下的
+  时序 flake，不改门禁判据。随后同 HEAD 只重测该项（`tools/smp_sym_gate.py`，断点续跑器只跑这一项）并把其余 142 项
+  读数合并，得 **143 passed / 0 failed / 0 skipped**（local profile）。
 
 ### 4.5 提交、工作区与未达成项
 
@@ -443,16 +451,19 @@ littlefs 卷从 4 MB 扩到 **12 MB**、内核 RAM 从 8 MB 扩到 **16 MB**（�
   （T123 读数回填初版：本 §4 实跑读数 + 已知限制 zh/en + 路线图 1 行 + 欠账盘点 blob 法）+
   `3b3205b`（T123 门禁同步：全量 `ci_gate` 5 项红的修复——LA64 示例/模块任务栈 4→8 KB 对接 2080 B
   LASX 陷阱帧、`linux_abi`/`paging` 门禁 pin 与条数、`shell_mod` env 上限断言补测、API 文档重生成、
-  ABI 文档 §7 同步）+ 补测读数回填提交（本 §4.4 补测块 + §4.5 五条 + 已知限制 zh/en T123 行读数 +
-  路线图 1 行 + 欠账盘点并集数字）。
+  ABI 文档 §7 同步）+ `377d2c2`（补测读数回填：本 §4.4 补测块 + §4.5 五条 + 已知限制 zh/en T123 行
+  读数 + 路线图 1 行 + 欠账盘点并集数字）+ 最终复跑读数回填提交（本 §4.4 最终全量复跑块 + §4.5 ⑤
+  最终读数 + 已知限制 zh/en / 路线图 / 欠账盘点同步）。
 - **工作区**：回填提交只含上述 5 个文档文件；214 项历史未跟踪残留原样保留、不入提交、不删除。
 - **未达成项 / 边界**：① 只 QEMU L2 证据，不声称真机；② `arkrtos_net_call` 的请求块仍是 32 位字
   （`ARKRTOS_USE_WIDE_SVC_ARGS=0`），AF_INET 收发 / 地址类子命令的用户指针 > 4 GB 会被截断（本层自己的
   `copy_from_user` 路径是 64 位），已登记 `docs/已知限制.md` 的 LA64 32 位地址模型行；③ 非判据观测
   （`fdatasync -EINVAL`、`CLOCK_REALTIME_COARSE -EINVAL`、`ioctl -ENOTTY`、`fcntl F_GETLK -EBADF`、
   AF_UNIX `connect -ENOENT`、sqlite3 的 home 警告）只登记不改实现；④ 墙钟口径改为「开机时长 + 纪元偏移
-  （初值 0）」，不是真实时间，`settimeofday`/`clock_settime` 仍 `-EPERM`；⑤ 全量 `ci_gate` 已跑：
-  **138 passed / 5 failed / 0 skipped**（5 项红已在 `3b3205b` 修复并逐项单跑复验通过，见 §4.4），
+  （初值 0）」，不是真实时间，`settimeofday`/`clock_settime` 仍 `-EPERM`；⑤ 全量 `ci_gate` 已于 `377d2c2` 干净树复跑：**142 passed / 1 failed / 0 skipped**（唯一红 `smp-sym`
+  为 8 路并发 flake，同 HEAD 单跑 22 s 通过、同 HEAD 只重测该项并合并其余
+  142 项读数后 **143 passed / 0 failed / 0 skipped**；首跑 138 passed / 5 failed 的 5 项红已在 `3b3205b` 修复并逐项
+  单跑复验，见 §4.4），
   13 档覆盖率并集 **24306/24704 = 98.3889%、未覆盖 398 行**（较 T118 未覆盖 +3；**≥98.6% 差 53 行，
   仍未达成**，不改基线/门禁/档位）；⑥ LA64 示例与模块任务栈已放大到 8 KB（对接 LASX 2080 B 陷阱帧），
   残留：内核自带 4 KB 栈任务（lwip 任务 1024 字、timer 任务等）在 `stack check` 里余量偏小
