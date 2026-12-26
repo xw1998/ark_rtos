@@ -518,9 +518,17 @@ def main():
             bad.append("M: elf.c 里没有 elf_slot_live（按空间记台账）")
         if "static int32 elf_copy_to_window(" not in elf:
             bad.append("M: elf.c 里没有 elf_copy_to_window（先读内核暂存再写窗口）")
-        body = _body(elf, "int32 arkrtos_elf_exec_space(")
+        # T119 起真正的实现体是 arkrtos_elf_exec_space_env（带 envn/envp）；
+        # arkrtos_elf_exec_space 只剩一个转调壳，pin 必须钉在实现体上，
+        # 同时加一条「壳不许长出第二套逻辑」的判据。
+        body = _body(elf, "int32 arkrtos_elf_exec_space_env(")
         if not body:
-            bad.append("M: elf.c 里没有 arkrtos_elf_exec_space 的定义")
+            bad.append("M: elf.c 里没有 arkrtos_elf_exec_space_env 的定义")
+        wrap = _body(elf, "int32 arkrtos_elf_exec_space(")
+        if not wrap:
+            bad.append("M: elf.c 里没有 arkrtos_elf_exec_space 的转调壳")
+        elif "return arkrtos_elf_exec_space_env(" not in wrap:
+            bad.append("M: exec_space 壳没有转调 exec_space_env（实现体已挪走）")
         else:
             if "arkrtos_paging_space_activate(space)" not in body:
                 bad.append("M: exec_space 装载前没有把窗口切到目标空间")
@@ -924,9 +932,10 @@ def main():
         w = _body(pg, "int32 arkrtos_paging_space_release(")
         if (not w) or ("arkrtos_port_paging_space_release(space)" not in w):
             bad.append("U: paging.c 的 space_release 没转发到 port")
-        eb = _body(elf, "int32 arkrtos_elf_exec_space(")
+        # T119 起实现体在 arkrtos_elf_exec_space_env（exec_space 是转调壳）。
+        eb = _body(elf, "int32 arkrtos_elf_exec_space_env(")
         if not eb:
-            bad.append("U: 找不到 arkrtos_elf_exec_space 的定义")
+            bad.append("U: 找不到 arkrtos_elf_exec_space_env 的定义")
         else:
             i_rel = eb.find("arkrtos_paging_space_release(space)")
             i_act = eb.find("arkrtos_paging_space_activate(space)")

@@ -60,7 +60,7 @@
 #define ARKRTOS_MOD_SLOT_SIZE       (16384u)    /* 每个模块最多多大 */
 #endif
 #ifndef ARKRTOS_MOD_TASK_STACK_WORDS
-#define ARKRTOS_MOD_TASK_STACK_WORDS (1024u)    /* 模块任务栈（字） */
+#define ARKRTOS_MOD_TASK_STACK_WORDS (2048u)    /* 模块任务栈（字）：8 KB，扣 2080 B 陷阱帧（T124） */
 #endif
 #ifndef ARKRTOS_MOD_TASK_PRIORITY
 #define ARKRTOS_MOD_TASK_PRIORITY   (12u)

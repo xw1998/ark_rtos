@@ -50,7 +50,7 @@
 - [kernelsrc/include/arkrtos_devid.h](#kernelsrcincludearkrtos_devidh)（9 项）
 - [kernelsrc/include/arkrtos_dt.h](#kernelsrcincludearkrtos_dth)（11 项）
 - [kernelsrc/include/arkrtos_ed25519.h](#kernelsrcincludearkrtos_ed25519h)（1 项）
-- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（16 项）
+- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（17 项）
 - [kernelsrc/include/arkrtos_export.h](#kernelsrcincludearkrtos_exporth)（3 项）
 - [kernelsrc/include/arkrtos_fdt.h](#kernelsrcincludearkrtos_fdth)（22 项）
 - [kernelsrc/include/arkrtos_fdt_console.h](#kernelsrcincludearkrtos_fdt_consoleh)（4 项）
@@ -138,7 +138,7 @@
 - [kernelsrc/src/arkrtos_cfg.c](#kernelsrcsrcarkrtos_cfgc)（1 项）
 - [kernelsrc/src/arkrtos_cpp.c](#kernelsrcsrcarkrtos_cppc)（1 项）
 - [kernelsrc/src/arkrtos_dev.c](#kernelsrcsrcarkrtos_devc)（1 项）
-- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（23 项）
+- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（24 项）
 - [kernelsrc/src/arkrtos_eset.c](#kernelsrcsrcarkrtos_esetc)（1 项）
 - [kernelsrc/src/arkrtos_exports.c](#kernelsrcsrcarkrtos_exportsc)（1 项）
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
@@ -388,18 +388,22 @@ const void *arkrtos_board_fdt_overlay_demo(uint32 *size);
 
 注册名（文件系统卷挂在它上面）
 
-### `#define ARKRTOS_QEMU_BLK_SIZE        (4u * 1024u * 1024u)`
+### `#define ARKRTOS_QEMU_BLK_SIZE        (12u * 1024u * 1024u)`
 
 ```c
-#define ARKRTOS_QEMU_BLK_SIZE        (4u * 1024u * 1024u)
+#define ARKRTOS_QEMU_BLK_SIZE        (12u * 1024u * 1024u)
 ```
 
 容量
-> 说明：4 MiB 不是为了"越大越好"，而是为了让**真实发行版二进制装得下**：
-本地龙芯 glibc 工具链编出来的静态 hello 是 623728 B、它依赖的
-libc.so.6 是 1571208 B，两样加起来 2.1 MB 已经超过旧卷（512 KiB）
-的四倍。卷再大就要动内核 RAM 预算（本板 RAM 8 MB、.bss 现约
-0.8 MB），所以取"够放下一份真实静态二进制 + 一份 libc"的最小值。
+> 说明：最早取 4 MiB 是为了让一份真实静态 hello（623728 B）加一份
+libc.so.6（1571208 B）装得下（旧卷 512 KiB 装不下）。T122 在
+4 MiB 卷上按闭包拆 4 个 boot 才跑完 6 个发行版动态程序。
+T123（按用户授权「扩卷到能同时放下 bash/tar/lua5.4/sqlite3」）
+扩到 12 MiB：4 个 Debian loong64 动态程序 + 全部 DT_NEEDED 闭包
+合计 9643312 B（签名副本 9643728 B），加上卷上约 0.25 MB 预置
+文件与 littlefs 开销后留约 2 MB 余量，可在单次启动内同时放下。
+配套把本板内核 RAM 从 8 MB 扩到 16 MB（config 的 CHIP_RAM_SIZE，
+卷数组在 .bss 里，链接脚本末尾的 ASSERT 兜底）。
 
 ### `#define ARKRTOS_QEMU_BLK_ERASE       (4096u)`
 
@@ -5076,6 +5080,24 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[], uint32 
 **返回**：0 = 已起跑；ARKRTOS_ELF_ERR_BUSY = 所有空间都有活实例
 > 说明：挑空间是装载器的决定，调用方只读结果。U-2（2026-11-17）起，
 "同一时间只能跑一个程序"变成"每个地址空间一个"。
+
+### `int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *a`
+
+```c
+int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[], int32 envn, char *envp[], uint32 *p_space);
+```
+
+**同 arkrtos_elf_exec_space，另带环境变量（Linux execve 的 envp 那一份）**
+- `path`：VFS 路径
+- `argc`：参数个数（含 argv[0]）；0 表示自动补一个 argv[0] = path
+- `argv`：参数数组
+- `envn`：环境变量个数（0 = 没有；上限 16，单项 < 256 字节）
+- `envp`："KEY=VALUE" 字符串数组；envn > 0 时不可为 0
+- `p_space`：可为 0；成功时写回空间号
+**返回**：0 = 已起跑；负值 = ARKRTOS_ELF_ERR_*（含参数不合法 ERR_PARAM）
+> 说明：环境变量原样铺到新程序栈上（argc/argv/NULL/envp/NULL），
+ld.so 与 libc 的 getenv 读的就是这一份；envn=0 与
+arkrtos_elf_exec_space 逐字节相同（后者就是转调本函数）。
 
 ### `int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *arg`
 
@@ -13701,8 +13723,9 @@ int32 arkrtos_vfs_chown(const char *path, uint32 uid, uint32 gid);
 ```
 
 **改属主（数字 uid/gid，这里没有用户数据库）。**
-**返回**：0=成功；负值为 ark_vfs 错误码。文件系统没有 chown 回调时回
-ARK_E_NOSYS（-12）。
+**返回**：0=成功；负值为 ark_vfs 错误码。文件系统没有 chown 回调时，
+uid/gid 为 0 或 -1 按单身份内核作 no-op 成功，其它属主回
+ARK_E_PERM（-17）；有回调的后端照旧交给回调。
 
 ### `int32 arkrtos_vfs_list(const char *dir, arkrtos_vfs_list_cb_t cb, void`
 
@@ -15088,7 +15111,8 @@ MSIP/PendSV 那样的「置挂起位、异常返回后再进一次 trap」的机
 la_trap_c() 在返回前调一次 arkrtos_sched_is_switching() /
 activate()，等价于 RISC-V 那次「异常返回后立刻进的软中断」。
 ## 已经知道的边界（不得当成「已有隔离」对外表述）
-1) **PLV3 用户态隔离已打开**（ARKRTOS_USE_PRIV=1）：内核低 16 MB、
+1) **PLV3 用户态隔离已打开**（ARKRTOS_USE_PRIV=1）：内核低 20 MB
+（RAM 16 MB 档；RAM 8 MB 档仍是 16 MB）、
 内核 UART 都是 PLV0 页，App 只拿到一页 2 MB（PLV3）加一页 UART
 别名。App 碰内核页 = PPI(7)、碰未映射地址 = 重填异常(1/2/3)、
 执行 CSR = IPE(14)，三条都走内核的故障恢复而不是停机。
@@ -15635,10 +15659,13 @@ int32 arkrtos_port_paging_install_space_window(uint32 space) {
 -3 = 帧池拒绝（该空间还没拿到 2 MB；半张窗口不许留）
 -4 = 按需档不支持（次核缺页路径未验证，不能假装能跑）
 -5 = 铺完读回对不上（「装上了但映射不对」与「没装」必须分开报）
-与 arkrtos_port_paging_activate() 的分工：那个是**引导核**
-的切换路径，改的是 s_pg_app_space；这个只写 TLB 条目与（ASID 档
-下的）CSR.ASID，**不碰 s_pg_app_space** —— 次核有自己的视图，
-把引导核的记账改成次核眼下跑的空间是错的。
+与 arkrtos_port_paging_activate() 的分工：那个是通用切换路径，
+先看命中捷径再重铺；这个是无条件重铺（给「另一个核要装一个它自己
+从没装过的空间」用）。两个都写**本核**的 TLB 条目、（ASID 档下）
+CSR.ASID 与 s_pg_app_space —— 后者是每核一份的（s_pg_cpu_space[]），
+改的永远只是调用核的那一份。以前这里刻意不改缓存，留下的是
+「硬件装了 A、缓存还写着 B」的不一致窗口（见下方 s_pg_app_space
+赋值处注释）。
 三条硬口径：
 1) 先 drop 再铺：上一个任务可能是别的空间（同一段 VA 上残留的
 旧条目在非 ASID 档下会直接翻译到别人的帧）；
@@ -18167,6 +18194,17 @@ U-2（2026-11-17）：装载不再假设"只有一块窗口"。先挑一个没�
 活实例的空间，把它装进窗口，把段写进那块帧，任务绑上去，然后把
 内核任务原来的视图装回去。挑空间只看台账，不看地址：窗口 VA
 在所有空间里都是同一个值，这个值本身不携带任何身份。
+
+### `int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *a`
+
+```c
+int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[], int32 envn, char *envp[], uint32 *p_space) {
+```
+
+**同 arkrtos_elf_exec_space，另带 envn/envp（T119）**
+envn/envp 原样交给 elf_load 铺到新程序栈上（argv 之后、auxv
+之前，与 Linux 同一布局）。校验（数量、数组非空、单项长度）
+都在 elf_load 里、动窗口之前做完，这里不另写一套。
 
 ### `int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task, uint32 *p`
 

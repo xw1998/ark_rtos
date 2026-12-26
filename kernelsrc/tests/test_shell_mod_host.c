@@ -604,6 +604,44 @@ static void t_exec_env_prefix(void)
     CK_I(g_exec_envn, 2);
     CK_S(g_exec_envp[0], "A=1");
     CK_S(g_exec_envp[1], "B=2");
+
+    /* T123: the env prefix array is SHELL_EXEC_MAX_ENVS (16) slots.
+     *   - exactly 16 assignments still go through (boundary stays usable);
+     *   - a 17th assignment is refused before the loader is called, with the
+     *     documented message, and envn never overflows envp[16].
+     * 16 是 shell 自己的上限（不是内核上限）；17 条必须被拒在本文件里。 */
+    {
+        char envbuf[18][8];
+        char *big[20];
+        int k;
+
+        for (k = 0; k < 16; k++) {
+            snprintf(envbuf[k], sizeof(envbuf[k]), "E%d=1", k);
+            big[k + 1] = envbuf[k];
+        }
+        big[0] = W("exec");
+        big[17] = W("prog");
+        big[18] = NULL;
+
+        reset_env();
+        cap_reset();
+        CK_I(cmd_exec(18, big), 0);
+        CK_I(g_exec_calls, 1);
+        CK_S(g_exec_path, "prog");
+        CK_I(g_exec_envn, 16);
+        CK_S(g_exec_envp[15], "E15=1");
+
+        /* 17 assignments: refused, loader untouched */
+        snprintf(envbuf[16], sizeof(envbuf[16]), "E16=1");
+        big[17] = envbuf[16];
+        big[18] = W("prog");
+        big[19] = NULL;
+        reset_env();
+        cap_reset();
+        CK_I(cmd_exec(19, big), 1);
+        CK(out_has("too many environment variables"));
+        CK_I(g_exec_calls, 0);
+    }
 }
 
 static void t_exec_fallback(void)

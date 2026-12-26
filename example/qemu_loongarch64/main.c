@@ -118,15 +118,20 @@ extern int32 arkrtos_net_demo_register(void);
 extern int32 arkrtos_arktcp_demo_register(void);
 #endif
 
-/* 任务栈：LoongArch 没有硬件压栈，只有软件帧，512 字（4 KB）很宽裕。
- * 栈必须是静态的（QEMU 上也没有堆分配器可用）。 */
-#define TASK_STACK_WORDS     1024u
+/* 任务栈：LoongArch 没有硬件压栈，只有软件帧，栈必须是静态的（QEMU 上也没有
+ * 堆分配器可用）。本板 ARKRTOS_USE_LASX=1 时一次陷阱帧固定 2080 B（GPR/FPR/
+ * FCSR/LSX/LASX 槽全量保存，见 port/loongarch/la64/arkrtos_context.S 的
+ * LA_FRAME_BYTES），T124 实测原 1024 字（4 KB）只剩不到 2 KB 给任务自身调用
+ * 链：tick 打到较深的任务时帧压到栈底、改写守卫字（icount-stack 门禁里 task 20
+ * 模块任务命中）。统一放到 2048 字（8 KB）：扣除 2080 B 帧后约 6 KB 留给任务
+ * 与中断处理链。 */
+#define TASK_STACK_WORDS     2048u
 /* 实测深度 984 B（在线水位 low=top-984，另有 QEMU monitor 直读逐字节核对，
  * 见 docs/QEMU模拟器移植与验证.md §5.13.4 复核）：这块栈在启动之后仍要承接
  * 空闲上下文的陷阱帧与调用深度。1 KB（256 字）实测只剩 28 B 余量、128 字实测
  * 溢出（守卫报 context stack overflow），故取 1024 字 = 4 KB 留 3 KB 余量。 */
 #define IDLE_STACK_WORDS     1024u
-#define FS_STACK_WORDS       1024u   /* 存储链路实测最深的栈（见 s_stack_fs） */
+#define FS_STACK_WORDS       2048u   /* 存储链路实测最深的栈（见 s_stack_fs）；同 TASK_STACK_WORDS 扣 2080 B 帧 */
 
 static uint32 s_stack_a[TASK_STACK_WORDS];
 static uint32 s_stack_b[TASK_STACK_WORDS];
@@ -249,8 +254,8 @@ static void task_b(void)
 #define FCSR_RZ      (1u)
 #define FCSR_RP      (2u)
 
-static uint32 s_fcsr_stack_a[1024];
-static uint32 s_fcsr_stack_b[1024];
+static uint32 s_fcsr_stack_a[2048];   /* 8 KB：扣 2080 B 陷阱帧（T124，同 TASK_STACK_WORDS） */
+static uint32 s_fcsr_stack_b[2048];
 static volatile uint32 s_fcsr_a_bad;
 static volatile uint32 s_fcsr_b_bad;
 static volatile uint32 s_fcsr_a_rounds;
@@ -378,8 +383,8 @@ static void task_fcsr_b(void)
 #define LSX_ROUNDS      (50u)
 #define LSX_WORDS       (128u)          /* 32 个寄存器 x 4 个 32 位字 */
 
-static uint32 s_lsx_stack_a[1024];
-static uint32 s_lsx_stack_b[1024];
+static uint32 s_lsx_stack_a[2048];    /* 8 KB：扣 2080 B 陷阱帧（T124） */
+static uint32 s_lsx_stack_b[2048];
 static volatile uint32 s_lsx_a_bad;
 static volatile uint32 s_lsx_b_bad;
 static volatile uint32 s_lsx_a_rounds;
@@ -590,8 +595,8 @@ static void task_lsx_b(void)
 #define LASX_ROUNDS     (50u)
 #define LASX_WORDS      (256u)          /* 32 个寄存器 x 8 个 32 位字 */
 
-static uint32 s_lasx_stack_a[1024];
-static uint32 s_lasx_stack_b[1024];
+static uint32 s_lasx_stack_a[2048];   /* 8 KB：扣 2080 B 陷阱帧（T124） */
+static uint32 s_lasx_stack_b[2048];
 static volatile uint32 s_lasx_a_bad;
 static volatile uint32 s_lasx_b_bad;
 static volatile uint32 s_lasx_a_rounds;
@@ -1158,7 +1163,7 @@ static void task_fs(void)
 #define LA_APP_KERNEL_ADDR   0x00300000u
 #define LA_APP_UNMAPPED      0x05000000u
 
-#define LA_APP_STACK_WORDS   1024u
+#define LA_APP_STACK_WORDS   2048u   /* 8 KB：扣 2080 B 陷阱帧（T124） */
 
 static LA_APP_DATA uint32 s_app_stack[LA_APP_STACK_WORDS];
 /* round 必须活过「故障 -> 重建栈帧 -> 重启」，所以不能放栈上 */
@@ -1349,7 +1354,7 @@ static LA_APP_CODE void la_app_task(void)
  * 守卫打开时应该看到一行 [STK] task N: ... 且该任务被摘除（task 里 INVALID）；
  * 守卫关闭时这整段不参与编译，行为与之前逐字节相同。
  * 写的是它自己的栈底字，不会碰到别人的栈。 */
-#define STKGUARD_STACK_WORDS   1024u   /* 与 A/B 同档：LA64 一帧 256 B + 调用链 */
+#define STKGUARD_STACK_WORDS   2048u   /* 与 A/B 同档（8 KB）：LASX 开时一帧 2080 B + 调用链（T124） */
 static uint32 s_stack_guard_demo[STKGUARD_STACK_WORDS];
 
 static void task_stack_guard_demo(void)
@@ -2400,7 +2405,7 @@ static void task_hw_hold(void)
 #define ARKRTOS_BUS_LINE_PEER_ID   0x00002102u
 #endif
 
-#define LINE_STACK_WORDS          1024u
+#define LINE_STACK_WORDS          2048u   /* 8 KB：扣 2080 B 陷阱帧（T124） */
 #define LINE_TOPIC                "line/hb"
 #define LINE_METHOD               0x0001u   /* = ARK_BUS_M_PING */
 #define LINE_PUB_EVERY_TICKS      600u      /* 300 ms @ 500 us/拍 */

@@ -92,9 +92,9 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 129 | `kill` | 只能投给自己（`pid != 本任务` → `-ESRCH`），置 pending（§7） | `kill rc survives handler -> 0 ok` / `kill other pid -> -ESRCH = -3 ok` |
 | 130 | `tkill` | 同上（单线程下与 `kill` 同实体） | 同 `kill` 路径 |
 | 131 | `tgkill` | 要求 `tgid == tid`，否则 `-ESRCH` | `tgkill tgid!=tid -> -ESRCH = -3 ok` |
-| 134 | `rt_sigaction` | 装/取动作；`sigsetsize` 必须 8；`SIGKILL`/`SIGSTOP` 与非 0 缺失的 restorer 一律 `-EINVAL`（§7） | `rt_sigaction rc = 0 ok` / `old handler was SIG_DFL = 0 ok` / `no restorer -> -EINVAL = -22 ok` |
+| 134 | `rt_sigaction` | 装/取动作；`sigsetsize` 必须 8；`SIGKILL`/`SIGSTOP` 一律 `-EINVAL`；非 ARM EABI 按 asm-generic 读 3 字布局 `{handler, flags, mask}`（无 `sa_restorer` 字段），ARM EABI 20 B 布局仍要求非 0 restorer（§7，T123） | `rt_sigaction rc = 0 ok` / `old handler was SIG_DFL = 0 ok` / `LA64 3-word sigaction (no restorer field) -> rc 0` |
 | 135 | `rt_sigprocmask` | `BLOCK`/`UNBLOCK`/`SETMASK`；`KILL`/`STOP` 永不可屏蔽（§7） | `query sees blocked bit = 1 ok` / `delivered on unblock = 2 ok` |
-| 139 | `rt_sigreturn` | 校验帧 `magic` 与帧长后整帧装回；特权级不认用户帧（§7） | 由 restorer 触发，处理函数返回后读数仍正确 |
+| 139 | `rt_sigreturn` | 校验帧 `magic` 与帧长后整帧装回；特权级不认用户帧（§7） | 非 ARM：由信号帧尾的 16 B 蹦床触发；ARM EABI：由用户的 restorer 触发 |
 | 160 | `uname` | `sysname=ArkRTOS`、`machine=loongarch64` | `uname -> 0 ok` / `sysname=ArkRTOS machine=loongarch64` |
 | 168 | `getcpu` | 两个 4 字节出参（任一可为 NULL，越界 `-EFAULT`）+ 一个 cache 参数（不看）；单核，CPU 号与 NUMA 节点号都写 0——必须与 `rseq` 写回的 `cpu_id` 同值（§8.14） | `getcpu rc = 0 ok` / `getcpu cpu = 0 ok` / `getcpu node = 0 ok` |
 | 166 | `umask` | 读回旧值并记下新值（只留 `0x1FF` 位）；**只记账不施用**——本层没有「按 mode 建文件」的路径，见 §1.3 | 宿主：`umask(022)` 读回 0、再读回 022、超出 0777 的位被截掉 |
@@ -590,7 +590,10 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 ## 7 信号（`rt_sigaction` 134 / `rt_sigprocmask` 135 / `kill` 129 / `tkill` 130 / `tgkill` 131 / `rt_sigreturn` 139）
 
 2026-11-21 落地，QEMU LA64 实跑（`example/qemu_loongarch64/elf/linux_signal.c`，
-`[sig]` 块 31 条 check + PASS 行 + `exit code 138`）。
+`[sig]` 块 36 条 check + PASS 行 + `exit code 138`；T123 起 LA64 按 asm-generic 3 字
+`struct sigaction` 布局 `{handler, flags, mask}`，没有 `sa_restorer` 字段，也没有 vdso，
+所以在信号帧尾追加 16 B `rt_sigreturn` 蹦床（`li.d $a7, 139` + `syscall`），handler 的
+`ra` 指向它）。
 
 ```
 [sig] write /mnt/ram/linux_signal rc=0 size=8328
@@ -619,8 +622,8 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 | 号段 | 1..31。0 是存在性探测（返 0），≥32 返 `-EINVAL`；没有实时信号 |
 | 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）。没有抢占式投递：信号只在程序自己下一次进内核时才送到 |
 | 动作地址 | `sa_handler` 必须是一个能取指的用户地址（内核先 `copy_from_user(..., 4)` 探一次） |
-| restorer | **必须有**且非 0，否则 `rt_sigaction` 返 `-EINVAL`、旧动作不装（没有「处理完回哪」的路径，绝不猜地址） |
-| 信号帧 | 头 32 B（`magic` / `signo` / 保存的 `blocked` / 帧长）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
+| restorer | ARM EABI：**必须有**且非 0，否则 `rt_sigaction` 返 `-EINVAL`、旧动作不装（没有「处理完回哪」的路径，绝不猜地址）；非 ARM（LA64）：用户 `struct sigaction` 是 3 字 `{handler, flags, mask}`、没有这个字段，返回地址由内核在信号帧尾铺的 16 B 蹦床（`li.d $a7, 139` + `syscall`）承担（T123） |
+| 信号帧 | 头 32 B（`magic` / `signo` / 保存的 `blocked` / 帧长）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）+ 帧尾 16 B `rt_sigreturn` 蹦床（仅非 ARM，T123）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
 | 存放位置 | 端口算：`fsp = (当前内核 sp - 帧长 - 128) & ~15`，再查任务栈底（留 64 B） |
 | `sigreturn` | 校验 `magic` 与帧长后整帧装回；**特权级不认用户帧里那份**（不许抬权） |
 | 默认动作 | 忽略 {17,18,23,28}；挂起类 {19,20,21,22} 按忽略并单独计数（没有可挂起的对象）；其余 `exit(128 + signo)` |
@@ -644,17 +647,19 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 
 ### 实测读数（`[sig]` 行，QEMU LA64）
 
-31 条 check：旧动作先回写后安装、`kill` 的返回值在处理函数跑完之后仍是 0、
+36 条 check（T123 起；此前 31 条）：旧动作先回写后安装（handler/flags/mask 各一条读回）、
+`kill` 的返回值在处理函数跑完之后仍是 0、
 handler 跑过 1 次且 `signo=10`、handler 里再 kill 自己造成嵌套（`depth=2`、
 `nested signo=12`、嵌套那次 `kill` 返回 0）、`block` 之后不投递、
-`unblock` 时才送到（`delivered on unblock = 2`）、`sigsetsize != 8` / `SIGKILL` /
-无 restorer 三种拒绝都返 `-EINVAL` 且被拒的动作确实没装上、别的 pid → `-ESRCH`、
+`unblock` 时才送到（`delivered on unblock = 2`）、`sigsetsize != 8` / `SIGKILL` 两种拒绝
+返 `-EINVAL`、3 字布局（无 restorer 字段）安装回 `0` 且读回 handler/flags/mask 四条
+（旧动作两条 + 安装后 rc 与读回四条 = +5）、别的 pid → `-ESRCH`、
 `sig=99` → `-EINVAL`、`tgkill` 的 `tgid != tid` → `-ESRCH`、`SIG_IGN` 静音、
 最后还原 `SIG_DFL` 靠默认动作退出（`exit code 138` = 128 + 10），再加
 **浮点寄存器区**两条：处理函数里读到的 `$f0` 仍是主程序装的图案、`sigreturn`
 之后 `$f0` 也被整帧恢复成那个图案。全过才打 PASS 行。
 
-LSX 档（`EXTRA_CFLAGS=-DARKRTOS_USE_LSX=1`）同样是 31 条，只是最后两条换成
+LSX 档（`EXTRA_CFLAGS=-DARKRTOS_USE_LSX=1`）同样是 36 条，只是最后两条换成
 **向量区**：处理函数里读到的 `$vr0` 是主程序装的 128 位图案、`sigreturn` 之后
 `$vr0` 也被恢复。两条判据**不能同时存在**——`$f0` 就是 `$vr0` 的低 64 位，
 handler 里「把 `$f0` 改成图案 B」会顺手改掉 `$vr0` 的低半，第一版就是这么
@@ -679,7 +684,8 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
    `[lsx] A bad=50 | B bad=50 -> FAIL (vector regs leaked between tasks)`——
    同一条恢复路径在任务切换上也坏了，佐证红的是内核那条指令而不是夹具。
 
-还原后复验：默认档 31/31 ok、LSX 档 31/31 ok，两边 `exit code 138`，
+还原后复验（T105 时读数；T123 改 3 字布局后为默认档 36/36 ok、LSX 档 36/36 ok，两边 `exit code 138`），
+当时是默认档 31/31 ok、LSX 档 31/31 ok，两边 `exit code 138`，
 门禁 13/13 全绿，格式门禁 392 个文件干净。
 
 ### 边界
@@ -2529,7 +2535,7 @@ handler 被调到，`rt_sigreturn` 之后 `a0` 仍是被打断的那次调用的
 | `uc_sigmask` | 40 | 104 |
 | `si_pid` / `si_uid` | 16 / 20 | 12 / 16 |
 | `_sigpoll.si_band` / `si_fd` | 16 / 24 | 12（`long` 4 字节）/ 16 |
-| 用户 `struct sigaction` | `{handler, flags, restorer, mask(8)}`，32 B | `{handler, sa_mask(8), sa_flags, sa_restorer}`，**20 B（掩码在 flags 前）** |
+| 用户 `struct sigaction` | `{handler, flags, mask}`，**24 B（3 个机器字；T123 起按 asm-generic，无 restorer 字段；此前是 `{handler, flags, restorer, mask(8)}` 32 B 的旧口径）** | `{handler, sa_mask(8), sa_flags, sa_restorer}`，**20 B（掩码在 flags 前）** |
 | 线程指针 | `mcontext.regs[2]` 有槽，写 `tp` | **sigcontext 无 TP 槽**（ARM 走 CP15 `TPIDRURO`），不写、留 0 |
 
 两套都在宿主用例里断言（`linuxabiarm` 档 101 checks 含 ARM `sigaction` 的装/读回/
@@ -2781,7 +2787,7 @@ env -u PYTHONHOME -u PYTHONPATH py -3 tools/linux_abi_gate.py --no-build
 | `abi-split-la64` | 立即数 == 0 是 Linux、!= 0 是 Ark |
 | `abi-split-rv32` | `0x10..0x23` 归 Ark；`dup`/`dup3`（23/24）落在这一段里，所以另核「RV32 板级不开 ELF/ABI」——开 ABI 必须开 ELF 是 `features.h` 的 `#error`，歧义由构造不可达（不是靠推断） |
 | `build` | `make -f example/qemu_loongarch64/Makefile` 通过 |
-| `qemu-readout` | Linux 块 14 条 check 全 ok + PASS 行 + `exit code 7`；管道块 30 条 + `exit code 55`；信号块 31 条 + PASS 行 + `exit code 138`；dup 块 56 条（含 fcntl 20 条）+ `exit code 56`；rseq 块 16 条（开线程档时 20 条，由 `fork_gate` 单独校验）+ PASS 行 + `exit code 57`；旁路演示未受影响 |
+| `qemu-readout` | Linux 块 17 条 check 全 ok + PASS 行 + `exit code 7`；管道块 30 条 + `exit code 55`；信号块 36 条 + PASS 行 + `exit code 138`；dup 块 56 条（含 fcntl 20 条）+ `exit code 56`；rseq 块 16 条（开线程档时 20 条，由 `fork_gate` 单独校验）+ PASS 行 + `exit code 57`；旁路演示未受影响 |
 | `parser-selfcheck` | 把 16 种坏日志喂回判据，必须全判红 |
 
 socket 这一层是**两侧都有读数**的：宿主侧是 `tools/coverage_gate.py` 的第六个 Linux ABI 档

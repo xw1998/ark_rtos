@@ -35,9 +35,9 @@
      `arkrtos_elf.c` / la64 port / `elf/linux_hello.c` 全编得过。
   E. 号表对账：源里的 `LX_SYS_*` 与 asm-generic 的 Linux UAPI 号逐条相等；
      LA64 的分界是「`syscall` 立即数 == 0」，RV32 的分界是 0x10..0x22 留给 Ark。
-  F. QEMU 真读数：`[linux]` 的 15 条 check 全 ` ok`（一条 FAIL 都不许）、
+  F. QEMU 真读数：`[linux]` 的 17 条 check 全 ` ok`（一条 FAIL 都不许）、
      `PASS: every syscall answered as specified`、`exit code 7`；`[pipe]` 的
-     30 条、`[sig]` 的 31 条、`[dup]` 的 56 条同理（PASS 行 + 退出码
+     30 条、`[sig]` 的 36 条、`[dup]` 的 56 条同理（PASS 行 + 退出码
      55 / 138 / 56）；并且同一次启动里 hello/modhello/FS 的读数仍在（兼容层
      不许把别人的演示搞坏）。
   G. 解析器自检：把合成坏日志喂给同一个判据（去掉 PASS、把退出码改成 3、
@@ -161,8 +161,10 @@ EXPECT_SYS = {
     "SCHED_GETATTR": 275,
 }
 
-# 程序自己打印的检查条数（linux_hello.c 里每一个 check() 一行）
-EXPECT_CHECKS = 15
+# 程序自己打印的检查条数（linux_hello.c 里每一个 check() 一行）。
+# T123：clock_gettime(REALTIME) 从「明确回 -ENOSYS」改成同口径有读数，
+# 并追加「墙钟不早于单调钟」「nsec 在 [0,1e9)」两条 → 15 + 2 = 17 条。
+EXPECT_CHECKS = 17
 # 管道夹具（linux_pipe.c）的 check 条数：O_NONBLOCK 档 16 条（pipe2 rc /
 # 两个 fd / 写 5 字节 / 读 5 字节 / 内容逐字节 / 空读 -EAGAIN / 关写端 /
 # 读回 EOF / O_CLOEXEC 被接受的两条 / 第二条 pipe2 / 满时短写 / 读回 256 /
@@ -172,13 +174,16 @@ EXPECT_CHECKS = 15
 EXPECT_PIPE_CHECKS = 30
 # 信号夹具（linux_signal.c）的 check 条数：动作/旧动作、kill 返回值跨处理
 # 函数、hits/signo、嵌套 hits/depth/rc、block/query/unblock、sigsetsize、
-# SIGKILL、无 restorer、被拒动作未装上、别的 pid、sig=99、tgkill 的
-# tgid!=tid、SIG_IGN 静音、还原 SIG_DFL、浮点寄存器区（handler 里看到 / 
-# sigreturn 之后恢复）= 31 条。LSX 档另有两条向量区判据（最后两条换成
-# vr0 的两条，条数仍 31）。T105 起 qemu_loongarch64 板级默认开 LSX，
-# 默认档信号夹具就带 -mlsx；只有 EXTRA_CFLAGS 显式写 ARKRTOS_USE_LSX=0
-# 的关档才退回只验 FPR 区。本门禁断言条数不变。
-EXPECT_SIG_CHECKS = 31
+# SIGKILL、被拒动作未装上、别的 pid、sig=99、tgkill 的
+# tgid!=tid、SIG_IGN 静音、还原 SIG_DFL、浮点寄存器区（handler 里看到 /
+# sigreturn 之后恢复）。T123 起 LA64 的 rt_sigaction 按 UAPI 实际布局
+# 收 3 个机器字（handler/flags/mask，没有 sa_restorer 字段），旧动作读回
+# 多查 flags/mask 两条、安装后多查一条 rc + 四条读回（handler/flags/mask）、
+# 「无 restorer」一条换成「3 字布局 rc 0」，合计 31 + 5 = 36 条。LSX 档
+# 另有两条向量区判据（最后两条换成 vr0 的两条，条数仍 36）。T105 起
+# qemu_loongarch64 板级默认开 LSX，默认档信号夹具就带 -mlsx；只有
+# EXTRA_CFLAGS 显式写 ARKRTOS_USE_LSX=0 的关档才退回只验 FPR 区。
+EXPECT_SIG_CHECKS = 36
 # dup 夹具（linux_dup.c）的 check 条数：dup 拿新号 / 走副本写读 / 关掉源后
 # 副本仍在 / 两端全关 EOF / dup3 的两个失败面（EBADF、old==new 的 EINVAL）/
 # dup3(1,6,O_CLOEXEC) 成功且 F_GETFD 读回 FD_CLOEXEC（原先这里是「被拒」）/
@@ -740,7 +745,7 @@ def judge(text):
     if rseq_exit != 1:
         problems.append("缺 `[rseq] finished after <ms>, exit code 57`（rseq 夹具没跑到底）")
 
-    # 信号那一块：31 条 check 一条 FAIL 都不许，PASS 行与退出码 138
+    # 信号那一块：36 条 check 一条 FAIL 都不许，PASS 行与退出码 138
     # （默认动作是「结束任务」，内核用 128+10 表达）。
     if sig_werr != 1:
         problems.append("缺 `[sig] write /mnt/ram/linux_signal rc=0`（信号夹具没送进去）")
@@ -779,7 +784,7 @@ def should_retry(problems):
 
     QEMU 的 chardev 偶发丢整行（本仓 dynlink_gate 已按同一口径处理过，
     2026-12-12 在 ci_gate --jobs 1 上实测到一次：`[ELF] tamper check PASS`
-    整行没上串口，其余 15 条 check 与三块 PASS 都在）。这类问题与固件语义
+    整行没上串口，其余 17 条 check 与三块 PASS 都在）。这类问题与固件语义
     无关，重开一次就能收全；而条数不对、退出码错、坏夹具被放过这些语义类
     问题任何时候都必须判红 —— 重试只会把真缺陷多跑几遍，不会变绿。
     """
@@ -819,8 +824,8 @@ def self_check(good_text):
         "rseq 退出码改成 1": lambda s: s.replace(
             "exit code 57", "exit code 1"),
         "插一条 rseq FAIL": lambda s: s.replace(
-            "[rseq] rseq(NULL) deregisters = 0 ok",
-            "[rseq] rseq(NULL) deregisters = 0 ok\n[rseq] bogus = 1 FAIL"),
+            "[rseq] rseq UNREGISTER deregisters = 0 ok",
+            "[rseq] rseq UNREGISTER deregisters = 0 ok\n[rseq] bogus = 1 FAIL"),
         "少一条 rseq check": lambda s: s.replace(
             "[rseq] getcpu node = 0 ok\n", ""),
         "插一条 spair FAIL": lambda s: s.replace(
