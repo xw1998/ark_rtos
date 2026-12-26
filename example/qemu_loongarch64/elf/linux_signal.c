@@ -12,7 +12,7 @@
 *               （kill 的返回值 0，而不是信号号 10）；
 *            4) 处理函数里再投递另一个信号可以嵌套（深度 2）；
 *            5) rt_sigprocmask 屏蔽期间不投递，查得回来、解除后立即投递；
-*            6) 非法参数逐条拒绝：sigsetsize!=8、SIGKILL、缺 restorer、
+*            6) 非法参数逐条拒绝：sigsetsize!=8、SIGKILL、
 *               别的 pid、越界信号号、tgkill 的 tgid!=tid；
 *            7) SIG_IGN 真的不投递（计数一点都不涨）；
 *            8) 还原成 SIG_DFL 之后 kill 自己，默认动作结束任务，退出码
@@ -179,16 +179,17 @@ static void check(const char *name, lx_long got, lx_long want)
 }
 
 /* ------------------------------------------------------------------
- * 处理函数与 restorer
+ * 处理函数与返回蹦床
  * ------------------------------------------------------------------ */
 
-/* Linux 的 rt_sigaction 结构（loongarch64 UAPI）：32 字节
- * { handler, flags, restorer, mask(8 B) }。内核按 4 个 8 字节字读。 */
+/* Linux 的 rt_sigaction 结构（loongarch64 UAPI）：24 字节
+ * { handler, flags, mask(8 B) }，没有 sa_restorer 字段（glibc 的
+ * __libc_sigaction 按同样三个机器字铺内核结构；返回地址由内核在信号
+ * 帧尾写一条「a7=139 + syscall」蹦床）。 */
 typedef struct
 {
     unsigned long handler;
     unsigned long flags;
-    unsigned long restorer;
     unsigned long mask;
 } act_t;
 
@@ -304,12 +305,10 @@ static int vec_equal(const unsigned char *a, const unsigned char *b)
 }
 #endif
 
-extern void sig_restorer(void);
-
-/* 处理函数不能返回调用点：内核把 ra 指向 restorer，restorer 里发
- * rt_sigreturn（139）把现场装回去。handler 进入时 sp 已经被指到帧下面，
- * 它压栈只会继续往下长，不会踩到内核铺好的信号帧（头 32 B + 整份
- * trap 帧，帧长由端口报，不是固定的 64 字节）。 */
+/* 处理函数不能返回调用点：内核把 ra 指向信号帧尾的蹦床（a7=139 再
+ * syscall），那里发 rt_sigreturn（139）把现场装回去。handler 进入时 sp
+ * 已经被指到帧下面，它压栈只会继续往下长，不会踩到内核铺好的信号帧
+ * （头 32 B + 整份 trap 帧，帧长由端口报，不是固定的 64 字节）。 */
 static void on_signal(unsigned long signo)
 {
     s_hits1++;
@@ -347,19 +346,6 @@ static void on_signal2(unsigned long signo)
     s_depth--;
 }
 
-__asm__(
-    ".section .text.sig_restorer,\"ax\"\n"
-    ".globl sig_restorer\n"
-    ".type  sig_restorer, @function\n"
-    "sig_restorer:\n"
-    "  li.w  $a7, 139\n"
-    "  syscall 0\n"
-    "1:\n"
-    "  b     1b\n"
-    ".size  sig_restorer, .-sig_restorer\n"
-    ".previous\n"
-);
-
 /* ------------------------------------------------------------------
  * 入口
  * ------------------------------------------------------------------ */
@@ -393,16 +379,16 @@ void linux_main(unsigned long sp)
     /* ---------------- 1：装处理函数 + 旧动作 ---------------- */
     act.handler  = (unsigned long)(unsigned long)&on_signal;
     act.flags    = 0ul;
-    act.restorer = (unsigned long)(unsigned long)&sig_restorer;
     act.mask     = 0ul;
-    old.handler  = 0xDEADul;    /* 不先清零：内核必须自己写满 4 个字 */
+    old.handler  = 0xDEADul;    /* 不先清零：内核必须自己写满 3 个字 */
     old.flags    = 0xDEADul;
-    old.restorer = 0xDEADul;
     old.mask     = 0xDEADul;
     rc = lx4(LX_RT_SIGACTION, SIGUSR1, (lx_long)(unsigned long)&act,
              (lx_long)(unsigned long)&old, SIGSET_BYTES);
     check("rt_sigaction rc", rc, 0);
     check("old handler was SIG_DFL", (lx_long)old.handler, (lx_long)SIG_DFL);
+    check("old flags zeroed", (lx_long)old.flags, 0);
+    check("old mask zeroed", (lx_long)old.mask, 0);
 
     act.handler = (unsigned long)(unsigned long)&on_signal2;
     rc = lx4(LX_RT_SIGACTION, SIGUSR2, (lx_long)(unsigned long)&act, 0,
@@ -485,15 +471,22 @@ void linux_main(unsigned long sp)
     check("SIGKILL -> -EINVAL", rc, -LX_EINVAL);
 
     act.handler  = (unsigned long)(unsigned long)&on_signal;
-    act.restorer = 0ul;         /* 没有 restorer */
+    act.flags    = 0ul;
+    act.mask     = 0ul;
     rc = lx4(LX_RT_SIGACTION, SIGTERM, (lx_long)(unsigned long)&act, 0,
              SIGSET_BYTES);
-    check("no restorer -> -EINVAL", rc, -LX_EINVAL);
+    check("LA64 3-word sigaction (no restorer field) -> rc 0", rc, 0);
 
     old.handler = 0xDEADul;
+    old.flags   = 0xDEADul;
+    old.mask    = 0xDEADul;
     rc = lx4(LX_RT_SIGACTION, SIGTERM, 0, (lx_long)(unsigned long)&old,
              SIGSET_BYTES);
-    check("rejected action not installed", (lx_long)old.handler, (lx_long)SIG_DFL);
+    check("installed action readback rc", rc, 0);
+    check("installed action handler", (lx_long)old.handler,
+          (lx_long)(unsigned long)&on_signal);
+    check("installed action flags", (lx_long)old.flags, 0);
+    check("installed action mask", (lx_long)old.mask, 0);
 
     rc = lx2(LX_KILL, s_self + 1, SIGUSR1);
     check("kill other pid -> -ESRCH", rc, -LX_ESRCH);
@@ -506,7 +499,6 @@ void linux_main(unsigned long sp)
 
     /* ---------------- 7：SIG_IGN 真的不投递 ---------------- */
     act.handler  = (unsigned long)SIG_IGN;
-    act.restorer = 0ul;
     rc = lx4(LX_RT_SIGACTION, SIGTERM, (lx_long)(unsigned long)&act, 0,
              SIGSET_BYTES);
     check("install SIG_IGN rc", rc, 0);
@@ -516,7 +508,6 @@ void linux_main(unsigned long sp)
 
     /* ---------------- 8：SIG_DFL 的默认动作 ---------------- */
     act.handler  = (unsigned long)SIG_DFL;
-    act.restorer = 0ul;
     rc = lx4(LX_RT_SIGACTION, SIGUSR1, (lx_long)(unsigned long)&act, 0,
              SIGSET_BYTES);
     check("restore SIG_DFL rc", rc, 0);

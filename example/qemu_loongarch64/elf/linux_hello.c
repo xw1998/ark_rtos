@@ -10,7 +10,8 @@
 *            1) write(1, ...)        -> 控制台真的收到字节；
 *            2) uname(&buf)          -> 内核能往用户缓冲区写结构化数据；
 *            3) clock_gettime       -> CLOCK_MONOTONIC 有读数、
-*                                      CLOCK_REALTIME 明确回 -ENOSYS；
+*                                      CLOCK_REALTIME 同口径有读数（墙钟 =
+*                                      开机时长 + 纪元偏移，T123 起）；
 *             3b) sigaltstack 132 -----> 已实现：纯查询（两个指针都空）回 0；
 *             3c) 9999（永不存在的号；282 userfaultfd 已在 T76 实现） -->
 *                                      未知号必须明确回 -ENOSYS，
@@ -207,6 +208,8 @@ void linux_main(unsigned long sp)
         char domainname[65];
     } uts;
     long ts[2];
+    long mono_sec;
+    long mono_nsec;
     char path[] = "/mnt/ram/linux_hello";
     unsigned char magic[4];
     lx_long fd;
@@ -234,19 +237,35 @@ void linux_main(unsigned long sp)
     out(uts.machine);
     out("\n");
 
-    /* 3) clock_gettime：单调钟有读数，墙钟明确不支持 */
+    /* 3) clock_gettime：单调钟有读数；T123 起墙钟与单调钟同口径
+     *    （墙钟 = 开机时长 + 纪元偏移，偏移初值 0），所以两者都成功，
+     *    且墙钟读数不早于单调钟。 */
     got = lx3(LX_CLOCK_GETTIME, LX_CLOCK_MONOTONIC, (lx_long)(unsigned long)ts, 0);
     check("clock_gettime(MONOTONIC)", got, 0);
+    mono_sec = 0;
+    mono_nsec = 0;
     if (got == 0)
     {
+        mono_sec = ts[0];
+        mono_nsec = ts[1];
         out("[linux] monotonic sec=");
         out_num(ts[0]);
         out(" nsec=");
         out_num(ts[1]);
         out("\n");
     }
+    ts[0] = 0;
+    ts[1] = -1;
     got = lx3(LX_CLOCK_GETTIME, 0, (lx_long)(unsigned long)ts, 0);
-    check("clock_gettime(REALTIME)", got, -LX_ENOSYS);
+    check("clock_gettime(REALTIME)", got, 0);
+    check("REALTIME sec>=monotonic",
+          (ts[0] > mono_sec || (ts[0] == mono_sec && ts[1] >= mono_nsec)) ? 1 : 0, 1);
+    check("REALTIME nsec in range", (ts[1] >= 0 && ts[1] < 1000000000L) ? 1 : 0, 1);
+    out("[linux] realtime sec=");
+    out_num(ts[0]);
+    out(" nsec=");
+    out_num(ts[1]);
+    out("\n");
 
     /* 3b) sigaltstack(132) 已实现（2026-12-11）：纯查询（两个指针都为 0）回 0。 */
     check("sigaltstack(NULL,NULL)", lx3(LX_SIGALTSTACK, 0, 0, 0), 0);

@@ -125,7 +125,8 @@
  * 「多认几个数」，而是把 Linux 的语义答对，且**不把不知道的事说成 0**：
  *   - 身份：本内核没有用户模型，唯一身份是 0（与 getuid 同一条口径）；
  *   - 资源上限：报真实硬上限（fd 表 / 任务数 / ELF 窗口），不报无穷；
- *   - 时钟分辨率：按 tick 报 1 ms；没有墙钟的 REALTIME 如实 -ENOSYS；
+ *   - 时钟分辨率：按 tick 报 1 ms（T123 起 REALTIME 与 MONOTONIC 同分辨率，
+ *     墙钟 = 开机时长 + 纪元偏移）；
  *   - sysinfo：totalram 用 ELF 窗口、freeram 用堆游标、procs 用任务数；
  *   - membarrier：本内核没有任何跨核屏障原语，QUERY 如实回 0（一条都不支持），
  *     让 glibc 走它自己的降级路径 —— 回 0 假装做过屏障是典型的「权威的错答案」；
@@ -157,8 +158,8 @@
 
 /* 2026-12-10 兼容面 T2a：**不影响命名空间语义**的那一批。
  * 有意不放进这一批的：chdir/fchdir/getcwd（要引入「当前目录 + 相对路径
- * 解析」，是一次命名空间级改动），gettimeofday/settimeofday（本内核没有
- * 墙钟，如实 -ENOSYS / -EPERM，见 §3 明确不支持表）。 */
+ * 解析」，是一次命名空间级改动），gettimeofday/settimeofday（T2 时还没有
+ * 墙钟；T123 起 gettimeofday 有了，settimeofday 仍 -EPERM，见 §3）。 */
 #define LX_SYS_FSYNC                (82u)   /* fsync(fd) */
 #define LX_SYS_FDATASYNC            (83u)   /* fdatasync(fd) */
 #define LX_SYS_CLOCK_SETTIME        (112u)  /* clock_settime：没有墙钟 + 无特权 */
@@ -194,8 +195,9 @@
  *   - readahead / fadvise64：纯建议，本层不预读也不丢页，参数照验；
  *   - mincore：窗口内的页都在物理内存里（本机没有 swap），逐页报「在核」；
  *   - renameat2：flags 只认 0，其余 -EINVAL，合法时落回 renameat 那条路。
- * 墙钟类（gettimeofday / clock_settime）不在这一批：没有 RTC 就没有真实时间
- * 可给，登记为欠账，不拿开机时长冒充。 */
+ * 墙钟类（gettimeofday / clock_settime）不在这一批：当时没有 RTC 就没有真实
+ * 时间可给，登记为欠账。T123 起 gettimeofday 走「墙钟 = 开机时长 + 纪元偏移」
+ * 口径，clock_settime 仍 -EPERM。 */
 #define LX_SYS_RENAMEAT2            (276u)  /* renameat2(oldfd, old, newfd, new, flags) */
 
 /* T2d（2026-12-10）：time64 变体与两个"同族但不同号"的入口。
@@ -350,8 +352,9 @@
 #define LX_SYS_ARM_CHOWN16          (4027u)  /* ARM 182：chown，uid/gid 是 16 位 */
 #define LX_SYS_ARM_CHOWN32          (4028u)  /* ARM 212：chown32，无 dirfd 格 */
 #define LX_SYS_ARM_FCHOWN16         (4029u)  /* ARM 95：fchown，uid/gid 是 16 位 */
-/* T2 时间面收尾：gettimeofday 族（没有墙钟，gettimeofday 如实 -ENOSYS，
- * settimeofday 与 clock_settime 一样 -EPERM，理由写在实现处）。 */
+/* T2 时间面收尾：gettimeofday 族（T123 起 gettimeofday 按「墙钟 = 开机时长 +
+ * 纪元偏移」填 timeval；settimeofday 与 clock_settime 一样 -EPERM，理由写在
+ * 实现处）。 */
 #define LX_SYS_GETTIMEOFDAY         (169u)
 #define LX_SYS_SETTIMEOFDAY         (170u)
 
@@ -1175,7 +1178,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
 /* futex 落的六档 op。FUTEX_PRIVATE_FLAG 接受但本实现不区分（键已经落在
  * 物理帧上，进程私有与共享走同一条查表路径）；FUTEX_CLOCK_REALTIME 只对
- * WAIT_BITSET 有意义，且本机没有墙钟，带 timeout 时如实 -ENOSYS。 */
+ * WAIT_BITSET 有意义，T123 起带 timeout 时按墙钟绝对时刻走（减纪元偏移换成
+ * 单调坐标），别的 op 配这面旗仍 -ENOSYS。 */
 #define LX_FUTEX_WAIT               (0u)
 #define LX_FUTEX_WAKE               (1u)
 #define LX_FUTEX_REQUEUE            (3u)
@@ -1712,9 +1716,22 @@ static uint32 lx_nr_norm(uint32 nr)
  * 缓冲按**字节**算大小：头的字宽与快照的字节数在两种端口上不同，只有按
  * 字节描述才不会在 32 位宿主上把缓冲算小（那样 copy_to_user 会读越界）。 */
 #define LX_SIGFRAME_FIX_OFF         (LX_SHDR_UC + LX_UCONTEXT_BYTES)
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define LX_SIGTRAMP_BYTES           (0u)
+#else
+/* T123：loongarch64 没有 vdso，`struct sigaction` 里也没有 sa_restorer 字段。
+ * 处理函数返回时要执行「a7 = __NR_rt_sigreturn(139) 再 syscall」——本层把这
+ * 条蹦床写在帧尾（固定区 + 快照之后），ra 指向它而不是用户给的地址。
+ *   li.d $a7, 139  = 0x03822C0B  (ori $r11, $r0, 0x8b)
+ *   syscall 0      = 0x002B0000
+ * 两条指令 8 字节，占 16 字节对齐。rt_sigreturn 只从 sp 读固定区 + 快照
+ * （不读蹦床），所以蹦床跟在后面即可。 */
+#define LX_SIGTRAMP_BYTES           (16u)
+#endif
 #define LX_SIGFRAME_BUF_BYTES       (LX_SIGFRAME_HDR_OFF + \
                                      LX_SIGINFO_BYTES + LX_UCONTEXT_BYTES + \
-                                     LX_SIGFRAME_MAX_WORDS * 8u)
+                                     LX_SIGFRAME_MAX_WORDS * 8u + \
+                                     LX_SIGTRAMP_BYTES)
 
 /* rt_sigaction 认的 sa_flags 位（asm-generic）：SA_SIGINFO（handler 收三个参数）、
  * SA_ONSTACK（帧铺备用栈）、SA_NODEFER（handler 期间不自动屏蔽本信号）、
@@ -2516,7 +2533,7 @@ typedef struct
 {
     uint8  armed;
     uint8  step;
-    uint32 arg[6];
+    unsigned long arg[6];
     int32  res;
     int32  aux;
     /* T32：recvmmsg 的截止槽。armed==1 表示本次调用的截止时刻已经算过，
@@ -12202,9 +12219,9 @@ static int32 lx_fcntl(void *p_ctx)
  * 「被打断的代码」必然停在一条 syscall 之后，寄存器里活着的就是 trap 帧
  * 保存的那一份，不需要在任意时刻抢占用户态。
  *
- * 信号帧铺在用户栈上，返回地址指向程序自己给的 restorer；restorer 发
- * rt_sigreturn，内核把帧里的 era/sp/ra/tp/a0 与屏蔽字原样装回去。没有
- * restorer 就不投递（装处理函数时直接 -EINVAL）——不假装能回到被打断处。
+ * 信号帧铺在用户栈上，返回地址指向返回蹦床（ARM EABI 用用户给的
+ * restorer；loongarch64 没有 sa_restorer 字段，用写在帧尾的蹦床），蹦床发
+ * rt_sigreturn，内核把帧里的 era/sp/ra/tp/a0 与屏蔽字原样装回去。
  *
  * 明确不做：实时信号（32..64）、跨任务投递、SA_RESTART 等其余旗标语义、
  * 作业控制（SIGSTOP 一类默认动作是挂起，这里按忽略处理并单独计数）、
@@ -12296,8 +12313,11 @@ static uint32 lx_sig_default_stops(uint32 sig)
 }
 
 /* 用户 `struct sigaction` 的内存布局，两套（sigsetsize 两套都是 8 字节）：
- *   - asm-generic / loongarch64：{ handler, flags, restorer, mask(8 B) }，
- *     每个字段一个机器字，LP64 共 32 字节；
+ *   - asm-generic / loongarch64：{ handler, flags, mask }，每个字段一个机器
+ *     字，LP64 共 24 字节 —— **没有 sa_restorer 字段**（LA64 内核自己用
+ *     vdso sigreturn 蹦床当返回地址；本层没有 vdso，就把同样一条
+ *     「a7=139 再 syscall」的蹦床写进信号帧尾，ra 指向它，见
+ *     LX_SIGTRAMP_BYTES）；
  *   - ARM EABI：{ handler(4), sa_mask(8), sa_flags(4), sa_restorer(4) }，
  *     共 20 字节 —— **掩码排在 flags 前面**，照 loongarch 的顺序读会把
  *     掩码当 flags、把 restorer 读成掩码高半。这就是「ARM 档 rt_sigaction
@@ -12314,11 +12334,10 @@ static uint32 lx_sig_default_stops(uint32 sig)
 #define LX_ACT_OFF_RESTORER         (16u)
 #else
 #define LX_ACT_WORD                 ((uint32)sizeof(unsigned long))
-#define LX_ACT_BYTES                (4u * (uint32)sizeof(unsigned long))
+#define LX_ACT_BYTES                (3u * (uint32)sizeof(unsigned long))
 #define LX_ACT_OFF_HANDLER          (0u)
 #define LX_ACT_OFF_FLAGS            (1u * (uint32)sizeof(unsigned long))
-#define LX_ACT_OFF_RESTORER         (2u * (uint32)sizeof(unsigned long))
-#define LX_ACT_OFF_MASK             (3u * (uint32)sizeof(unsigned long))
+#define LX_ACT_OFF_MASK             (2u * (uint32)sizeof(unsigned long))
 #endif
 
 /* 按小端从字节流里取/放一个 LX_ACT_WORD 宽的字。不用 memcpy 强转是因为
@@ -12381,14 +12400,16 @@ static int32 lx_rt_sigaction(void *p_ctx)
         {
             return -LX_EFAULT;
         }
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
         if((lx_act_ld(&act[LX_ACT_OFF_HANDLER]) != LX_SIG_DFL) &&
            (lx_act_ld(&act[LX_ACT_OFF_HANDLER]) != LX_SIG_IGN) &&
            (lx_act_ld(&act[LX_ACT_OFF_RESTORER]) == 0UL))
         {
-            /* 没有 restorer 就没有「处理完回到哪」：拒绝，不猜一个地址。 */
+            /* ARM EABI 的返回路径是用户给的 restorer：没有就拒绝，不猜地址。 */
             s_sig_no_restorer++;
             return -LX_EINVAL;
         }
+#endif
     }
 
     if(u_old != 0UL)
@@ -12403,7 +12424,9 @@ static int32 lx_rt_sigaction(void *p_ctx)
         }
         lx_act_st(&old[LX_ACT_OFF_HANDLER],  s_sig[sig].handler);
         lx_act_st(&old[LX_ACT_OFF_FLAGS],    s_sig[sig].flags);
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
         lx_act_st(&old[LX_ACT_OFF_RESTORER], s_sig[sig].restorer);
+#endif
         lx_act_st(&old[LX_ACT_OFF_MASK],     s_sig[sig].mask);
         if(arkrtos_copy_to_user((void *)(unsigned long)u_old, old,
                                 LX_ACT_BYTES) != 0)
@@ -12416,8 +12439,12 @@ static int32 lx_rt_sigaction(void *p_ctx)
     {
         s_sig[sig].handler  = lx_act_ld(&act[LX_ACT_OFF_HANDLER]);
         s_sig[sig].flags    = lx_act_ld(&act[LX_ACT_OFF_FLAGS]);
-        s_sig[sig].restorer = lx_act_ld(&act[LX_ACT_OFF_RESTORER]);
         s_sig[sig].mask     = lx_act_ld(&act[LX_ACT_OFF_MASK]);
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+        s_sig[sig].restorer = lx_act_ld(&act[LX_ACT_OFF_RESTORER]);
+#else
+        s_sig[sig].restorer = 0UL;   /* 无 sa_restorer 字段：返回走帧尾蹦床 */
+#endif
     }
     return 0;
 }
@@ -13141,7 +13168,8 @@ static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
 
 /* 把整帧铺到用户栈上（头 + siginfo + ucontext + 被打断点快照）。
  * 返回 0 = 铺好（帧址经出参带出）；1 = 本次不投递（pending 位已放回，调用方返回 0）。 */
-static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp)
+static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp,
+                                 unsigned long *p_tramp)
 {
     uint8  on_alt = 0u;
     uint32 fbytes;
@@ -13161,7 +13189,7 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp)
         return 1u;
     }
     s_fill_on_alt = 0u;
-    total = LX_SIGFRAME_FIX_OFF + fbytes;
+    total = LX_SIGFRAME_FIX_OFF + fbytes + LX_SIGTRAMP_BYTES;
 
     if(((sa->handler & 3UL) != 0UL) ||
        (arkrtos_copy_from_user(&insn, (const void *)(unsigned long)sa->handler,
@@ -13232,6 +13260,29 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp)
     arkrtos_port_svc_frame_export(p_ctx,
                                   (void *)((uint8 *)s_sigframe +
                                            LX_SIGFRAME_FIX_OFF));
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+    /* 帧尾蹦床（见 LX_SIGTRAMP_BYTES）：ra 指到这里，返回时 a7=139 再 syscall。 */
+    {
+        uint8  *pt = (uint8 *)s_sigframe + LX_SIGFRAME_FIX_OFF + fbytes;
+        uint32  tw[2];
+        uint32  ti;
+        uint32  bi;
+
+        tw[0] = (uint32)0x03822C0BU;
+        tw[1] = (uint32)0x002B0000U;
+        for(ti = 0u; ti < 2u; ti++)
+        {
+            for(bi = 0u; bi < 4u; bi++)
+            {
+                pt[(ti * 4u) + bi] = (uint8)((tw[ti] >> (8u * bi)) & 0xFFu);
+            }
+        }
+        for(ti = 8u; ti < LX_SIGTRAMP_BYTES; ti++)
+        {
+            pt[ti] = 0u;
+        }
+    }
+#endif
     {
         int32 crc = arkrtos_copy_to_user((void *)(unsigned long)fsp, s_sigframe,
                                          total);
@@ -13244,6 +13295,11 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp)
     }
 
     *p_fsp = fsp;
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    *p_tramp = 0UL;
+#else
+    *p_tramp = fsp + (unsigned long)LX_SIGFRAME_FIX_OFF + (unsigned long)fbytes;
+#endif
     return 0u;
 }
 
@@ -13251,9 +13307,17 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp)
  * 任一处 set_user_reg 失败就回滚屏蔽字并还回 pending 位。
  * 返回 0 = 已进入 handler，1 = 没进去（调用方返回 0）。 */
 static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
-                             unsigned long fsp)
+                             unsigned long fsp, unsigned long tramp)
 {
     uint32 saved_blocked = s_sig_blocked;
+    unsigned long ra;
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    ra = sa->restorer;
+    (void)tramp;
+#else
+    ra = tramp;         /* 帧尾蹦床：a7=139 再 syscall 进 rt_sigreturn */
+#endif
 
     if((sa->flags & LX_SA_NODEFER) == 0UL)
     {
@@ -13267,7 +13331,7 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
      * 就跳进 handler；任何一步失败都不能留下「era 已指向 handler、sp 还没指
      * 向帧」的半截现场，所以唯一的跳转点排在最后（此前 era 先写，SP 失败时
      * 会留下半个现场，宿主用例抓到过）。 */
-    if((arkrtos_port_svc_set_user_reg(p_ctx, LX_UREG_RA, sa->restorer) != 0) ||
+    if((arkrtos_port_svc_set_user_reg(p_ctx, LX_UREG_RA, ra) != 0) ||
        (arkrtos_port_svc_set_user_reg(p_ctx, LX_UREG_SP, fsp) != 0) ||
        (((sa->flags & LX_SA_SIGINFO) != 0UL) &&
         ((arkrtos_port_svc_set_user_reg(p_ctx, LX_UREG_A1,
@@ -13626,6 +13690,7 @@ static uint32 lx_signal_deliver(void *p_ctx, int32 rc)
 {
     uint32 sig;
     unsigned long fsp;
+    unsigned long tramp;
     lx_sigaction_t *sa;
 
     (void)rc;
@@ -13643,12 +13708,12 @@ static uint32 lx_signal_deliver(void *p_ctx, int32 rc)
      * 路径继续，而不是带着「没被打断」的假设返回临界区中间。 */
     (void)lx_rseq_fixup(p_ctx);
 
-    if(lx_sig_build_frame(p_ctx, sig, &fsp) != 0u)
+    if(lx_sig_build_frame(p_ctx, sig, &fsp, &tramp) != 0u)
     {
         return 0u;
     }
 
-    if(lx_sig_install(p_ctx, sig, sa, fsp) == 0u)
+    if(lx_sig_install(p_ctx, sig, sa, fsp, tramp) == 0u)
     {
         /* 帧真落在备用栈上：记下「现在在备用栈上」。sigaltstack 的查询
          * （SS_ONSTACK）与「在栈上不许换栈」的判据都读它。 */
@@ -14152,14 +14217,14 @@ static void lx_sock_ctx_clear(int32 task_id)
     s_sockctx[task_id - 1].rmto_deadline = 0u;
     for(i = 0u; i < 6u; i++)
     {
-        s_sockctx[task_id - 1].arg[i] = 0u;
+        s_sockctx[task_id - 1].arg[i] = 0ul;
     }
 }
 
 /* 重放时参数已经不在寄存器里（a0 被 lx_finish 清成 0），所以每个 socket 处理
  * 函数都必须先经过这里：armed=0 时把这次调用的 6 个参数抄进本任务的槽，
  * armed=1 时反过来从槽里取。两种情况 r[] 都是权威值。 */
-static void lx_sock_load(int32 me, void *p_ctx, uint32 *r)
+static void lx_sock_load(int32 me, void *p_ctx, unsigned long *r)
 {
     uint32 i;
 
@@ -14173,7 +14238,7 @@ static void lx_sock_load(int32 me, void *p_ctx, uint32 *r)
     }
     for(i = 0u; i < 6u; i++)
     {
-        r[i] = (uint32)ARKRTOS_SVC_ARG(p_ctx, i);
+        r[i] = ARKRTOS_SVC_ARG(p_ctx, i);
         s_sockctx[me - 1].arg[i] = r[i];
     }
 }
@@ -14221,12 +14286,20 @@ static int32 lx_sock_replay(void *p_ctx, int32 me)
  * 一次 net 请求至少要一个往返（提交 → 服务任务执行 → 取回结果），所以任何一个
  * socket 系统调用都必然经历一次重放 —— 这也是为什么参数必须落在本任务的槽里。 */
 static int32 lx_sock_submit(void *p_ctx, int32 me, uint32 op,
-                            uint32 a1, uint32 a2, uint32 a3,
-                            uint32 a4, uint32 a5, int32 *p_res)
+                            unsigned long a1, unsigned long a2,
+                            unsigned long a3, unsigned long a4,
+                            unsigned long a5, int32 *p_res)
 {
     int32 rc;
 
-    rc = arkrtos_net_call(op, a1, a2, a3, a4, a5);
+    /* net 服务的请求块是 32 位字（ARKRTOS_NET_ARG_WORDS 个
+     * arkrtos_svc_arg_t），用户指针进 net 前在这里收窄一次。LA64 的 Linux
+     * 用户窗口在 4 GB 以上（WIN_VA=0x120000000），所以 AF_INET 收发/地址类
+     * 子命令的指针参数仍受这条边界限制；本层自己的 copy_from_user 路径
+     * （AF_UNIX / readv / writev / io_uring ACCEPT 地址）不走 net，是 64 位
+     * 的。边界写在 docs/已知限制.md。 */
+    rc = arkrtos_net_call(op, (uint32)a1, (uint32)a2, (uint32)a3,
+                          (uint32)a4, (uint32)a5);
     if((rc == ARKRTOS_NET_EPENDING) || (rc == ARKRTOS_NET_EBUSY))
     {
         return lx_sock_replay(p_ctx, me);
@@ -15022,7 +15095,7 @@ static int32 lx_sock_create_core(void *p_ctx, int32 me, int32 domain,
 static int32 lx_socket(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
 
     me = lx_sock_me_ok();
     if(me < 0)
@@ -15041,7 +15114,7 @@ static int32 lx_socket(void *p_ctx)
 static int32 lx_bind(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 ip = 0u;
     uint32 port = 0u;
     int32  idx;
@@ -15080,7 +15153,7 @@ static int32 lx_bind(void *p_ctx)
 static int32 lx_listen(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 backlog;
     int32  idx;
     int32  res = 0;
@@ -15131,7 +15204,7 @@ static int32 lx_listen(void *p_ctx)
 static int32 lx_accept(void *p_ctx, uint8 with_flags)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 extra = 0u;
     uint32 ip = 0u;
     uint32 port = 0u;
@@ -15223,7 +15296,7 @@ static int32 lx_accept(void *p_ctx, uint8 with_flags)
     }
 
     rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_GETPEERNAME, (uint32)newh,
-                        (uint32)(r[1] + 4ul), r[1], 0u, 0u, &res);
+                        r[1] + 4ul, r[1], 0u, 0u, &res);
     if(rc != 0)
     {
         return rc;
@@ -15254,7 +15327,7 @@ static int32 lx_accept(void *p_ctx, uint8 with_flags)
 static int32 lx_connect(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 ip = 0u;
     uint32 port = 0u;
     int32  idx;
@@ -15313,7 +15386,7 @@ static int32 lx_connect(void *p_ctx)
 static int32 lx_sendto(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 ip = 0u;
     uint32 port = 0u;
     int32  idx;
@@ -15368,7 +15441,7 @@ static int32 lx_sendto(void *p_ctx)
 static int32 lx_recvfrom(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 ip = 0u;
     uint32 port = 0u;
     int32  idx;
@@ -15399,7 +15472,7 @@ static int32 lx_recvfrom(void *p_ctx)
     {
         rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_RECVFROM,
                             (uint32)s_fd[idx].net, r[1], r[2],
-                            (uint32)(r[4] + 4ul), r[4], &res);
+                            r[4] + 4ul, r[4], &res);
     }
     else
     {
@@ -15439,7 +15512,7 @@ static int32 lx_recvfrom(void *p_ctx)
 static int32 lx_setsockopt(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 val = 0u;
     int32  idx;
     int32  nopt;
@@ -15512,7 +15585,7 @@ static int32 lx_setsockopt(void *p_ctx)
 static int32 lx_getsockopt(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 val = 0u;
     uint32 len;
     uint32 four = 4u;
@@ -15616,7 +15689,7 @@ static int32 lx_getsockopt(void *p_ctx)
 static int32 lx_sock_name(void *p_ctx, uint8 peer)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 ip = 0u;
     uint32 port = 0u;
     uint32 op;
@@ -15646,7 +15719,7 @@ static int32 lx_sock_name(void *p_ctx, uint8 peer)
         return (rc == 0) ? 0 : rc;
     }
     rc = lx_sock_submit(p_ctx, me, op, (uint32)s_fd[idx].net,
-                        (uint32)(r[1] + 4ul), r[1], 0u, 0u, &res);
+                        r[1] + 4ul, r[1], 0u, 0u, &res);
     if(rc != 0)
     {
         return rc;
@@ -15663,7 +15736,7 @@ static int32 lx_sock_name(void *p_ctx, uint8 peer)
 static int32 lx_shutdown(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     int32  idx;
     int32  res = 0;
     int32  rc;
@@ -15725,7 +15798,7 @@ static int32 lx_sock_rw_body(void *p_ctx, uint32 op, int32 me, int32 fd,
         return -LX_EMSGSIZE;
     }
     rc = lx_sock_submit(p_ctx, me, op, (uint32)s_fd[idx].net,
-                        (uint32)ubuf, want, 0u, 0u, &res);
+                        ubuf, want, 0u, 0u, &res);
     if(rc == LX_RET_RETRY)
     {
         return LX_RET_RETRY;
@@ -15741,7 +15814,7 @@ static int32 lx_sock_rw_body(void *p_ctx, uint32 op, int32 me, int32 fd,
 static int32 lx_sock_read(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
 
     me = lx_sock_me_ok();
     if(me < 0)
@@ -15756,7 +15829,7 @@ static int32 lx_sock_read(void *p_ctx)
 static int32 lx_sock_write(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
 
     me = lx_sock_me_ok();
     if(me < 0)
@@ -15775,7 +15848,7 @@ static int32 lx_sock_write(void *p_ctx)
 static int32 lx_sock_close(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     int32  idx;
     int32  res = 0;
     int32  rc;
@@ -18251,14 +18324,14 @@ static int32 lx_sendmsg_net_f(void *p_ctx, int32 me, const lx_fd_t *f,
     {
         rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_SENDTO,
                             (uint32)f->net,
-                            (uint32)(arkrtos_uptr_t)s_msg_buf, total, ip, port,
+                            (arkrtos_uptr_t)s_msg_buf, total, ip, port,
                             &res);
     }
     else
     {
         rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_SEND,
                             (uint32)f->net,
-                            (uint32)(arkrtos_uptr_t)s_msg_buf, total, 0u, 0u,
+                            (arkrtos_uptr_t)s_msg_buf, total, 0u, 0u,
                             &res);
     }
     if(rc == -LX_EAGAIN)
@@ -18337,15 +18410,15 @@ static int32 lx_recvmsg_net_f(void *p_ctx, int32 me, const lx_fd_t *f,
          * lx_msg_addr_out 按调用方给的容量做（net 只会写这 8 字节）。 */
         rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_RECVFROM,
                             (uint32)f->net,
-                            (uint32)(arkrtos_uptr_t)s_msg_buf, want,
-                            (uint32)(arkrtos_uptr_t)(m->name + 4ul),
-                            (uint32)(arkrtos_uptr_t)m->name, &res);
+                            (arkrtos_uptr_t)s_msg_buf, want,
+                            (arkrtos_uptr_t)(m->name + 4ul),
+                            (arkrtos_uptr_t)m->name, &res);
     }
     else
     {
         rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_RECV,
                             (uint32)f->net,
-                            (uint32)(arkrtos_uptr_t)s_msg_buf, want, 0u, 0u,
+                            (arkrtos_uptr_t)s_msg_buf, want, 0u, 0u,
                             &res);
     }
     if(rc == -LX_EAGAIN)
@@ -18424,7 +18497,7 @@ static int32 lx_recvmsg_core(void *p_ctx, int32 me, int32 fd, unsigned long umsg
 static int32 lx_sendmsg(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     int32  rc;
 
     me = lx_sock_me_ok();
@@ -18440,7 +18513,7 @@ static int32 lx_sendmsg(void *p_ctx)
 static int32 lx_recvmsg(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     int32  rc;
 
     me = lx_sock_me_ok();
@@ -18458,7 +18531,7 @@ static int32 lx_recvmsg(void *p_ctx)
 static int32 lx_sendmmsg(void *p_ctx)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 i;
     int32  rc;
     int32  sent = 0;
@@ -18519,7 +18592,7 @@ static int32 lx_sendmmsg(void *p_ctx)
 static int32 lx_recvmmsg(void *p_ctx, uint32 layout)
 {
     int32  me;
-    uint32 r[6];
+    unsigned long r[6];
     uint32 i;
     int32  rc;
     int32  got = 0;
@@ -18666,7 +18739,7 @@ static int32 lx_readv(void *p_ctx)
 
         if(me >= 0)
         {
-            uint32 r[6];
+            unsigned long r[6];
 
             /* 重放时 a0 已被清成 0（见 lx_sock_load），三个参数必须从本任务
              * 的槽里取回，否则第二次进来会当成「读 fd 0」——静默走控制台。 */
@@ -18758,7 +18831,7 @@ static int32 lx_writev(void *p_ctx)
 
         if(me >= 0)
         {
-            uint32 r[6];
+            unsigned long r[6];
 
             lx_sock_load(me, p_ctx, r);
             fd   = (int32)r[0];
@@ -18836,6 +18909,15 @@ static int32 lx_writev(void *p_ctx)
  * 要按调用号的布局写回（403 clock_gettime64 是 time64、113 是目标自然宽度）。 */
 static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms);
 
+/* T123：墙钟口径。这台机器没有 RTC，但 bash/tar/sqlite3 在启动与计时路径
+ * 上都会读 CLOCK_REALTIME / gettimeofday；回 -ENOSYS 会把「有墙钟」说成
+ * 「内核没有这个接口」，调用方会走「老内核」分支。现在的口径：墙钟 = 单调
+ * 开机时长 + 纪元偏移，偏移初值 0（即从 1970-01-01 00:00:00 起按开机时长
+ * 走时），set 类调用仍按非特权回 -EPERM。有 RTC 的板子以后只需在初始化时
+ * 把偏移设成「RTC 时刻 - 开机时长」，读墙钟与按墙钟绝对等待的路径都只认
+ * 这一个变量（口径变更记在 T123 判据 §4 与 docs/已知限制）。 */
+static uint32 s_wall_epoch_ms = 0u;
+
 static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
 {
     uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -18847,18 +18929,17 @@ static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
         return -LX_EFAULT;
     }
 
-    /* 这台机器没有墙钟：CLOCK_REALTIME 明确回 -ENOSYS，不拿开机时长
-     * 冒充"现在几点"。 */
-    if(clk == LX_CLOCK_REALTIME)
-    {
-        return -LX_ENOSYS;
-    }
-    if((clk != LX_CLOCK_MONOTONIC) && (clk != LX_CLOCK_MONOTONIC_RAW))
+    if((clk != LX_CLOCK_REALTIME) && (clk != LX_CLOCK_MONOTONIC) &&
+       (clk != LX_CLOCK_MONOTONIC_RAW))
     {
         return -LX_EINVAL;
     }
 
     ms = arkrtos_kernel_get_time();     /* 内核毫秒计数 */
+    if(clk == LX_CLOCK_REALTIME)
+    {
+        ms += s_wall_epoch_ms;          /* T123：墙钟 = 开机时长 + 纪元偏移 */
+    }
 
     /* 落点按调用号的布局铺：113 是「目标自然宽度」（LA64 两个 8 字节、RV32
      * 两个 4 字节），403 是 time64（两个 8 字节，与目标字长无关）。绝不按
@@ -19065,6 +19146,10 @@ static int32 lx_sleep_core(void *p_ctx, unsigned long ua, unsigned long urem,
     else if(absolute != 0)
     {
         dl = req;                           /* 绝对时刻本身就是截止点 */
+        if(absolute == 2)
+        {
+            dl -= s_wall_epoch_ms;          /* T123：墙钟绝对时刻 → 单调坐标 */
+        }
     }
     else
     {
@@ -19118,21 +19203,19 @@ static int32 lx_nanosleep(void *p_ctx, uint8 layout)
 /* clock_nanosleep(clockid, flags, rqtp)。带 TIMER_ABSTIME 时 rqtp 是单调
  * 时钟上的绝对时刻；不带时是相对时长。
  *
- * CLOCK_REALTIME 明确 -ENOSYS：这台机器没有墙钟（与 clock_gettime 同一条
- * 口径），拿开机时长冒充「现在几点」会让程序算出错误的绝对时刻。
+ * T123：CLOCK_REALTIME 与 clock_gettime 同口径（墙钟 = 开机时长 + 纪元
+ * 偏移）。带 TIMER_ABSTIME 时把 2 传给 lx_sleep_core，由它把墙钟绝对时刻
+ * 减掉纪元偏移换成单调坐标；相对时长与时钟种类无关。
  * 未知 clockid 与未知 flags 位都按 Linux 回 -EINVAL，不做「忽略未知位」。 */
 static int32 lx_clock_nanosleep(void *p_ctx, uint8 layout)
 {
     uint32        clk   = ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32        flags = ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long ua    = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32         abs;
 
-    if(clk == LX_CLOCK_REALTIME)
-    {
-        lx_sleep_forget();
-        return -LX_ENOSYS;
-    }
-    if((clk != LX_CLOCK_MONOTONIC) && (clk != LX_CLOCK_MONOTONIC_RAW))
+    if((clk != LX_CLOCK_REALTIME) && (clk != LX_CLOCK_MONOTONIC) &&
+       (clk != LX_CLOCK_MONOTONIC_RAW))
     {
         lx_sleep_forget();
         return -LX_EINVAL;
@@ -19142,8 +19225,12 @@ static int32 lx_clock_nanosleep(void *p_ctx, uint8 layout)
         lx_sleep_forget();
         return -LX_EINVAL;          /* TIMER_CANCEL 一族本层没有 */
     }
-    return lx_sleep_core(p_ctx, ua, 0ul, layout,
-                         ((flags & (uint32)LX_TIMER_ABSTIME) != 0u) ? 1 : 0);
+    abs = ((flags & (uint32)LX_TIMER_ABSTIME) != 0u) ? 1 : 0;
+    if((clk == LX_CLOCK_REALTIME) && (abs != 0))
+    {
+        abs = 2;                    /* 墙钟绝对时刻，lx_sleep_core 里换坐标 */
+    }
+    return lx_sleep_core(p_ctx, ua, 0ul, layout, abs);
 }
 
 /* sethostname/setdomainname 存下来的两个 utsname 字段（uname 读同一份；
@@ -19357,6 +19444,7 @@ static int32 lx_pread64(void *p_ctx)
 #define LX_VFS_ENAMETOOLONG         (-13)
 #define LX_VFS_ELOOP                (-14)
 #define LX_VFS_ENXIO                (-16)
+#define LX_VFS_EPERM                (-17)   /* T123：单身份内核下 chown 到别的属主 */
 
 /* 进程的 umask。Linux 是「文件创建时按它清位」；本层没有按 mode 建文件的
  * 路径（openat 建文件是 -EROFS、VFS 的 mkdir 不带 mode），所以它只被记账
@@ -19572,6 +19660,7 @@ static int32 lx_vfs_to_errno(int32 arc)
     case LX_VFS_ENAMETOOLONG:   return -LX_ENAMETOOLONG;
     case LX_VFS_ELOOP:          return -LX_ELOOP;
     case LX_VFS_ENXIO:          return -LX_ENXIO;
+    case LX_VFS_EPERM:          return -LX_EPERM;
     case LX_VFS_EIO:
     default:                    return -LX_EIO;
     }
@@ -21231,17 +21320,15 @@ static int32 lx_prlimit64(void *p_ctx)
 }
 
 /* clock_getres(114) / ARM 406（time64）。分辨率 = 一个 tick = 1 ms。
- * CLOCK_REALTIME 与 clock_gettime 同口径：本机没有墙钟，如实 -ENOSYS。 */
+ * T123：CLOCK_REALTIME 与 clock_gettime 同口径（墙钟 = 开机时长 + 纪元
+ * 偏移），分辨率同样是 1 ms。 */
 static int32 lx_clock_getres(void *p_ctx, uint8 layout)
 {
     uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long ures = ARKRTOS_SVC_ARG(p_ctx, 1u);
 
-    if(clk == LX_CLOCK_REALTIME)
-    {
-        return -LX_ENOSYS;
-    }
-    if((clk != LX_CLOCK_MONOTONIC) && (clk != LX_CLOCK_MONOTONIC_RAW))
+    if((clk != LX_CLOCK_REALTIME) && (clk != LX_CLOCK_MONOTONIC) &&
+       (clk != LX_CLOCK_MONOTONIC_RAW))
     {
         return -LX_EINVAL;
     }
@@ -21524,8 +21611,8 @@ static int32 lx_statx(void *p_ctx)
  *     getpgid/getsid 对别人的号回 -ESRCH —— 没有登记过的进程就是不存在。
  *   - getrusage/times：**没有 CPU 计时**，所以报的是开机以来的墙钟毫秒，
  *     并在返回值里如实体现；不是把「不知道」写成 0。
- *   - clock_settime：既没有墙钟、也没有特权模型，-EPERM（Linux 上无特权
- *     设置时间也是 EPERM，语义一致）。
+ *   - clock_settime：墙钟有了（T123），但没有特权模型，设置时间仍 -EPERM
+ *     （Linux 上无特权设置时间也是 EPERM，语义一致）。
  * ============================================================ */
 
 #define LX_RUSAGE_BYTES             (144u)  /* 64 位目标：2×timeval(16)+14×long */
@@ -21579,7 +21666,7 @@ static int32 lx_fsync(void *p_ctx)
     return -LX_EINVAL;              /* 管道 / socket / 控制台：Linux 同义 */
 }
 
-/* clock_settime(112) / clock_settime64(407)。没有墙钟，也没有特权模型：
+/* clock_settime(112) / clock_settime64(407)。墙钟有（T123），但没有特权模型：
  * 两个都给 -EPERM，与 Linux 上非特权调用一致，不假装设过。 */
 static int32 lx_clock_settime(void *p_ctx)
 {
@@ -21587,16 +21674,48 @@ static int32 lx_clock_settime(void *p_ctx)
     return -LX_EPERM;
 }
 
-/* gettimeofday(169)：这台机器没有墙钟（与 clock_gettime(CLOCK_REALTIME) 同一条
- * 口径），如实 -ENOSYS，不拿开机时长冒充「现在几点」。tz 参数 Linux 早已
- * 忽略，这里连读都不读它 —— 读了只会多一条走不到的 EFAULT 分支。 */
+/* gettimeofday(169)：T123 起与 clock_gettime(CLOCK_REALTIME) 同一口径
+ * （墙钟 = 开机时长 + 纪元偏移）。struct timeval 的两个字段是目标 ABI 的
+ * long：ILP32 是 8 字节（两个 4 字节），LP64 是 16 字节（两个 8 字节），
+ * 所以按 LX_ABI_ILP32 分开铺，不靠宿主 long 的宽度。tv 为 NULL 时什么都
+ * 不写、回 0（Linux 同义）；tz 参数 Linux 早已忽略，这里连读都不读它。 */
 static int32 lx_gettimeofday(void *p_ctx)
 {
-    (void)p_ctx;
-    return -LX_ENOSYS;
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 ms;
+
+    if(ua == 0ul)
+    {
+        return 0;
+    }
+    ms = arkrtos_kernel_get_time() + s_wall_epoch_ms;
+#if (LX_ABI_ILP32 == 1)
+    {
+        int32 tv[2];
+
+        tv[0] = (int32)(ms / 1000u);
+        tv[1] = (int32)((ms % 1000u) * 1000u);      /* 微秒 */
+        if(arkrtos_copy_to_user((void *)ua, tv, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+#else
+    {
+        long tv[2];
+
+        tv[0] = (long)(ms / 1000u);
+        tv[1] = (long)((ms % 1000u) * 1000u);
+        if(arkrtos_copy_to_user((void *)ua, tv, (uint32)sizeof(tv)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+#endif
+    return 0;
 }
 
-/* settimeofday(170)：没有墙钟可设、也没有特权模型；与 clock_settime 回同一个
+/* settimeofday(170)：没有特权模型可设墙钟；与 clock_settime 回同一个
  * -EPERM（Linux 上非特权调用就是这个），不假装设过。 */
 static int32 lx_settimeofday(void *p_ctx)
 {
@@ -24646,8 +24765,8 @@ static int32 lx_tspec_check(long long sec, long long nsec)
 /* utimensat(88) / ARM 348 / ARM 412。
  *
  * 四条与 Linux 对齐的判据：
- *   1) times == NULL ≡ 两个时间都设成「现在」。本机没有墙钟，用**开机秒数**，
- *      与 ramfs 自己盖的时间戳同一个时钟域（见已知限制，不冒充 epoch）；
+ *   1) times == NULL ≡ 两个时间都设成「现在」：取墙钟（T123：开机时长 +
+ *      纪元偏移，初值 0），与 clock_gettime(CLOCK_REALTIME) 同一口径；
  *   2) 每一半可以是 UTIME_NOW / UTIME_OMIT，也可以是一个具体时刻；
  *   3) atime 我们**不存**：只校验、不落盘，mtime = UTIME_OMIT 时仍要确认路径
  *      存在（Linux 会），然后回 0；
@@ -24693,7 +24812,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
         }
     }
 
-    now = arkrtos_kernel_get_time() / 1000u;
+    now = (arkrtos_kernel_get_time() + s_wall_epoch_ms) / 1000u;   /* T123：墙钟 */
     if(utimes == 0ul)
     {
         rc = arkrtos_vfs_app_utimes(path, now);
@@ -28989,7 +29108,7 @@ static uint8 lx_futex_sig_pending(void)
  * 绝对时刻用 32 位毫秒表示时只保留「从现在起 2^31-1 ms 以内」的部分，
  * 更远的按上限处理；这样到期判定可以用 int32 差值，不受计数回绕影响。 */
 static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
-                             uint32 *p_dl)
+                             uint32 rt, uint32 *p_dl)
 {
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 3u);
     long long     sec;
@@ -29025,6 +29144,10 @@ static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
     now = arkrtos_kernel_get_time();
     if(abs_flag != 0u)
     {
+        if(rt != 0u)
+        {
+            ms -= s_wall_epoch_ms;              /* T123：墙钟绝对时刻 → 单调坐标 */
+        }
         if((int32)(ms - now) <= 0)
         {
             *p_dl = now;                        /* 已经过去：立刻到期 */
@@ -29065,8 +29188,9 @@ static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
 *              有键；栈上的字（不在窗口里）如实回 -ENOSYS；
 *            - FD 类 op（2）以及 13/14 一律 -ENOSYS；PI 类 5..8 与 PI 条件
  *              变量的 11/12 有实现（偏差见 §8.4 / §8.4b）；
-*            - 本机没有墙钟，FUTEX_CLOCK_REALTIME 带 timeout 时如实
-*              -ENOSYS（不拿开机时长冒充绝对时刻）；
+*            - T123 起墙钟 = 开机时长 + 纪元偏移（初值 0），
+*              FUTEX_CLOCK_REALTIME + WAIT_BITSET 的 timeout 按墙钟绝对时刻
+*              走；其它 op 配 FUTEX_CLOCK_REALTIME 仍 -ENOSYS；
 *            - 本内核没有无限睡眠：等待按 LX_WAIT_SLICE_MS 时间片重放，没
 *              给 timeout 时重放醒来只要值没变就继续睡（Linux 语义一致）；
 *            - 被 requeue 的等待者把「期望值」更新为 uaddr2 上的当前字：
@@ -29356,7 +29480,7 @@ static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
                 return rc;
             }
         }
-        rc = lx_futex_timeout(p_ctx, 0u, layout, &dl);
+        rc = lx_futex_timeout(p_ctx, 0u, layout, 0u, &dl);
         if(rc < 0)
         {
             return rc;
@@ -29661,7 +29785,7 @@ static int32 lx_futex_pi(void *p_ctx, uint8 layout, uint32 op,
                 return rc;
             }
         }
-        rc = lx_futex_timeout(p_ctx, 0u, layout, &dl);
+        rc = lx_futex_timeout(p_ctx, 0u, layout, 0u, &dl);
         if(rc < 0)
         {
             return rc;
@@ -29780,18 +29904,12 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
         return -LX_EFAULT;
     }
 
-    /* CLOCK_REALTIME 只有 WAIT_BITSET 用得到；本机没有墙钟，带了 timeout
-     * 就如实 -ENOSYS。没带 timeout 时这面旗没有作用对象，直接忽略。 */
-    if(rt != 0u)
+    /* CLOCK_REALTIME 只有 WAIT_BITSET 用得到（Linux 对别的 op 配这面旗也回
+     * -ENOSYS）；T123 起墙钟存在，WAIT_BITSET 的 timeout 按墙钟绝对时刻走
+     * （lx_futex_timeout 里减纪元偏移换成单调坐标）。 */
+    if((rt != 0u) && (op != (uint32)LX_FUTEX_WAIT_BITSET))
     {
-        if(op != (uint32)LX_FUTEX_WAIT_BITSET)
-        {
-            return -LX_ENOSYS;
-        }
-        if(ARKRTOS_SVC_ARG(p_ctx, 3u) != 0ul)
-        {
-            return -LX_ENOSYS;
-        }
+        return -LX_ENOSYS;
     }
 
     /* PI 条件变量的两档：先于通用路径，因为它们要看两个地址、而且
@@ -30083,7 +30201,7 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
         }
         trc = lx_futex_timeout(p_ctx,
                                (op == (uint32)LX_FUTEX_WAIT_BITSET) ? 1u : 0u,
-                               layout, &dl);
+                               layout, rt, &dl);
         if(trc < 0)
         {
             return trc;
@@ -30233,16 +30351,10 @@ static int32 lx_futex_waitv(void *p_ctx)
         return -LX_EINVAL;
     }
     if((clockid != (uint32)LX_CLOCK_MONOTONIC) &&
-       (clockid != (uint32)LX_CLOCK_MONOTONIC_RAW))
+       (clockid != (uint32)LX_CLOCK_MONOTONIC_RAW) &&
+       (clockid != (uint32)LX_CLOCK_REALTIME))
     {
-        if(clockid != (uint32)LX_CLOCK_REALTIME)
-        {
-            return -LX_EINVAL;
-        }
-        if(utimeout != 0ul)
-        {
-            return -LX_ENOSYS;      /* 本机没有墙钟，不拿开机时长冒充绝对时刻 */
-        }
+        return -LX_EINVAL;
     }
     if(utimeout != 0ul)
     {
@@ -30261,6 +30373,10 @@ static int32 lx_futex_waitv(void *p_ctx)
         else
         {
             dl = ((uint32)sec * 1000u) + (uint32)(nsec / 1000000LL);
+        }
+        if(clockid == (uint32)LX_CLOCK_REALTIME)
+        {
+            dl -= s_wall_epoch_ms;  /* T123：墙钟绝对时刻 → 单调坐标（偏移初值 0） */
         }
         /* timeout 是**绝对**时刻；已经过去就当场 -ETIMEDOUT，不白睡一个片。 */
         if((int32)(dl - arkrtos_kernel_get_time()) <= 0)
@@ -37545,13 +37661,13 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             if(opcode == LX_URING_OP_SEND)
             {
                 rc = lx_sock_submit(p_ctx, me, (uint32)ARKRTOS_NET_SUB_SEND,
-                                    (uint32)f->net, (uint32)addr, want,
+                                    (uint32)f->net, (unsigned long)addr, want,
                                     0u, 0u, &res);
             }
             else
             {
                 rc = lx_sock_submit(p_ctx, me, (uint32)ARKRTOS_NET_SUB_RECV,
-                                    (uint32)f->net, (uint32)u_addr, want,
+                                    (uint32)f->net, u_addr, want,
                                     0u, 0u, &res);
             }
             if(rc == LX_RET_RETRY)
@@ -37671,8 +37787,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         int32         newh;
         uint32        fi;
         uint32        sf = 0u;
-        unsigned long ua = (unsigned long)(uint32)addr;
-        unsigned long uo = (unsigned long)(uint32)off;
+        unsigned long ua = (unsigned long)addr;
+        unsigned long uo = (unsigned long)off;
 
         if((len != 0u) || (bindex != 0u) ||
            ((f28 & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC)) != 0u))
@@ -37781,7 +37897,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             uint32 port = 0u;
 
             rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_GETPEERNAME,
-                                (uint32)newh, (uint32)(ua + 4ul), (uint32)ua,
+                                (uint32)newh, ua + 4ul, ua,
                                 0u, 0u, &res);
             if(rc != 0)
             {
@@ -38112,7 +38228,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 return lx_uring_zc_done(oi, -LX_EMSGSIZE, ioprio);
             }
             rc = lx_sock_submit(p_ctx, me, (uint32)ARKRTOS_NET_SUB_SEND,
-                                (uint32)f->net, (uint32)ubuf, want, 0u, 0u,
+                                (uint32)f->net, ubuf, want, 0u, 0u,
                                 &res);
             if(rc == LX_RET_RETRY)
             {

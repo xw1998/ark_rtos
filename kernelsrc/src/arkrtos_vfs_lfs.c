@@ -304,7 +304,9 @@ static int32_t lfs_stat(struct ark_vfs_mnt *mnt, const char *rel,
     if (arkrtos_fs_stat_path(abs, &size, &is_dir) != 0) { return ARK_E_NOENT; }
     /* littlefs 不存访问位，也不存属主。这里报告的是本挂载点生效的默认值
      * （目录 0755 / 文件 0644、属主 0:0），不是「量到的」值；改不了它们，
-     * 所以本驱动没有 chmod/chown 回调，调用方会拿到 NOSYS 而不是假成功。 */
+     * 所以本驱动没有 chmod/chown 回调：chmod 会拿到 NOSYS；chown 由 VFS
+     * 核心按单身份内核处理（uid/gid ∈ {0, -1} 是 no-op 成功，别的属主回
+     * ARK_E_PERM），不再把「同一个属主」说成 NOSYS（T123）。 */
     st->mode  = (uint32_t)((is_dir != 0u) ? (ARK_S_IFDIR | ARK_S_DEFAULT_DIR)
                                           : (ARK_S_IFREG | ARK_S_DEFAULT_FILE));
     st->size  = (ark_off_t)size;

@@ -852,6 +852,18 @@ static void test_facade_io(void)
     CK_I(arkrtos_vfs_chown("/tmp/a.txt", 1u, 2u), 0);
     CK_I(arkrtos_vfs_chown("/nope", 1u, 2u), ARK_E_NOENT);
 
+    /* T123：后端没有 chown 回调（devfs / littlefs）时的口径。单身份内核下
+     * uid/gid ∈ {0, -1} 是 no-op 成功，别的属主回 ARK_E_PERM（不是 NOSYS）。
+     * 现挂一个独立的 devfs 挂点（不依赖前面用例对 /dev 的处置），验完摘掉。 */
+    CK_I(ark_vfs_mount("devfs", "/chownx", &g_devfs, NULL, 0u, NULL), ARK_VFS_OK);
+    CK_I(arkrtos_vfs_chown("/chownx/x", 0u, 0u), 0);
+    CK_I(arkrtos_vfs_chown("/chownx/x", 0u, 0xFFFFFFFFu), 0);
+    CK_I(arkrtos_vfs_chown("/chownx/x", 0xFFFFFFFFu, 0xFFFFFFFFu), 0);
+    CK_I(arkrtos_vfs_chown("/chownx/x", 1u, 0u), ARK_E_PERM);
+    CK_I(arkrtos_vfs_chown("/chownx/x", 0u, 2u), ARK_E_PERM);
+    CK(strcmp(arkrtos_vfs_error_name(ARK_E_PERM), "operation not permitted") == 0);
+    CK_I(arkrtos_vfs_umount("/chownx"), 0);
+
     /* B5b：元数据门面（stat_meta / chmod / chown / utimes）——ABI 层的唯一事实源 */
     {
         arkrtos_vfs_app_meta_t meta;

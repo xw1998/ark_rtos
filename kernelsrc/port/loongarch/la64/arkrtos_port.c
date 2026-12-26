@@ -34,7 +34,8 @@
 *
 *          ## 已经知道的边界（不得当成「已有隔离」对外表述）
 *
-*          1) **PLV3 用户态隔离已打开**（ARKRTOS_USE_PRIV=1）：内核低 16 MB、
+*          1) **PLV3 用户态隔离已打开**（ARKRTOS_USE_PRIV=1）：内核低 20 MB
+*             （RAM 16 MB 档；RAM 8 MB 档仍是 16 MB）、
 *             内核 UART 都是 PLV0 页，App 只拿到一页 2 MB（PLV3）加一页 UART
 *             别名。App 碰内核页 = PPI(7)、碰未映射地址 = 重填异常(1/2/3)、
 *             执行 CSR = IPE(14)，三条都走内核的故障恢复而不是停机。
@@ -580,13 +581,15 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
  *
  *          | 区域                       | VA            | PS | PLV | 权限 |
  *          |----------------------------|---------------|----|-----|------|
- *          | 内核低 16 MB（镜像/数据/栈）| 0x00000000   | 22 |  0  | RWX  |
+ *          | 内核低 20 MB（镜像/数据/栈）| 0x00000000   | 22 |  0  | RWX  |
  *          | 内核 UART                  | 0x1FE00000    | 12 |  0  | RW   |
  *          | App 页（代码/数据/栈）     | APP_BASE      | 20 |  3  | RWX  |
  *          | App 的 UART 别名           | APP_UART 页   | 12 |  3  | RW   |
  *
  *          一条条目管「偶页 + 奇页」两页（LO1 的 PA 恒等于 LO0 + 2^PS），
- *          所以 PS=22 的一条覆盖 8 MB，低 16 MB 两条就够。
+ *          所以 PS=22 的一条覆盖 8 MB：RAM 8 MB 档低 16 MB 两条就够；
+ *          RAM 16 MB 档（T123）内核段到 0x01400000，第三条 PS=22 覆盖
+ *          0x01000000~0x017FFFFF（条件编译，见 la_mmu_fill_static）。
  *
  *          PLV3 的页对 PLV0 **也**可访问（RPLV=0 时判 PLV <= 条目 PLV），
  *          于是内核读写 App 页（trap 帧、栈帧重建）不用额外映射，
@@ -744,8 +747,9 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
  *          那一小段打开：之后运行期写的条目（动态 alias、换 App 窗口）
  *          是本核运行期状态，不进快照。
  *
- *          上限 8 条，实际用量 5 条（内核两条 PS=22、内核 UART、App UART
- *          别名、帧池）。溢出**不静默丢条目**：置 s_pg_snap_overflow，
+ *          上限 8 条，实际用量随配置 5~7 条（内核 PS=22 两条或三条、内核
+ *          UART、App UART 别名、帧池零/一/两条）。溢出**不静默丢条目**：
+ *          置 s_pg_snap_overflow，
  *          次核启动时据此返回 -2 而不是带着缺条目的映射开 PG。
  * ============================================================ */
 #define LA_PG_SNAP_MAX      8u
@@ -1028,9 +1032,11 @@ static void la_mmu_fill_static(void)
     /* 复位后 TLB 本来是空的，但「空」不写下来就只能靠记忆：显式清一次 */
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
 
-    /* 内核低 16 MB 恒等映射。两条 PS=22：
+    /* 内核低端恒等映射。两条 PS=22 覆盖 0~16 MB（RAM 8 MB 档够用）：
      *   0x00000000 → 覆盖 0x000000~0x7FFFFF（镜像 0x200000~、静态区 0x302000~）
-     *   0x00800000 → 覆盖 0x800000~0xFFFFFF（主栈顶 0xC00000 在这里） */
+     *   0x00800000 → 覆盖 0x800000~0xFFFFFF（主栈顶 0xC00000 在这里）
+     * RAM 16 MB 档（T123）内核段到 0x01400000，再补第三条 PS=22 覆盖
+     * 0x01000000~0x017FFFFF（MTLB +15 空闲）。 */
     /* 大页必须落在 MTLB（绝对索引 2048 起，共 64 条）：STLB 的条目没有自己
      * 的 PS 字段，查找一律按 STLBPS(12) 比，塞进去的大页永远匹配不上。
      * 4 KB 页落 STLB，组号由 tlbfill 按 VA 自己算，index 参数对它们无效。 */
@@ -1038,6 +1044,12 @@ static void la_mmu_fill_static(void)
                 LA_PTE_KERNEL(0x00000000u), LA_PTE_KERNEL(0x00400000u));
     la_tlb_fill(0x00800000u, 22u, LA_MTLB_INDEX + 1u,
                 LA_PTE_KERNEL(0x00800000u), LA_PTE_KERNEL(0x00C00000u));
+#if ((CHIP_RAM_BASE + CHIP_RAM_SIZE) > 0x01000000u)
+    /* T123：RAM 扩到 16 MB 后内核段越过 16 MB 边界，补第三条。
+     * 条件编译：RAM 仍为 8 MB 的档位（或其它 LA 板）不多铺这一条。 */
+    la_tlb_fill(0x01000000u, 22u, LA_MTLB_INDEX + 15u,
+                LA_PTE_KERNEL(0x01000000u), LA_PTE_KERNEL(0x01400000u));
+#endif
 
     /* 内核 UART（PLV0、RW）：控制台 */
 #if ((ARKRTOS_USE_PAGING_PAGES == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
@@ -1049,8 +1061,9 @@ static void la_mmu_fill_static(void)
      * MTLB 就再也不可能与窗口撞。MTLB 槽位分工写死在这里：
      *   +0/+1 内核两条 PS=22 大页、+2 App 整块（非页级档）、
      *   +3..+10 动态 alias（LA_MTLB_DYN_FIRST，8 对）、
-     *   +11 页帧池 PS=22，+12/+13 就是这两条 MMIO 页 —— 必须避开
-     *   +3..+10，否则 pmap test 一登记动态映射就把控制台页顶掉
+     *   +11 页帧池 PS=22（+14 帧池第二条）、+12/+13 就是这两条 MMIO 页、
+     *   +15 第三条内核 PS=22 大页（RAM 16 MB 档，T123）—— +12/+13 必须
+     *   避开 +3..+10，否则 pmap test 一登记动态映射就把控制台页顶掉
      *   （实测：badv=0x1fe001e5，同一形态第二次踩到）。 */
     la_tlb_write(ARKRTOS_QEMU_UART_BASE & ~0xFFFu, 12u,
                  LA_MTLB_INDEX + 12u,
@@ -1440,8 +1453,8 @@ void arkrtos_port_frame_apply_priv_auto(void *frame, uint32 want_user)
  * 分页隔离后端（ARKRTOS_USE_PAGING=1）
  * @brief 给 arkrtos_paging.c 提供四个 port 接口。
  * @details 本 port 的映射是**静态**的：la_mmu_init() 在开中断之前把
- *          内核低 16 MB、内核 UART、App 2 MB（PLV3）、App UART 别名
- *          四条填进 TLB，此后不再变动。任务切换只换 PLV（帧里的
+ *          内核低端（RAM 8 MB 档 16 MB、16 MB 档 20 MB）、内核 UART、
+ *          App 窗口（PLV3）、App UART 别名填进 TLB，此后不再变动。任务切换只换 PLV（帧里的
  *          PRMD.PPLV），不换页表、不改 ASID。所以这里的 check() 是
  *          **审计**：查一段跨度是否落在那几条条目里、权限够不够。
  *          它不能撤销任何东西 —— 撤销需要动态地址空间，登记为欠账。
@@ -1459,8 +1472,10 @@ typedef struct {
 } la_pg_span_t;
 
 static const la_pg_span_t s_pg_spans[] = {
-    /* 内核恒等映射 0x00000000~0x00FFFFFF：PLV0、可读写、可执行 */
-    { 0x00000000u, 16u * 1024u * 1024u,
+    /* 内核恒等映射 0x00000000~内核段末（CHIP_RAM_BASE + CHIP_RAM_SIZE；
+     * RAM 8 MB 档为 16 MB，RAM 16 MB 档（T123）为 20 MB）：
+     * PLV0、可读写、可执行 */
+    { 0x00000000u, (CHIP_RAM_BASE + CHIP_RAM_SIZE),
       LA_PG_BIT(ARKRTOS_MPU_MEM_ROM) | LA_PG_BIT(ARKRTOS_MPU_MEM_RAM) },
 
     /* App 窗口 VA + 2 MB：PLV3、RWX，App 的代码/数据/栈都在里面。
@@ -1613,7 +1628,8 @@ static uint32 s_pg_mp_faults;
  *
  *          切换只需要重写一条 MTLB 条目（PS=20，索引 LA_MTLB_INDEX+2），
  *          不需要 invtlb：同一条条目被 tlbwr 覆盖后旧翻译就不存在了。
- *          内核那两条 PS=22 恒等映射与两条 4 KB UART 条目一根手指都不碰。
+ *          内核那几条 PS=22 恒等映射（两条或三条，取决于 RAM）与两条
+ *          4 KB UART 条目一根手指都不碰。
  *
  *          帧数由板级 ARKRTOS_PAGING_APPS_MAX 决定，**默认 1**（只有 space 0，
  *          与改动前逐字节同义）。这个宏缺省时取 1，别的 LA 板不需要改。
@@ -6713,9 +6729,13 @@ uint32 s_swp_bogus_cur = 0u;     /* 拦下时的当前任务号 */
 uint32 s_swp_bogus_era = 0u;     /* 被取指地址闸门拦下的次数（目标帧 ERA 非 4 对齐） */
 
 /* 内核 RAM 窗（与 example 的链接脚本一致）：所有任务的栈都在这里，
- * 帧指针不可能落在窗外，落在窗外就只可能是越界读出来的垃圾。 */
+ * 帧指针不可能落在窗外，落在窗外就只可能是越界读出来的垃圾。
+ * 上限取 RAM 末端（CHIP_RAM_BASE + CHIP_RAM_SIZE）：T123 把 RAM 从 8 MB
+ * 扩到 16 MB 后栈顶到 0x01400000，写死 0x00B00000 会把栈落在其上的任务
+ * 帧全判成野指针、切换原地不动（实测：Boot A 起一直停在 idle 的 WFI，
+ * 串口只到 paging on 那一行）。 */
 #define LA_FRAME_MIN    0x00300000u
-#define LA_FRAME_MAX    0x00B00000u
+#define LA_FRAME_MAX    (CHIP_RAM_BASE + CHIP_RAM_SIZE)
 
 /**
 * @brief 就地切换的 C 半段（由 arkrtos_context.S 的立即切换路径调用）

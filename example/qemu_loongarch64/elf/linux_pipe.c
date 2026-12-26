@@ -197,44 +197,28 @@ static char s_buf[512];
 static char s_big[400];
 
 /* ------------------------------------------------------------------
- * SIGPIPE：处理函数与 restorer（写法与 linux_signal.c 同一套）
+ * SIGPIPE：处理函数与返回蹦床（写法与 linux_signal.c 同一套）
  * ------------------------------------------------------------------ */
 
-/* Linux 的 rt_sigaction 结构（loongarch64 UAPI）：32 字节
- * { handler, flags, restorer, mask(8 B) }。 */
+/* Linux 的 rt_sigaction 结构（loongarch64 UAPI）：24 字节
+ * { handler, flags, mask(8 B) }，没有 sa_restorer 字段。 */
 typedef struct
 {
     unsigned long handler;
     unsigned long flags;
-    unsigned long restorer;
     unsigned long mask;
 } act_t;
 
 static int     s_pipe_hits;
 static lx_long s_pipe_last;
 
-extern void sig_restorer(void);
-
-/* handler 不能返回调用点：内核把 ra 指向 restorer，restorer 发
- * rt_sigreturn（139）把被打断的系统调用现场装回去（a0 回到 -EPIPE）。 */
+/* handler 不能返回调用点：内核把 ra 指向信号帧尾蹦床（a7=139 再 syscall），
+ * 那里发 rt_sigreturn（139）把被打断的系统调用现场装回去（a0 回到 -EPIPE）。 */
 static void on_sigpipe(unsigned long signo)
 {
     s_pipe_hits++;
     s_pipe_last = (lx_long)signo;
 }
-
-__asm__(
-    ".section .text.sig_restorer,\"ax\"\n"
-    ".globl sig_restorer\n"
-    ".type  sig_restorer, @function\n"
-    "sig_restorer:\n"
-    "  li.w  $a7, 139\n"
-    "  syscall 0\n"
-    "1:\n"
-    "  b     1b\n"
-    ".size  sig_restorer, .-sig_restorer\n"
-    ".previous\n"
-);
 
 /* ------------------------------------------------------------------
  * 入口
@@ -347,7 +331,6 @@ void linux_main(unsigned long sp)
 
         act.handler  = SIG_IGN;
         act.flags    = 0ul;
-        act.restorer = 0ul;
         act.mask     = 0ul;
         rc = lx4(LX_RT_SIGACTION, SIGPIPE, (lx_long)(unsigned long)&act, 0,
                  SIGSET_BYTES);
@@ -397,7 +380,6 @@ void linux_main(unsigned long sp)
 
         act.handler  = SIG_IGN;
         act.flags    = 0ul;
-        act.restorer = 0ul;
         act.mask     = 0ul;
         rc = lx4(LX_RT_SIGACTION, SIGPIPE, (lx_long)(unsigned long)&act, 0,
                  SIGSET_BYTES);
@@ -419,7 +401,6 @@ void linux_main(unsigned long sp)
 
         act.handler  = (unsigned long)(unsigned long)&on_sigpipe;
         act.flags    = 0ul;
-        act.restorer = (unsigned long)(unsigned long)&sig_restorer;
         act.mask     = 0ul;
         rc = lx4(LX_RT_SIGACTION, SIGPIPE, (lx_long)(unsigned long)&act, 0,
                  SIGSET_BYTES);

@@ -787,7 +787,7 @@ static void task_lasx_b(void)
  *          全都只是文档上的话。四道读数：
 *
 *          1) 块设备：ram0 注册成功且能起得来（见 board/qemu_loongarch64/drvblk.c）；
-*          2) littlefs：format 一个 4 MB 的卷，再 mount 上去（挂载不格式化，
+*          2) littlefs：format 一个 12 MB 的卷（T123 扩卷），再 mount 上去（挂载不格式化，
 *             所以必须先 format，这是它自己的契约）；
 *          3) VFS：把同一个卷挂到 /mnt/ram，按路径写一个文件再读回来逐字节对比；
 *          4) procfs：读 /proc/version，证明 VFS 的另一个驱动也在岗。

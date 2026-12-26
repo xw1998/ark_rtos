@@ -219,8 +219,9 @@ int32 arkrtos_vfs_chmod(const char *path, uint32 mode);
 
 /**
 * @brief 改属主（数字 uid/gid，这里没有用户数据库）。
-* @return 0=成功；负值为 ark_vfs 错误码。文件系统没有 chown 回调时回
-*         ARK_E_NOSYS（-12）。
+* @return 0=成功；负值为 ark_vfs 错误码。文件系统没有 chown 回调时，
+*         uid/gid 为 0 或 -1 按单身份内核作 no-op 成功，其它属主回
+*         ARK_E_PERM（-17）；有回调的后端照旧交给回调。
 */
 int32 arkrtos_vfs_chown(const char *path, uint32 uid, uint32 gid);
 

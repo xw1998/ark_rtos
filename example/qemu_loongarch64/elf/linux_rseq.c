@@ -228,13 +228,12 @@ static void check(const char *name, lx_long got, lx_long want)
 }
 
 /* ------------------------------------------------------------------
- * 处理函数与 restorer（与 linux_signal.c 同一套 ABI）
+ * 处理函数与返回蹦床（与 linux_signal.c 同一套 ABI）
  * ------------------------------------------------------------------ */
 typedef struct
 {
     unsigned long handler;
     unsigned long flags;
-    unsigned long restorer;
     unsigned long mask;
 } act_t;
 
@@ -278,21 +277,6 @@ static void on_signal(unsigned long signo)
     (void)signo;
     s_hits++;
 }
-
-extern void sig_restorer(void);
-
-__asm__(
-    ".section .text.sig_restorer,\"ax\"\n"
-    ".globl sig_restorer\n"
-    ".type  sig_restorer, @function\n"
-    "sig_restorer:\n"
-    "  li.w  $a7, 139\n"
-    "  syscall 0\n"
-    "1:\n"
-    "  b     1b\n"
-    ".size  sig_restorer, .-sig_restorer\n"
-    ".previous\n"
-);
 
 /* ------------------------------------------------------------------
  * tick 抢占的中止点用的兄弟线程
@@ -487,7 +471,6 @@ void linux_main(unsigned long sp)
     /* ---------------- 3：装处理函数 ---------------- */
     act.handler  = (unsigned long)(unsigned long)&on_signal;
     act.flags    = 0ul;
-    act.restorer = (unsigned long)(unsigned long)&sig_restorer;
     act.mask     = 0ul;
     (void)lx4(LX_RT_SIGACTION, LX_SIGUSR1, (lx_long)(unsigned long)&act, 0,
               LX_SIGSET_BYTES);

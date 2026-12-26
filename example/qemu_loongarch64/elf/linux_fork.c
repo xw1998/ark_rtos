@@ -806,19 +806,17 @@ volatile unsigned long g_cow_b = 0ul;
  * 用阻塞 wait4 等它，再由内核把这个退出翻译成 SIGCHLD 投回父进程。
  * ------------------------------------------------------------------ */
 
-/* Linux 的 rt_sigaction 结构（loongarch64 UAPI）：{handler, flags, restorer, mask}。 */
+/* Linux 的 rt_sigaction 结构（loongarch64 UAPI）：{handler, flags, mask}
+ * （3 个机器字，没有 sa_restorer；返回地址由内核写在信号帧尾的蹦床给）。 */
 typedef struct
 {
     unsigned long handler;
     unsigned long flags;
-    unsigned long restorer;
     unsigned long mask;
 } act_t;
 
 static int     s_chld_hits;
 static lx_long s_chld_signo;
-
-extern void fork_sig_restorer(void);
 
 static void on_sigchld(unsigned long signo)
 {
@@ -826,20 +824,7 @@ static void on_sigchld(unsigned long signo)
     s_chld_signo = (lx_long)signo;
 }
 
-/* 处理函数不能返回调用点：内核把 ra 指向 restorer，restorer 发 rt_sigreturn。 */
-__asm__(
-    ".section .text.sig_restorer,\"ax\"\n"
-    ".globl fork_sig_restorer\n"
-    ".type  fork_sig_restorer, @function\n"
-    "fork_sig_restorer:\n"
-    "  li.w  $a7, 139\n"
-    "  syscall 0\n"
-    "1:\n"
-    "  b     1b\n"
-    ".size  fork_sig_restorer, .-fork_sig_restorer\n"
-    ".previous\n"
-);
-
+/* 处理函数不能返回调用点：内核把 ra 指向信号帧尾蹦床（a7=139 再 syscall 发 rt_sigreturn）。 */
 /* ------------------------------------------------------------------
  * 入口
  * ------------------------------------------------------------------ */
@@ -1526,11 +1511,9 @@ static void sio_probe(void)
     /* ---- 4) 投递：write 的返回路径上进 handler ---- */
     act.handler = (unsigned long)(unsigned long)&on_sigio;
     act.flags = LX_SA_SIGINFO;
-    act.restorer = (unsigned long)(unsigned long)&fork_sig_restorer;
     act.mask = 0ul;
     old.handler = SIG_DFL;
     old.flags = 0ul;
-    old.restorer = 0ul;
     old.mask = 0ul;
     sio_check("rt_sigaction(SIGIO) rc",
               lx4(LX_RT_SIGACTION, LX_SIGIO,
@@ -1597,11 +1580,9 @@ static void sio_probe(void)
                       LX_O_NONBLOCK), 0);
         pact.handler = (unsigned long)(unsigned long)&on_sigpipe;
         pact.flags = LX_SA_SIGINFO;
-        pact.restorer = (unsigned long)(unsigned long)&fork_sig_restorer;
         pact.mask = 0ul;
         pold.handler = SIG_DFL;
         pold.flags = 0ul;
-        pold.restorer = 0ul;
         pold.mask = 0ul;
         sio_check("rt_sigaction(SIGPIPE, SA_SIGINFO)",
                   lx4(LX_RT_SIGACTION, LX_SIGPIPE,
@@ -2190,11 +2171,9 @@ void linux_main(unsigned long sp)
 
         act.handler = (unsigned long)(unsigned long)&on_sigchld;
         act.flags = 0ul;
-        act.restorer = (unsigned long)(unsigned long)&fork_sig_restorer;
         act.mask = 0ul;
         old.handler = SIG_DFL;
         old.flags = 0ul;
-        old.restorer = 0ul;
         old.mask = 0ul;
 
         check("rt_sigaction(SIGCHLD) rc",

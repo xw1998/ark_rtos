@@ -125,6 +125,11 @@ BLOCKS = [
         "",
         "没有 CCM / TCM。填 0 让分区头不派生 CCM 段，链接脚本也就不生成它。",
         "",
+        "2026-12-26（T123）按用户授权扩卷/扩 RAM：littlefs 卷从 4 MB 扩到",
+        "12 MB（drvblk.h），内核 RAM 从 8 MB 扩到 16 MB（CHIP_RAM_SIZE），",
+        "内核段到 0x01400000（20 MB）；port 在 RAM > 16 MB 时补第三条 PS=22",
+        "恒等映射覆盖 16~20 MB。",
+        "",
         "KERNEL_SIZE 是内核镜像在 Flash 区里占的长度，配置区与镜像池紧跟在",
         "它后面（分区头里 IMAGE_POOL_BASE = CHIP_FLASH_BASE + KERNEL_SIZE +",
         "CONFIG_SIZE 就是这么推的）。这条必须够大：板级每次复位会把镜像池",
@@ -164,7 +169,8 @@ BLOCKS = [
 
     ("四、分页与用户态窗口", [
         "PLV3 探针页（App 的代码/数据/栈）。DRAM 128 MB，内核占",
-        "0x00200000~0x00C00000（镜像 2 MB + RAM 8 MB），16 MB 以上是空地。",
+        "0x00200000~0x01400000（镜像 2 MB + RAM 16 MB，T123 扩 RAM），",
+        "20 MB 以上是空地。",
         "取 0x02000000 同时满足 PS=20 条目要求的 2^(20+1) = 2 MB 对齐。",
         "",
         "App 的 UART 是同页 VA 别名：一页 4 KB 的 PLV3 条目把本页内 0x1E0",
@@ -194,7 +200,7 @@ BLOCKS = [
         "这三行只在 ARKRTOS_USE_NET_VIRTIO=1 时被编译进映射（见 port）。",
     ], [
         ("plain", "ARKRTOS_QEMU_APP_BASE", "hexu"),
-        ("plain", "ARKRTOS_QEMU_APP_SIZE", "size_u"),
+        ("guard", "ARKRTOS_QEMU_APP_SIZE", "size_u"),
         ("plain", "ARKRTOS_QEMU_APP_UART", "hexu"),
         ("plain", "ARKRTOS_PAGING_APPS_MAX", "u"),
         ("plain", "ARKRTOS_QEMU_FRAME_BASE", "hexu"),

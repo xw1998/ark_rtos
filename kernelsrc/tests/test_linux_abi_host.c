@@ -978,7 +978,15 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_UC_GET_PTR(off)   ((unsigned long)u_get64(off))
 #endif
 #define T_FIX_OFF           (T_UC_OFF + T_UC_BYTES)
-#define T_FRAME_TOTAL       (T_FIX_OFF + T_FRAME_BYTES)
+/* T123：非 ARM（loongarch64）的 struct sigaction 没有 sa_restorer 字段，
+ * 内核在帧尾写一条「a7=139 再 syscall」的蹦床当返回地址；ARM EABI 仍用
+ * 用户给的 restorer，没有蹦床。帧长、备用栈帧址、复制长度都含这一段。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define T_SIGTRAMP_BYTES    (0u)
+#else
+#define T_SIGTRAMP_BYTES    (16u)
+#endif
+#define T_FRAME_TOTAL       (T_FIX_OFF + T_FRAME_BYTES + T_SIGTRAMP_BYTES)
 
 /* 用户内存里的固定偏移（都在窗口内，离堆区很远）。 */
 #define T_PATH_OFF          (0x00100u)
@@ -992,11 +1000,12 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_ACTW_F            (3u)
 #define T_ACTW_R            (4u)
 #else
-#define T_ACT_BYTES         (16u)
+/* T123：loongarch64 / asm-generic 的 struct sigaction 是
+ * { handler, flags, mask } 三个机器字，没有 sa_restorer 字段。 */
+#define T_ACT_BYTES         (12u)
 #define T_ACTW_H            (0u)
 #define T_ACTW_F            (1u)
-#define T_ACTW_R            (2u)
-#define T_ACTW_M            (3u)
+#define T_ACTW_M            (2u)
 #endif
 #define T_SET_OFF           (0x00280u)
 #define T_OLDMSK_OFF        (0x002C0u)
@@ -1022,6 +1031,14 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_FSP_OFF           (0x1F0000u)
 #define T_HANDLER           (0x02000800UL)
 #define T_RESTORER          (0x02000C00UL)
+/* 信号帧铺好之后 ra 应指向哪：ARM = 用户给的 restorer；非 ARM = 帧尾蹦床
+ * （帧基址 + 固定区 + 快照字节数）。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define T_RA_EXPECT         (T_RESTORER)
+#else
+#define T_RA_EXPECT         (u_ptr(T_FSP_OFF) + (unsigned long)T_FIX_OFF + \
+                             (unsigned long)T_FRAME_BYTES)
+#endif
 
 /* T3 信号面（2026-12-11）：备用栈 / stack_t / timespec / siginfo 的小缓冲。
  * 都落在用户窗口里、离既有夹具的偏移很远；备用栈放在 0x300000 起 32 KB，
@@ -2970,10 +2987,12 @@ static int32 sig_install_flags(t_ctx *c, uint32 sig, unsigned long handler,
     u_put32(T_ACT_OFF + 12u, (uint32)flags);
     u_put32(T_ACT_OFF + 16u, (uint32)restorer);
 #else
+    /* T123：非 ARM 布局 { handler, flags, mask } 三个机器字，没有 restorer
+     * 字段；形参保留给既有用例，这里不写进结构。 */
+    (void)restorer;
     u_put32(T_ACT_OFF + 0u, (uint32)handler);
     u_put32(T_ACT_OFF + 4u, (uint32)flags);
-    u_put32(T_ACT_OFF + 8u, (uint32)restorer);
-    u_put32(T_ACT_OFF + 12u, (uint32)mask);
+    u_put32(T_ACT_OFF + 8u, (uint32)mask);
 #endif
     (void)call(c, T_NR_RT_SIGACTION, (unsigned long)sig, u_ptr(T_ACT_OFF),
                0UL, (unsigned long)T_SIGSET_BYTES);
@@ -4610,7 +4629,10 @@ static void t_meta(t_ctx *c)
     (void)call(c, T_NR_CLOCK_GETTIME, 1UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "clock_gettime 空指针 -EFAULT");
     (void)call(c, T_NR_CLOCK_GETTIME, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "CLOCK_REALTIME 回 -ENOSYS（不拿开机时长冒充墙钟）");
+    ck_ret(c, 0, "CLOCK_REALTIME 成功（T123：墙钟 = 开机时长 + 纪元偏移 0）");
+    u_get(T_DATA_OFF, ts, 8u);
+    ck(ts[0] == 1234u && ts[1] == 567000000u,
+       "CLOCK_REALTIME 与 MONOTONIC 同读数（偏移初值 0）");
     (void)call(c, T_NR_CLOCK_GETTIME, 2UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "未知 clockid 回 -EINVAL");
 
@@ -4650,8 +4672,9 @@ static void t_meta(t_ctx *c)
  *   1) 字宽：struct rlimit 是目标机字宽的两格。宿主是 ILP32，但被测实现按
  *      **目标**（LA64/RV64）铺 8 字节一格，所以断言用 u_get64 读，16 字节
  *      整块检查；ARM 档才走 4 字节一格。
- *   2) 没有的事实就说「没有」：REALTIME 时钟 -ENOSYS、core 上限 0、负载均值
- *      0、membarrier 位图 0、statx 无来源的字段不置 mask 位。 */
+ *   2) 没有的事实就说「没有」：core 上限 0、负载均值 0、membarrier 位图 0、
+ *      statx 无来源的字段不置 mask 位（T123 起 REALTIME 有了：墙钟 = 开机
+ *      时长 + 纪元偏移，不再回 -ENOSYS）。 */
 #if 1
 static void t_compat_t1(t_ctx *c)
 {
@@ -4838,7 +4861,9 @@ static void t_compat_t1(t_ctx *c)
     ck_ret(c, 0, "getres 空指针 = 只问「有没有」");
     (void)call(c, T_NR_CLOCK_GETRES, T_CLOCK_REALTIME, u_ptr(T_DATA_OFF),
                0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "getres(REALTIME) -ENOSYS（没有墙钟）");
+    ck_ret(c, 0, "getres(REALTIME) 成功（T123：与 MONOTONIC 同分辨率）");
+    ck_u(u_get32(T_DATA_OFF + 0u), 0u, "getres(REALTIME) 秒 = 0");
+    ck_u(u_get32(T_DATA_OFF + 4u), 1000000u, "getres(REALTIME) 纳秒 = 1 ms");
     (void)call(c, T_NR_CLOCK_GETRES, 7UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "getres 不认识的 clockid -EINVAL");
 
@@ -5043,7 +5068,7 @@ static void t_compat_t2(t_ctx *c)
     (void)call(c, T_NR_FDATASYNC, (unsigned long)fd, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "fdatasync 真文件回 0");
 
-    /* ---- clock_settime：没有墙钟也没有特权模型 ---- */
+    /* ---- clock_settime：有墙钟但设置要特权，本内核没有特权模型 ---- */
     u_put64(T_DATA_OFF + 0u, 5ull);
     u_put64(T_DATA_OFF + 8u, 0ull);
     (void)call(c, T_NR_CLOCK_SETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
@@ -6426,10 +6451,17 @@ static void t_signal(t_ctx *c)
        "端口无能力时 rt_sigaction 回 -ENOSYS");
     c->set_reg_fail = -1;
 
-    /* 处理函数不是 DFL/IGN 时必须有 restorer */
+    /* 处理函数不是 DFL/IGN 时：ARM EABI 的返回地址是用户给的 restorer，
+     * 缺了就拒绝；非 ARM 的 struct sigaction 没有 sa_restorer 字段，照样装，
+     * 返回走帧尾蹦床（T123）。 */
     c->ret_written = 0;
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
     ck(sig_install_act(c, 10u, T_HANDLER, 0UL, 0UL) == -T_EINVAL,
        "缺 restorer 回 -EINVAL");
+#else
+    ck(sig_install_act(c, 10u, T_HANDLER, 0UL, 0UL) == 0,
+       "无 sa_restorer 字段：装处理函数不要求 restorer");
+#endif
 
     /* act 指针非法 / old 指针非法 */
     (void)call(c, T_NR_RT_SIGACTION, 10UL, 0x100UL, 0UL,
@@ -6445,7 +6477,13 @@ static void t_signal(t_ctx *c)
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "读回 sigaction");
     u_get(T_OLD_OFF, w, T_ACT_BYTES);
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
     ck(w[T_ACTW_H] == (uint32)T_HANDLER && w[T_ACTW_R] == (uint32)T_RESTORER, "读回动作内容");
+#else
+    ck(w[T_ACTW_H] == (uint32)T_HANDLER && w[T_ACTW_F] == 0u, "读回动作内容");
+    ck(T_ACT_BYTES == (3u * (unsigned)sizeof(unsigned long)),
+       "非 ARM sigaction 布局 = 3 个机器字");
+#endif
 
     /* --- rt_sigprocmask --- */
     (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, 0UL, 7UL);
@@ -6514,7 +6552,7 @@ static void t_signal(t_ctx *c)
     ck_u(c->ret, 12u, "投递后 a0 = 信号号");
     ck_u(c->reg[T_UREG_ERA], T_HANDLER, "era 指向处理函数");
     ck_u(c->reg[T_UREG_SP], u_ptr(T_FSP_OFF), "sp 指向帧");
-    ck_u(c->reg[T_UREG_RA], T_RESTORER, "ra 指向 restorer");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "ra 指向返回蹦床（ARM=restorer）");
     ck_u(c->reserve_bytes, T_FRAME_TOTAL, "帧长 = 头 + 快照");
     ck_u(u_get32(T_FSP_OFF + 0u), T_SIGFRAME_MAGIC32, "帧头 magic");
     ck_u(u_get32(T_FSP_OFF + 4u), 12u, "帧头记信号号");
@@ -6524,6 +6562,19 @@ static void t_signal(t_ctx *c)
          "payload 从固定区之后开始");
     ck_u(u_get32(T_FSP_OFF + T_FIX_OFF + 4u * 63u), (uint32)g_export_pat[63],
          "payload 末字也拷全");
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+    /* T123：帧尾蹦床 = 「li.d $a7, 139」+「syscall 0」，小端两个字。 */
+    ck_u(u_get32(T_FSP_OFF + T_FIX_OFF + T_FRAME_BYTES + 0u), 0x03822C0Bu,
+         "帧尾蹦床第 1 字 = li.d $a7, 139");
+    ck_u(u_get32(T_FSP_OFF + T_FIX_OFF + T_FRAME_BYTES + 4u), 0x002B0000u,
+         "帧尾蹦床第 2 字 = syscall 0");
+    ck_u(c->reg[T_UREG_RA],
+         u_ptr(T_FSP_OFF) + (unsigned long)T_FIX_OFF +
+         (unsigned long)T_FRAME_BYTES,
+         "ra 指向帧尾蹦床");
+    ck_u(u_get32(T_FSP_OFF + T_FIX_OFF + T_FRAME_BYTES + 8u), 0u,
+         "帧尾蹦床剩余 8 字节清零");
+#endif
 
     /* 处理期间屏蔽本信号 */
     (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
@@ -7202,15 +7253,22 @@ static void t_futex(t_ctx *c)
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
     ck_ret(c, 0, "futex WAIT_BITSET 超时之后没有留下等待登记");
 
-    /* CLOCK_REALTIME：本机没有墙钟，带 timeout 如实 -ENOSYS；
-     * 不带 timeout 时这面旗没有作用对象（忽略），但仍只对 WAIT_BITSET 合法。 */
+    /* CLOCK_REALTIME（T123 起墙钟存在）：WAIT_BITSET 带 timeout 按墙钟绝对
+     * 时刻走（偏移初值 0，与单调同读数）；别的 op 配这面旗仍 -ENOSYS。 */
     g_ms = 7000u;
     u_put32(0x60u, 8u);
     u_put32(0x64u, 0u);
     (void)call6(c, T_NR_FUTEX, w0,
                 (unsigned long)(T_FUTEX_WAIT_BITSET | T_FUTEX_CLOCK_REALTIME),
                 5UL, u_ptr(0x60u), 0UL, 1UL);
-    ck_ret(c, -T_ENOSYS, "futex CLOCK_REALTIME 带 timeout 回 -ENOSYS（没有墙钟）");
+    ck_pending(c, "futex WAIT_BITSET|CLOCK_REALTIME 绝对时刻未到先睡下");
+    g_ms = 8100u;
+    (void)call6(c, T_NR_FUTEX, 0UL,
+                (unsigned long)(T_FUTEX_WAIT_BITSET | T_FUTEX_CLOCK_REALTIME),
+                5UL, u_ptr(0x60u), 0UL, 1UL);
+    ck_ret(c, -T_ETIMEDOUT, "futex WAIT_BITSET|CLOCK_REALTIME 到点回 -ETIMEDOUT");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "futex REALTIME 超时之后没有留下等待登记");
     (void)call6(c, T_NR_FUTEX, w0,
                 (unsigned long)(T_FUTEX_WAIT | T_FUTEX_CLOCK_REALTIME),
                 5UL, 0UL, 0UL, 0UL);
@@ -11465,7 +11523,7 @@ static void t_async_io(t_ctx *c)
     (void)call(c, T_NR_WRITE, (unsigned long)wr, u_ptr(T_STR_OFF), 1UL, 0UL);
     ck_u(c->ret, 29u, "写入后 SIGIO 投递：a0 = 信号号");
     ck_u(c->reg[T_UREG_ERA], T_HANDLER, "SIGIO 铺帧到处理函数");
-    ck_u(c->reg[T_UREG_RA], T_RESTORER, "SIGIO 帧的 ra = restorer");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "SIGIO 帧的 ra = 返回蹦床（ARM=restorer）");
     (void)call(c, T_NR_READ, (unsigned long)rd, u_ptr(T_DATA_OFF + 0x40u),
                1UL, 0UL);
     ck_ret(c, 1, "数据还在（SIGIO 不吞字节）");
@@ -11945,7 +12003,7 @@ static void t_t40(t_ctx *c)
     (void)call(c, T_NR_WRITE, (unsigned long)wr, u_ptr(T_STR_OFF), 1UL, 0UL);
     ck_u(c->ret, 10u, "T40 判据8: 写入后投递信号号 10（a0 = 10）");
     ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T40 判据8: 铺帧到处理函数");
-    ck_u(c->reg[T_UREG_RA], T_RESTORER, "T40 判据8: 帧 ra = restorer");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "T40 判据8: 帧 ra = 返回蹦床（ARM=restorer）");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 10u,
          "T40 判据8: si_signo = 10");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 1u,
@@ -12467,12 +12525,15 @@ static void t_seek_ioctl_rand(t_ctx *c)
 
     /* ------------------------------------- T2 时间面收尾：gettimeofday 族 */
     fresh(c);
+    g_ms = 1234567u;
     (void)call(c, T_NR_GETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS,
-           "gettimeofday 没有墙钟 -ENOSYS（与 clock_gettime(REALTIME) 同一口径）");
+    ck_ret(c, 0, "gettimeofday 成功（T123：与 clock_gettime(REALTIME) 同一口径）");
+    ck_u(u_get32(T_DATA_OFF), 1234u, "gettimeofday tv_sec = 毫秒 / 1000");
+    ck_u(u_get32(T_DATA_OFF + 4u), 567000u, "gettimeofday tv_usec = 余数 × 1000");
     (void)call(c, T_NR_GETTIMEOFDAY, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS,
-           "gettimeofday(NULL) 也 -ENOSYS：不读缓冲、不造时间");
+    ck_ret(c, 0, "gettimeofday(NULL) 回 0：不读缓冲、不写时间");
+    (void)call(c, T_NR_GETTIMEOFDAY, U_BASE + U_SIZE, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "gettimeofday 窗口外指针 -EFAULT");
     (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_EPERM, "settimeofday -EPERM（与 clock_settime 一致）");
 
@@ -14093,9 +14154,18 @@ static void t_nanosleep(t_ctx *c)
     /* ---- 7) clock_nanosleep 的前置校验 ---- */
     fresh(c);
     g_ms = 1000000u;
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 0u);
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "CLOCK_REALTIME 的 clock_nanosleep 回 -ENOSYS（无墙钟）");
+    ck_ret(c, 0, "CLOCK_REALTIME 的 clock_nanosleep 相对 0 ns 立刻成功（T123）");
+    u_put32(T_DATA_OFF, 1000u);
+    u_put32(T_DATA_OFF + 4u, 0u);
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "CLOCK_REALTIME + TIMER_ABSTIME 过去的墙钟时刻立刻成功");
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 0u);
     (void)call(c, T_NR_CLOCK_NANOSLEEP, 2UL, 0UL, u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "未知 clockid 回 -EINVAL");
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
@@ -14154,7 +14224,7 @@ static void t_nanosleep(t_ctx *c)
     ck_ret(c, 0, "time32 伪号：0 ns 立刻成功");
     (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP32, (unsigned long)T_CLOCK_REALTIME,
                0UL, u_ptr(T_DATA_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "time32 伪号：CLOCK_REALTIME 仍回 -ENOSYS");
+    ck_ret(c, 0, "time32 伪号：CLOCK_REALTIME 相对 0 ns 立刻成功（T123）");
 
     /* ---- 10) time64 伪号（ARM 407）：布局是一个 8 字节 + 一个 8 字节 ---- */
     u_put64(T_DATA_OFF, 1000ull);               /* 1000 s，已过去 */
@@ -14183,9 +14253,9 @@ static void t_nanosleep(t_ctx *c)
     /* 收尾：REALTIME 那条路会作废登记（sleep_forget），0 ns 的睡眠于是又能
      * 立刻成功。这一步验的是「作废真的生效」——留着上面那个 24.8 天的截止点
      * 会让同一个任务后面的每一次睡眠都直接接着它算。 */
-    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_REALTIME,
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, 2UL,
                0UL, u_ptr(T_DATA_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "收尾：REALTIME 拒绝并作废上次的登记");
+    ck_ret(c, -T_EINVAL, "收尾：未知 clockid 拒绝并作废上次的登记");
 #endif
     u_put64(T_DATA_OFF, 0ull);
     u_put64(T_DATA_OFF + 8u, 0ull);
@@ -14217,9 +14287,9 @@ static void t_nanosleep(t_ctx *c)
     ck_pending(c, "2147483 s 的睡眠登记重放（不是变成 0 ns 立刻成功）");
     ck_u((unsigned long)g_block_ms, 100u, "上限时长按时间片睡");
     g_restart_rc = -1;
-    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, 2UL, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "收尾：REALTIME 拒绝并作废登记");
+    ck_ret(c, -T_EINVAL, "收尾：未知 clockid 拒绝并作废登记");
 #endif
 
     /* ---- 13) 没有任务身份：如实拒绝，不假装睡过 ---- */
@@ -16043,7 +16113,7 @@ static void t_arm_nr(t_ctx *c)
     ck_ret(c, 0, "ARM nanosleep(162) 0 ns 立刻成功");
     (void)raw_call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "ARM clock_nanosleep(265) CLOCK_REALTIME 回 -ENOSYS");
+    ck_ret(c, 0, "ARM clock_nanosleep(265) CLOCK_REALTIME 相对 0 ns 立刻成功（T123）");
     (void)raw_call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
                u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "ARM clock_nanosleep(265) 未知 flags 回 -EINVAL");
@@ -16799,7 +16869,15 @@ static void t_compat_t2d(t_ctx *c)
        "clock_gettime64 只写 16 字节，不越过 time64 的边界");
     (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "clock_gettime64 的 CLOCK_REALTIME 仍 -ENOSYS（无墙钟）");
+    ck_ret(c, 0, "clock_gettime64 的 CLOCK_REALTIME 成功（T123）");
+    ck((unsigned long long)u_get64(T_DATA_OFF) ==
+       (unsigned long long)(ms_now / 1000u),
+       "clock_gettime64 REALTIME 的 sec = 毫秒/1000（偏移初值 0）");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 8u) ==
+       (unsigned long long)((ms_now % 1000u) * 1000000u),
+       "clock_gettime64 REALTIME 的 nsec = 余数 × 1e6");
+    ck(u_get64(T_DATA_OFF + 16u) == 0x5A5A5A5A5A5A5A5Aull,
+       "clock_gettime64 REALTIME 同样只写 16 字节");
     (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_MONOTONIC,
                0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "clock_gettime64 空指针 -EFAULT");
@@ -27152,13 +27230,16 @@ static void t_t15f(t_ctx *c)
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
     ck_ret(c, -T_EINVAL, "T15f: waitv 同一 uaddr 出现两次 → -EINVAL");
 
-    /* REALTIME 带 timeout：本机没墙钟，如实 -ENOSYS */
+    /* REALTIME 带 timeout（T123：墙钟存在，偏移初值 0）：绝对时刻 0 已过去 */
     u_put64(T15_TS_OFF, 0ull);
     u_put64(T15_TS_OFF + 8u, 0ull);
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    g_block_calls = 0;
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
                 u_ptr(T15_TS_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "T15f: waitv CLOCK_REALTIME 带 timeout → -ENOSYS");
+    ck_ret(c, -T_ETIMEDOUT,
+           "T15f: waitv CLOCK_REALTIME 过去的绝对时刻 → -ETIMEDOUT");
+    ck(g_block_calls == 0, "T15f: waitv CLOCK_REALTIME 到点不睡就直接回");
 
     /* 绝对时刻已经过去：当场 -ETIMEDOUT，一次也不睡 */
     g_block_calls = 0;
@@ -57093,7 +57174,7 @@ static void t_t41(t_ctx *c)
     (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, 29, "T41 判据8: break 投递 SIGIO(29)（a0=29）");
     ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T41 判据8: era 指向 SIGIO handler");
-    ck_u(c->reg[T_UREG_RA], T_RESTORER, "T41 判据8: ra 指向 restorer");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "T41 判据8: ra 指向返回蹦床（ARM=restorer）");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 29u, "T41 判据8: si_signo=29");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 128u,
          "T41 判据8: si_code=SI_KERNEL(128)");
@@ -57121,8 +57202,8 @@ static void t_t41(t_ctx *c)
     ck_ret(c, 29, "T41 判据8/FORK: 任务 7 下一次系统调用返回时铺 SIGIO 帧");
     ck_u(c->reg[T_UREG_ERA], T_HANDLER,
          "T41 判据8/FORK: 任务 7 era 指向 handler");
-    ck_u(c->reg[T_UREG_RA], T_RESTORER,
-         "T41 判据8/FORK: 任务 7 ra 指向 restorer");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT,
+         "T41 判据8/FORK: 任务 7 ra 指向返回蹦床（ARM=restorer）");
     (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
     ck_ret(c, T_UNLCK, "T41 判据5/FORK: 跨任务 open 已打破任务 7 的租约");
     t13_tcb_set(5, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
@@ -58850,7 +58931,11 @@ static void t_t46(t_ctx *c)
     u_get(T_OLD_OFF, w, T_ACT_BYTES);
     ck(w[T_ACTW_H] == (uint32)T_HANDLER, "T46 判据1: handler 原样");
     ck((w[T_ACTW_F] & nod) != 0u, "T46 判据1: flags 仍含 SA_NODEFER");
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
     ck(w[T_ACTW_R] == (uint32)T_RESTORER, "T46 判据1: restorer 原样");
+#else
+    ck(w[T_ACTW_M] == bit10, "T46 判据1: mask 在第三个字（无 restorer 槽）");
+#endif
     ck(w[T_ACTW_M] == bit10, "T46 判据1: mask 原样");
 
     /* 判据2：带 SA_NODEFER 投递一次，屏蔽字不含自身位 */
@@ -58917,7 +59002,11 @@ static void t_t46(t_ctx *c)
     u_get(T_OLD_OFF, w, T_ACT_BYTES);
     ck(w[T_ACTW_H] == 0u, "T46 判据5: handler 已重置为 SIG_DFL");
     ck((w[T_ACTW_F] & rst) != 0u, "T46 判据5: flags 仍含 SA_RESETHAND");
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
     ck(w[T_ACTW_R] == (uint32)T_RESTORER, "T46 判据5: restorer 原样");
+#else
+    ck(w[T_ACTW_M] == bit10, "T46 判据5: mask 在第三个字（无 restorer 槽）");
+#endif
     ck(w[T_ACTW_M] == bit10, "T46 判据5: mask 原样");
 
     /* 判据6：SA_RESETHAND 第二次投递走默认动作，不再进旧 handler */
@@ -73631,7 +73720,7 @@ static void t_t91(t_ctx *c)
                    u_ptr(T_PATH_OFF), 0UL, 0UL);
         ck_ret(c, 29, "T91 租约: unlinkat 打破租约投递 SIGIO(29)");
         ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T91 租约: era 指向 SIGIO handler");
-        ck_u(c->reg[T_UREG_RA], T_RESTORER, "T91 租约: ra 指向 restorer");
+        ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "T91 租约: ra 指向返回蹦床（ARM=restorer）");
         ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 29u,
              "T91 租约: si_signo=29");
         ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 128u,

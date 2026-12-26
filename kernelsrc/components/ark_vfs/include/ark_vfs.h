@@ -65,7 +65,8 @@ enum {
     ARK_E_NAMETOOLONG    = -13,
     ARK_E_LOOP            = -14,  /* path had too many '..' for its own depth */
     ARK_E_BUSY            = -15,  /* e.g. unmounting while files are still open */
-    ARK_E_NXIO            = -16   /* open() on a named socket node */
+    ARK_E_NXIO            = -16,  /* open() on a named socket node */
+    ARK_E_PERM            = -17   /* not permitted (single-identity kernel: chown to another owner) */
 };
 
 /** @brief Open flags (bit mask). */
@@ -231,7 +232,10 @@ typedef struct ark_vfs_fsdrv {
      *  The type bits of @p mode are the caller's noise; a filesystem keeps
      *  only what it models.  Optional. */
     int32_t  (*chmod)(struct ark_vfs_mnt *mnt, const char *rel, uint32_t mode);
-    /** @brief Replace the owner.  NULL -> ARK_E_NOSYS.  Optional. */
+    /** @brief Replace the owner.  Optional.
+     *  When NULL the core does not fake it: it accepts uid/gid in {0, -1}
+     *  as a no-op (the only identity this kernel has) and refuses any other
+     *  owner with ARK_E_PERM, matching Linux for an unprivileged caller. */
     int32_t  (*chown)(struct ark_vfs_mnt *mnt, const char *rel,
                       uint32_t uid, uint32_t gid);
 
@@ -384,7 +388,8 @@ int32_t ark_vfs_stat(const char *path, struct ark_vfs_stat *st);
  *  then handed to the filesystem.  ARK_E_NOSYS if it has no chmod. */
 int32_t ark_vfs_chmod(const char *path, uint32_t mode);
 /** @brief Change owner (numeric ids; there is no user database here).
- *  ARK_E_NOSYS if the filesystem has no chown. */
+ *  A filesystem without a chown callback accepts uid/gid in {0, -1} as a
+ *  no-op and returns ARK_E_PERM for any other owner. */
 int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid);
 /** @brief Set the modification time of @p path (seconds, caller's clock).
  *  ARK_E_NOSYS when the filesystem keeps no time.

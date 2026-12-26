@@ -30,13 +30,17 @@
 #define ARKRTOS_QEMU_BLK_NAME        "ram0"
 
 /** 容量
- *  @note 4 MiB 不是为了"越大越好"，而是为了让**真实发行版二进制装得下**：
- *        本地龙芯 glibc 工具链编出来的静态 hello 是 623728 B、它依赖的
- *        libc.so.6 是 1571208 B，两样加起来 2.1 MB 已经超过旧卷（512 KiB）
- *        的四倍。卷再大就要动内核 RAM 预算（本板 RAM 8 MB、.bss 现约
- *        0.8 MB），所以取"够放下一份真实静态二进制 + 一份 libc"的最小值。
+ *  @note 最早取 4 MiB 是为了让一份真实静态 hello（623728 B）加一份
+ *        libc.so.6（1571208 B）装得下（旧卷 512 KiB 装不下）。T122 在
+ *        4 MiB 卷上按闭包拆 4 个 boot 才跑完 6 个发行版动态程序。
+ *        T123（按用户授权「扩卷到能同时放下 bash/tar/lua5.4/sqlite3」）
+ *        扩到 12 MiB：4 个 Debian loong64 动态程序 + 全部 DT_NEEDED 闭包
+ *        合计 9643312 B（签名副本 9643728 B），加上卷上约 0.25 MB 预置
+ *        文件与 littlefs 开销后留约 2 MB 余量，可在单次启动内同时放下。
+ *        配套把本板内核 RAM 从 8 MB 扩到 16 MB（config 的 CHIP_RAM_SIZE，
+ *        卷数组在 .bss 里，链接脚本末尾的 ASSERT 兜底）。
  */
-#define ARKRTOS_QEMU_BLK_SIZE        (4u * 1024u * 1024u)
+#define ARKRTOS_QEMU_BLK_SIZE        (12u * 1024u * 1024u)
 
 /** 擦除单位（与 littlefs 的 block size 一致） */
 #define ARKRTOS_QEMU_BLK_ERASE       (4096u)

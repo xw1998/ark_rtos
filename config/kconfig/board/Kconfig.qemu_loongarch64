@@ -93,11 +93,18 @@ config CHIP_RAM_BASE
 	  从镜像区间之上开始。KERNEL_RAM_BASE = CHIP_RAM_BASE + SHARE_RAM_SIZE
 	  （推导在 config/arkrtos_partition.h）。Flash 区放到 2 MB 之后，这里
 	  跟着从 0x00300000 挪到 0x00400000，两者仍然首尾相接、没有空洞。
-	  仍落在 port 那两条 PS=22 恒等映射（0~16 MB）里面。
+	  T123 起 RAM 扩到 16 MB（见 CHIP_RAM_SIZE），内核段到 0x01400000
+	  （20 MB）；port 在 RAM 超过 16 MB 时会补第三条 PS=22 恒等映射
+	  覆盖 16~20 MB。
 
 config CHIP_RAM_SIZE
 	int "Kernel RAM pool size in bytes"
-	default 8388608
+	default 16777216
+	help
+	  T123 按用户授权从 8 MB 扩到 16 MB：littlefs 卷扩到 12 MB 后
+	  卷数组（.bss）加非卷 bss 约 13.1 MB，8 MB RAM 放不下；16 MB
+	  时 __ram_end = 0x01400000（20 MB），bss 末约 0x011221f0，余量
+	  约 2.87 MB。2 的幂，满足分区/MPU 侧的 2 的幂断言。
 
 config CHIP_CCM_BASE
 	hex "CCM/TCM base (0 = none)"
@@ -192,7 +199,7 @@ config ARKRTOS_QEMU_APP_BASE
 	default 0x02000000
 	help
 	  App 的代码/数据/栈。选址依据：DRAM 128 MB，内核占
-	  0x00200000~0x00C00000（Flash 2 MB + RAM 8 MB），所以 16 MB 以上是
+	  0x00200000~0x01400000（Flash 2 MB + RAM 16 MB），所以 20 MB 以上是
 	  空地。取 0x02000000（2 MB 对齐，正好满足 PS=20 条目要求的
 	  2^(20+1) = 2 MB 对齐）。
 

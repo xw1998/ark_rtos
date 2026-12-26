@@ -1580,8 +1580,20 @@ int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
 #endif
     if (mnt->fs->chown == NULL)
     {
+        /* No chown callback: the filesystem does not store an owner (littlefs).
+         * This kernel has a single identity (0:0) and no privilege model, so
+         * asking to set it to that same owner -- or to "leave it alone" with
+         * -1 -- is a no-op that succeeds; asking for any other owner is what
+         * Linux refuses with EPERM for an unprivileged caller.  Reporting
+         * NOSYS here made tar/sqlite3 think the kernel lacked fchown(). */
+        if (((uid == 0u) || (uid == 0xFFFFFFFFu)) &&
+            ((gid == 0u) || (gid == 0xFFFFFFFFu)))
+        {
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
         ark_p_exit(token);
-        return ARK_E_NOSYS;
+        return ARK_E_PERM;
     }
     r = mnt->fs->chown(mnt, rel, uid, gid);
     ark_p_exit(token);
@@ -2293,6 +2305,7 @@ const char *ark_vfs_error_name(int32_t err)
     case ARK_E_LOOP:        return "path escapes its root";
     case ARK_E_BUSY:        return "busy";
     case ARK_E_NXIO:        return "no such device or address";
+    case ARK_E_PERM:        return "operation not permitted";
     default:                return "unknown";
     }
 }
