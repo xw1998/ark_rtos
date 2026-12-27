@@ -771,6 +771,41 @@ static void elf_zero_window(uint32 space, unsigned long va, uint32 len)
         ARKRTOS_EXIT_CRITICAL(crit_);
     }
 }
+
+/* execve 原地换镜像（T129）：fork 出来的子进程空间里还整包留着父进程的驻留页
+ * （堆、匿名 mmap……）。新镜像只覆盖自己的段、栈与 upcall 区，剩下的旧页
+ * 若原样留着，新程序 execve 之后从 brk/mmap 拿到的「零页」其实是旧程序的数据
+ * —— 实测 xargs fork 后子进程 exec tree，ld.so 在 dl_main 断言
+ * `_dl_rtld_map.l_prev->l_next == _dl_rtld_map.l_next` 上炸（exit 123）。
+ * 所以在真正落笔之前先把可执行区（[win_base, stack_bottom)，含堆/mmap 区）里
+ * 所有已驻留的页就地清零（arkrtos_port_paging_discard，与 MAP_FIXED 同一套
+ * 语义）：COW 共享的对先拷一份再清，父空间不受影响；不还帧，也不碰
+ * [stack_bottom, argv_start) 的用户栈/trap 帧区（内核正跑在那上面）。
+ * 不能用 arkrtos_paging_space_release：本 port 在「当前空间 + sp 在窗口内」时
+ * 直接回 -3（execve 正跑在窗口里的内核栈上），那会是一次空操作。
+ * 调用点必须放在校验（量镜像、判范围）之后、第一次写窗口之前：校验不过时旧
+ * 镜像仍在窗口里，execve 仍按 Linux 语义可返回 ENOEXEC。 */
+static void elf_reset_space(uint32 space, unsigned long win_base,
+                            unsigned long stack_bottom)
+{
+    unsigned long len;
+
+    /* discard 只作用于端口记账的当前空间：execve 跑在目标空间自己身上。 */
+    if(space != arkrtos_paging_space_current())
+    {
+        return;
+    }
+    if((stack_bottom <= win_base) || ((win_base & 0xFFFul) != 0ul))
+    {
+        return;
+    }
+    len = (stack_bottom - win_base) & ~0xFFFul;
+    if(len == 0ul)
+    {
+        return;
+    }
+    (void)arkrtos_port_paging_discard(win_base, len);
+}
 #endif /* ARKRTOS_USE_PAGING */
 
 
@@ -2122,7 +2157,23 @@ typedef struct
     const char *const *envp;
     uint32 start_task;
     unsigned long *p_tp;
+    uint32 reset_space;         /* 1 = 落笔前把可执行区驻留页清零（execve 原地换镜像） */
 } elf_load_state_t;
+
+/* 校验已做完、第一次写窗口之前调：execve 原地换镜像时先清掉旧空间的驻留页，
+ * 否则旧程序的堆/mmap 数据会留在新程序的「零页」里（见 elf_reset_space）。
+ * 其它装载路径（reset_space == 0）什么都不做。 */
+static void elf_prepare_write(elf_load_state_t *st)
+{
+#if (ARKRTOS_USE_PAGING == 1)
+    if(st->reset_space != 0u)
+    {
+        elf_reset_space(st->space, st->win_base, st->stack_bottom);
+    }
+#else
+    (void)st;
+#endif
+}
 
 #if (ARKRTOS_USE_DYNLOAD == 1)
 /**
@@ -2323,6 +2374,7 @@ static int32 elf_load_dynamic(elf_load_state_t *st, const char *interp_path)
     {
         return rc;
     }
+    elf_prepare_write(st);
     rc = elf_write_image(st->path, st->space, st->phoff, st->phnum, st->phentsize, bias,
                          &st->bytes, &tls_placed);
     if(rc != ARKRTOS_ELF_OK)
@@ -2413,6 +2465,7 @@ static int32 elf_load_static(elf_load_state_t *st)
     {
         return rc;
     }
+    elf_prepare_write(st);
     rc = elf_write_image(st->path, st->space, st->phoff, st->phnum,
                          st->phentsize, 0u, &st->bytes,
                          &tls_placed);
@@ -2551,6 +2604,8 @@ static int32 elf_load_finish(elf_load_state_t *st)
 *                   （execve 要把**当前任务自己**的镜像换掉，见
 *                   arkrtos_elf_exec_replace）
 * @param p_tp       可为 0；非 0 时写回新镜像的 TLS 块地址（0 = 没有预置）
+* @param reset_space 1 = 校验通过、第一次写窗口前把可执行区的驻留页清零
+*                   （execve 原地换镜像，见 elf_reset_space）；0 = 不动
 * @details 静态档与动态档的区别只在「要不要先装一个解释器、入口跳谁」：
 *          - 静态档：段按 e_vaddr 落位，入口就是 e_entry；
 *          - 动态档（PT_INTERP 存在，ARKRTOS_USE_DYNLOAD=1）：主程序照样落位，
@@ -2562,7 +2617,8 @@ static int32 elf_load_finish(elf_load_state_t *st)
 static int32 elf_load(uint32 space, const char *path, int32 argc,
                       char *argv[], int32 envn, char *envp[],
                       arkrtos_elf_info_t *p_info,
-                      uint32 start_task, unsigned long *p_tp)
+                      uint32 start_task, unsigned long *p_tp,
+                      uint32 reset_space)
 {
     uint8 hdr[ELF_EHDR_SIZE];
     elf_word_t entry = 0;
@@ -2685,6 +2741,7 @@ static int32 elf_load(uint32 space, const char *path, int32 argc,
     st.envp = penvp;
     st.start_task = start_task;
     st.p_tp = p_tp;
+    st.reset_space = reset_space;
 
 #if (ARKRTOS_USE_DYNLOAD == 1)
     if(has_interp != 0)
@@ -2795,7 +2852,7 @@ int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[],
     (void)arkrtos_paging_space_activate(space);
 #endif
 
-    rc = elf_load(space, path, argc, argv, envn, envp, &info, 1u, 0);
+    rc = elf_load(space, path, argc, argv, envn, envp, &info, 1u, 0, 0u);
 
 #if (ARKRTOS_USE_PAGING == 1)
     (void)arkrtos_paging_space_activate(prev);
@@ -3200,8 +3257,12 @@ int32 arkrtos_elf_exec(const char *path, int32 argc, char *argv[])
 *          失败时窗口里可能已经躺着半个新镜像（与 arkrtos_elf_exec_space 同一
 *          口径）：旧镜像的段若已被覆盖就回不去了，所以调用者要按 Linux 的
 *          语义返回错误——这条路径上「失败」意味着程序状态已不可信。实际
-*          顺序是：先只校验（elf_check_image）再写，校验不过时窗口一个字节
+*          顺序是：先只校验（量镜像、判范围）再写，校验不过时窗口一个字节
 *          未动，旧镜像继续跑。
+*          T129：这块空间可能是 fork 克隆来的（整包留着父进程的驻留页），所以
+*          在校验通过、真正落笔之前先把可执行区的驻留页清零（reset_space = 1），
+*          新程序的堆/匿名 mmap 才能拿到真正的零页；否则旧程序的数据会留在新
+*          程序的零页里（xargs fork 后 exec tree 时 ld.so 断言失败就是这么来的）。
 */
 int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
                                int32 envn, char *envp[],
@@ -3247,7 +3308,9 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
     info.exit_by_signal = 0u;
 #endif
 
-    rc = elf_load(space, path, argc, argv, envn, envp, &info, 0u, &tp);
+    /* reset_space = 1：这块空间是自己当前在用的（可能是 fork 克隆来的整包
+     * 旧驻留页），落笔前必须先把可执行区的驻留页清零，见 elf_reset_space。 */
+    rc = elf_load(space, path, argc, argv, envn, envp, &info, 0u, &tp, 1u);
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;

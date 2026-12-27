@@ -1154,6 +1154,12 @@ static uint32 lx_nr_norm(uint32 nr)
                              LX_CLONE_SIGHAND | LX_CLONE_THREAD | \
                              LX_CLONE_SETTLS | LX_CLONE_PARENT_SETTID | \
                              LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)
+/* fork 档接受的额外位（CSIGNAL 低 8 位另行判）：glibc 的 fork 发的是
+ * SIGCHLD|CHILD_SETTID|CHILD_CLEARTID。这三个都真的实现了 —— PARENT_SETTID
+ * 写父空间、CHILD_SETTID 写子空间、CLEARTID 登记到退出时清零；其余位
+ * （CLONE_VM / VFORK / NEW* / SETTLS 等）出现仍然 -EINVAL。 */
+#define LX_CLONE_FORK_OK    (LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | \
+                             LX_CLONE_CHILD_CLEARTID)
 #define LX_WNOHANG                  (1u)
 #define LX_WUNTRACED                (2u)
 #define LX_WSTOPPED                 (2u)        /* waitid：与 WUNTRACED 同值 */
@@ -2827,10 +2833,12 @@ typedef struct
 } lx_job_t;
 static lx_job_t s_job[ARKRTOS_TASK_MAX_NUM];
 #endif
-#if (ARKRTOS_USE_LINUX_THREAD == 1)
+#if (ARKRTOS_USE_LINUX_THREAD == 1) || (ARKRTOS_USE_LINUX_FORK == 1)
 /* 每个线程的 CLONE_CHILD_CLEARTID 地址（0 = 没给）。退出时把那个字清零并
- * FUTEX_WAKE 一次 —— pthread_join 就卡在这里等。放在 ABI 层而不是 TCB 里：
- * 这是 Linux 语义的东西，内核核心不需要知道它。 */
+ * FUTEX_WAKE 一次 —— pthread_join 就卡在这里等。fork 的子进程同样会带
+ * CHILD_CLEARTID（glibc 的 fork 发 SIGCHLD|CHILD_SETTID|CHILD_CLEARTID），
+ * 所以这一项在 FORK 档也编入（线程档缺省关时仍然要用）。放在 ABI 层而不是
+ * TCB 里：这是 Linux 语义的东西，内核核心不需要知道它。 */
 static unsigned long s_lx_cleartid[ARKRTOS_TASK_MAX_NUM];
 #endif
 
@@ -13498,6 +13506,7 @@ static int32 lx_open_core(char *path, uint32 flags)
     uint32 mode   = 0u;
     uint32 isdir  = 0u;     /* 1 = 打开的是目录（只能只读，给 LX_FD_DIR 句柄） */
     uint32 wr     = 0u;     /* 1 = 本次以可写打开（写路径，或 FILEMAP 档 O_RDWR） */
+    uint32 created = 0u;    /* 1 = 本次刚用 O_CREAT 建出来（T129：它不算"已存在"） */
     uint32 accm   = flags & (uint32)LX_O_ACCMODE;
     uint32 wrflag = ((accm != (uint32)LX_O_RDONLY) ||
                      ((flags & (uint32)(LX_O_CREAT | LX_O_TRUNC)) != 0u))
@@ -13530,6 +13539,7 @@ static int32 lx_open_core(char *path, uint32 flags)
             }
             size = 0u;
             mode = (uint32)ARKRTOS_VFS_S_IFREG | 0644u;
+            created = 1u;
         }
         else
         {
@@ -13567,7 +13577,11 @@ static int32 lx_open_core(char *path, uint32 flags)
             {
                 return lx_vfs_to_errno(wrc);
             }
-            if(((flags & (uint32)LX_O_CREAT) != 0u) &&
+            /* T129：O_CREAT|O_EXCL 只在"路径原本已存在"时回 -EEXIST；
+             * 上面刚为空文件建出来的不算已存在（bzip2 -k 用 O_EXCL 建 *.bz2，
+             * 旧代码刚建完就回 -EEXIST，还留下一个 0 字节的残件）。 */
+            if((created == 0u) &&
+               ((flags & (uint32)LX_O_CREAT) != 0u) &&
                ((flags & (uint32)LX_O_EXCL) != 0u))
             {
                 return -LX_EEXIST;
@@ -25586,6 +25600,60 @@ static int32 lx_fork_errno(int32 rc)
     }
 }
 
+/* 探测用户地址可写而不改动它：先读出原值、再把同一个值写回去。fork 档
+ * 不能用线程档那种「写 0 探可写」的做法 —— 线程的 SETTID 随后会覆盖那个
+ * 字，而 fork 的父内存里 ctid 这一格按 Linux 语义根本不该被动（CHILD_SETTID
+ * 写的是子空间那一份），写 0 后不覆盖就会把程序自己的字段清掉。 */
+static int32 lx_probe_user_writable(unsigned long addr)
+{
+    uint32 orig = 0u;
+
+    if(arkrtos_copy_from_user(&orig, (const void *)addr, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_to_user((void *)addr, &orig, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* 按 8 字节字把子空间里 ctid 那一格改成 tid。arkrtos_port_paging_write_space
+ * 的粒度是 8 字节字（也不做按需缺页），所以先把 ctid 所在的整个对齐字拿来
+ * （低半或高半），换掉目标 4 字节再整字写回，邻居那半字原样保留。glibc 的
+ * fork 把 ctid 指向 pthread 结构里的 tid 字段（4 字节对齐），位次只有 0 / 4
+ * 两种；非 4 对齐的地址在判据里就 -EINVAL。 */
+static int32 lx_fork_child_settid(uint32 space, unsigned long ctid, int32 tid)
+{
+    unsigned long base = ctid & ~7ul;
+    uint32 off = (uint32)(ctid & 7ul);
+    uint8  buf[8];
+    lx_u64 word = 0ull;
+    uint32 i;
+    uint32 v = (uint32)tid;
+
+    if(arkrtos_copy_from_user(buf, (const void *)base, 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    buf[off + 0u] = (uint8)(v & 0xFFu);
+    buf[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    buf[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    buf[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+    for(i = 0u; i < 8u; i++)
+    {
+        word |= ((lx_u64)buf[i]) << (8u * i);
+    }
+    if(arkrtos_port_paging_write_space(space, base,
+                                       (const unsigned long *)(const void *)&word,
+                                       1u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
 /* 在真正 fork 之前先确认还有记账位：反过来的顺序（先生后记账）会出现
  * 「子进程已经在跑、父却拿不到它」这种谁都不该负责的形态。 */
 static int32 lx_child_slot(void)
@@ -26023,9 +26091,12 @@ static void lx_thread_group_exit(int32 code)
 
 /**
 * @brief clone(2)：只做 fork，不做线程
-* @details 只接受 flags == 0 或 SIGCHLD、child_stack == 0。CLONE_VM /
-*          CLONE_THREAD / CLONE_VFORK / CLONE_SETTLS / CLONE_FILES 等一律
-*          -EINVAL —— 本内核没有共享地址空间的线程，也没有线程组。
+* @details 接受 CSIGNAL 为 0 或 SIGCHLD，以及 CLONE_PARENT_SETTID /
+*          CLONE_CHILD_SETTID / CLONE_CHILD_CLEARTID（glibc 的 fork 发
+*          SIGCHLD|CHILD_SETTID|CHILD_CLEARTID）；child_stack == 0。
+*          CHILD_SETTID 写的是**子空间**那一份（fork 的副本），父内存不动；
+*          CLEARTID 登记到子任务退出时清零。CLONE_VM / CLONE_THREAD /
+*          CLONE_VFORK / CLONE_SETTLS / CLONE_FILES 等一律 -EINVAL。
 *          成功时父返回子 pid（任务号），子返回 0（那一格已经在子帧里改好）。
 */
 static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
@@ -26041,10 +26112,8 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     int32  rc;
 
 #if (ARKRTOS_USE_LINUX_THREAD != 1)
-    /* 线程分支被裁掉时，这三个参数只有 clone3/clone 的外壳传进来、没人读；
-     * 显式吃掉，别让 FORK 档的告警门禁多出三条无用参数。 */
-    (void)ptid;
-    (void)ctid;
+    /* 线程分支被裁掉时，tls 只有 clone3/clone 的外壳传进来、没人读；
+     * ptid/ctid 在 FORK 档的两个 SETTID 分支里要用，不能吃。 */
     (void)tls;
 #endif
 
@@ -26057,9 +26126,41 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     }
 #endif
     if((child_stack != 0ul) ||
-       ((flags != 0u) && (flags != (uint32)LX_SIGCHLD_FLAG)))
+       ((flags & ~((uint32)0xFFu | (uint32)LX_CLONE_FORK_OK)) != 0u) ||
+       (((flags & 0xFFu) != 0u) &&
+        ((flags & 0xFFu) != (uint32)LX_SIGCHLD_FLAG)))
     {
         return -LX_EINVAL;
+    }
+
+    /* 两个 SETTID 的地址校验放在真正 fork 之前：与线程档同一条原则 ——
+     * 创建之后才发现的坏指针只能留下一个已经跑起来的子进程。ctid 只认
+     * 4 字节对齐：子空间那一格是按 8 字节字写的（见 lx_fork_child_settid）。 */
+    if(((flags & (uint32)LX_CLONE_PARENT_SETTID) != 0u) && (ptid != 0ul))
+    {
+        if((ptid & 3ul) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        rc = lx_probe_user_writable(ptid);
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    if((((flags & (uint32)LX_CLONE_CHILD_SETTID) != 0u) ||
+        ((flags & (uint32)LX_CLONE_CHILD_CLEARTID) != 0u)) &&
+       (ctid != 0ul))
+    {
+        if((ctid & 3ul) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        rc = lx_probe_user_writable(ctid);
+        if(rc != 0)
+        {
+            return rc;
+        }
     }
 
     slot = lx_child_slot();
@@ -26111,6 +26212,26 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     s_child[slot].pid        = child;
     s_child[slot].generation = arkrtos_task_table[child - 1].generation;
     s_child[slot].parent     = (int32)arkrtos_current_task_id;
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* 两个 SETTID 与 CLEARTID 都在子任务登记之后、离开系统调用之前做：
+     * 此刻只有父在跑，子还没被调度。CHILD_SETTID 写进子空间（父内存里那
+     * 一格不动，与 Linux 一致）；CLEARTID 的地址记在子任务名下，子退出时
+     * 由 arkrtos_linux_abi_on_task_exit 清零。 */
+    if(((flags & (uint32)LX_CLONE_PARENT_SETTID) != 0u) && (ptid != 0ul))
+    {
+        int32 tid = child;
+        (void)arkrtos_copy_to_user((void *)ptid, &tid, 4u);
+    }
+    if(((flags & (uint32)LX_CLONE_CHILD_CLEARTID) != 0u) && (ctid != 0ul))
+    {
+        s_lx_cleartid[child - 1] = ctid;
+    }
+    if(((flags & (uint32)LX_CLONE_CHILD_SETTID) != 0u) && (ctid != 0ul))
+    {
+        (void)lx_fork_child_settid(space, ctid, child);
+    }
+#endif
 
     return child;
 }
@@ -30325,7 +30446,7 @@ static int32 lx_robust_get(void *p_ctx)
     return 0;
 }
 
-#if (ARKRTOS_USE_LINUX_THREAD == 1)
+#if (ARKRTOS_USE_LINUX_THREAD == 1) || (ARKRTOS_USE_LINUX_FORK == 1)
 /* 线程退出：把 CLONE_CHILD_CLEARTID 给的字清零，再唤醒一个等待者。
  * 顺序是「先清字、再唤醒」：pthread_join 醒来后要读到 0，倒过来会让它读到
  * 旧 tid 又睡回去 —— 那种错误只在真线程上出现，而且表现成偶发挂死。
@@ -30364,7 +30485,7 @@ static void lx_thread_clear_tid(int32 task_id)
     }
 #endif
 }
-#endif /* ARKRTOS_USE_LINUX_THREAD == 1 */
+#endif /* ARKRTOS_USE_LINUX_THREAD == 1 || ARKRTOS_USE_LINUX_FORK == 1 */
 
 /* 把一个对象类 fd 装进本进程 fd 表：分配空槽、写 kind 与对象下标、给一个
  * 新的打开文件描述序号。flags 只认 NONBLOCK / CLOEXEC 两位（各族的同值宏
@@ -56359,9 +56480,10 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
         }
     }
 #endif
-#if (ARKRTOS_USE_LINUX_THREAD == 1)
+#if (ARKRTOS_USE_LINUX_THREAD == 1) || (ARKRTOS_USE_LINUX_FORK == 1)
     /* 组里最后一个人走了：CLEARTID 也在这里清（前面的提前返回已经处理过
-     * 「还有兄弟活着」的情形）。 */
+     * 「还有兄弟活着」的情形）。fork 的子进程也会带 CLEARTID（glibc 的
+     * fork 固定发这个旗标），所以 FORK 档同样要在这里清。 */
     lx_thread_clear_tid(task_id);
 #endif
     {

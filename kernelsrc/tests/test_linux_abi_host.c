@@ -1753,6 +1753,44 @@ int32 arkrtos_copy_to_user_task(arkrtos_task_t *p_task, void *udst,
     g_sim_xcopy_calls++;
     return t85_sim_copy(p_task, src, udst, len, 1u);
 }
+/* T129：fork 的 CHILD_SETTID 把 tid 写进子空间，走的就是真机的
+ * arkrtos_port_paging_write_space（按 8 字节字、要求 8 字节对齐 va、不按需
+ * 缺页）。这里在 g_sim_win[space] 上真写，并记下每次调用的参数给断言查。 */
+uint32 g_pgws_calls;
+uint32 g_pgws_space;
+unsigned long g_pgws_va;
+uint32 g_pgws_n;
+int32  g_pgws_rc = 0;
+int32  g_pgws_last = -1;
+uint8  g_pgws_word[8];
+
+int32 arkrtos_port_paging_write_space(uint32 space, unsigned long va,
+                                      const unsigned long *words, uint32 n)
+{
+    unsigned long off;
+
+    g_pgws_calls++;
+    g_pgws_space = space;
+    g_pgws_va = va;
+    g_pgws_n = n;
+    g_pgws_last = -1;
+    if((words == 0) || (n == 0u) || ((va & 7ul) != 0ul))
+    {
+        return -1;
+    }
+    if((va < U_BASE) ||
+       ((va - U_BASE) > (unsigned long)U_SIZE) ||
+       (((va - U_BASE) + ((unsigned long)n * 8ul)) > (unsigned long)U_SIZE) ||
+       (space >= T85_SIM_SPACES))
+    {
+        return -1;
+    }
+    memcpy(g_pgws_word, words, 8u);
+    off = va - U_BASE;
+    memcpy(&g_sim_win[space][off], words, (size_t)(n * 8u));
+    g_pgws_last = 0;
+    return g_pgws_rc;
+}
 #endif /* FORK && PAGING */
 
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -3328,6 +3366,27 @@ static void t_open_close(t_ctx *c)
     ck(g_vfs_last == 't', "T106 O_TRUNC 走 app_truncate_path");
     (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T106 关掉 O_TRUNC 的 fd");
+
+    /* T129：O_CREAT|O_EXCL æå¼ä¸ä¸ªåæ¬ä¸å­å¨çè·¯å¾ä¸åºå -EEXIST
+     * ï¼bzip2 -k ç¨å®å»ºè¾åº .bz2ï¼æ§å®ç°å»ºå®ç©ºæä»¶åèµ°âå·²å­å¨âæ£æ¥ï¼ã */
+    g_stat_rc = -1;
+    g_vfs_rc = 0;
+    g_write_calls = 0;
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_WRONLY | T_O_CREAT | 0x80u), 0600UL);
+    ck_ret(c, 3, "T129: ä¸å­å¨è·¯å¾ O_CREAT|O_EXCL å»ºæ°æä»¶ç» fd 3");
+    ck(g_write_calls == 1, "T129: O_CREAT|O_EXCL å»ºæ°æä»¶èµ°ä¸æ¬¡ write_file");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T129: å³ææ°å»ºç fd");
+    /* å·²å­å¨æ¶ä»å -EEXISTï¼ä¸ä¸ååç */
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(ARKRTOS_VFS_S_IFREG | 0644u);
+    g_write_calls = 0;
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_WRONLY | T_O_CREAT | 0x80u), 0600UL);
+    ck_ret(c, -T_EEXIST, "T129: å·²å­å¨è·¯å¾ O_CREAT|O_EXCL ä»å -EEXIST");
+    ck(g_write_calls == 0, "T129: å·²å­å¨è·¯å¾ä¸åè° write_file");
 
     g_stat_rc = -1;
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
@@ -25708,6 +25767,8 @@ static void t_t12(t_ctx *c)
 #define T13_STATUS_OFF       (0x4400u)
 #define T13_CLONE3_OFF       (0x4500u)
 #define T13_PATH_OFF         (0x4580u)
+#define T129_CTID_OFF        (0x5500u)
+#define T129_PTID_OFF        (0x5580u)
 
 /* ---- T14：内核密钥环 ---- */
 #define T14_TYPE_OFF         (0x4700u)
@@ -26132,6 +26193,109 @@ static void t_t13(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T13: clone 只带 CLONE_VM -> EINVAL");
     (void)call5(c, T_NR_CLONE, 17UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 2, "T13: clone(SIGCHLD) 回子任务号");
+    /* T129: fork 的 SETTID / CLEARTID（glibc 的 fork 发 SIGCHLD|CHILD_SETTID|CHILD_CLEARTID = 0x01200011） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    g_elf_fork_space = 3u;
+    g_pgws_calls = 0u;
+    g_pgws_last  = -1;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    for(i = 0u; i < 16u; i++)
+    {
+        g_user[T129_CTID_OFF + i] = 0u;
+    }
+    memcpy(&g_sim_win[3][T129_CTID_OFF], &g_user[T129_CTID_OFF], 8u);
+
+    /* 子空间高半写 tid（ctid = base+4），父内存不动、子空间低半哨兵保留 */
+    u_put32(T129_CTID_OFF, 0xAAAA5555u);
+    u_put32(T129_CTID_OFF + 4u, 0xDEADBEEFu);
+    memcpy(&g_sim_win[3][T129_CTID_OFF], &g_user[T129_CTID_OFF], 8u);
+    (void)call5(c, T_NR_CLONE, 0x01200011UL, 0UL, 0UL,
+                u_ptr(T129_CTID_OFF + 4u), 0UL);
+    ck_ret(c, 2, "T129: clone(SIGCHLD|CHILD_SETTID|CHILD_CLEARTID) 回子任务号");
+    ck_u((unsigned long)g_pgws_calls, 1u, "T129: CHILD_SETTID 调 write_space 一次");
+    ck_u((unsigned long)g_pgws_space, 3u, "T129: 写的是子空间");
+    ck_u(g_pgws_va, u_ptr(T129_CTID_OFF), "T129: write_space va 为 8 字节对齐字基址");
+    ck_u((unsigned long)g_pgws_n, 1u, "T129: write_space 写一个字");
+    ck_u((unsigned long)g_pgws_last, 0, "T129: write_space 成功");
+    ck_u(u_get32(T129_CTID_OFF), 0xAAAA5555u, "T129: 父内存低半字不动");
+    ck_u(u_get32(T129_CTID_OFF + 4u), 0xDEADBEEFu,
+         "T129: 父内存 ctid 不被 CHILD_SETTID 改");
+    {
+        uint32 wlo = 0u;
+        uint32 whi = 0u;
+        memcpy(&wlo, &g_sim_win[3][T129_CTID_OFF], 4u);
+        memcpy(&whi, &g_sim_win[3][T129_CTID_OFF + 4u], 4u);
+        ck_u(wlo, 0xAAAA5555u, "T129: 子空间低半哨兵保留");
+        ck_u(whi, 2u, "T129: 子空间高半写成子任务号");
+    }
+
+    /* 低半写 + PARENT_SETTID：ptid 写父空间、ctid 写子空间低半 */
+    g_pgws_calls = 0u;
+    g_elf_fork_child = 2;
+    u_put32(T129_PTID_OFF, 0x12345678u);
+    u_put32(T129_CTID_OFF, 0xAAAA5555u);
+    u_put32(T129_CTID_OFF + 4u, 0xDEADBEEFu);
+    memcpy(&g_sim_win[3][T129_CTID_OFF], &g_user[T129_CTID_OFF], 8u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    (void)call5(c, T_NR_CLONE, 0x01100011UL, 0UL, u_ptr(T129_PTID_OFF),
+                u_ptr(T129_CTID_OFF), 0UL);
+    ck_ret(c, 2, "T129: clone(SIGCHLD|PARENT_SETTID|CHILD_SETTID) 回子任务号");
+    ck_u(u_get32(T129_PTID_OFF), 2u, "T129: PARENT_SETTID 把子任务号写进父内存");
+    ck_u(u_get32(T129_CTID_OFF), 0xAAAA5555u, "T129: CHILD_SETTID 不写父内存的 ctid");
+    ck_u(u_get32(T129_CTID_OFF + 4u), 0xDEADBEEFu, "T129: 父内存高半不动");
+    {
+        uint32 wlo = 0u;
+        uint32 whi = 0u;
+        memcpy(&wlo, &g_sim_win[3][T129_CTID_OFF], 4u);
+        memcpy(&whi, &g_sim_win[3][T129_CTID_OFF + 4u], 4u);
+        ck_u(wlo, 2u, "T129: 子空间低半写成子任务号");
+        ck_u(whi, 0xDEADBEEFu, "T129: 子空间高半哨兵保留");
+    }
+
+    /* 拒绝面：没实现的位仍 EINVAL；ctid 非 4 对齐 EINVAL；坏指针 EFAULT */
+    (void)call5(c, T_NR_CLONE, 0x0111UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T129: clone(SIGCHLD|CLONE_VM) 仍 EINVAL");
+    (void)call5(c, T_NR_CLONE, 0x01200011UL, 0UL, 0UL,
+                u_ptr(T129_CTID_OFF + 2u), 0UL);
+    ck_ret(c, -T_EINVAL, "T129: ctid 非 4 对齐 -> EINVAL");
+    (void)call5(c, T_NR_CLONE, 0x01000011UL, 0UL, 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T129: ctid 越界 -> EFAULT");
+    (void)call5(c, T_NR_CLONE, 0x00100011UL, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T129: ptid 越界 -> EFAULT");
+
+    /* CLEARTID：子任务退出时把子空间的 ctid 清零（邻居半字保留） */
+    g_sim_task_space_on = 1u;
+    g_sim_task_space[1] = 3u;
+    arkrtos_task_table[1].is_priv   = 0u;
+    arkrtos_task_table[1].ram_start = U_BASE;
+    arkrtos_task_table[1].ram_size  = U_SIZE;
+    g_sim_cur_space = 3u;
+    u_put32(T129_CTID_OFF, 0xAAAA5555u);
+    u_put32(T129_CTID_OFF + 4u, 2u);
+    memcpy(&g_sim_win[3][T129_CTID_OFF], &g_user[T129_CTID_OFF], 8u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    arkrtos_linux_abi_on_task_exit(2);
+    {
+        uint32 wlo = 0u;
+        uint32 whi = 0u;
+        memcpy(&wlo, &g_sim_win[3][T129_CTID_OFF], 4u);
+        memcpy(&whi, &g_sim_win[3][T129_CTID_OFF + 4u], 4u);
+        ck_u(wlo, 0xAAAA5555u, "T129: CLEARTID 不清邻居低半字");
+        ck_u(whi, 0u, "T129: 子任务退出时 CLEARTID 清零子空间 ctid");
+    }
+    arkrtos_task_table[1].ram_start = 0ul;
+    arkrtos_task_table[1].ram_size  = 0u;
+    g_sim_task_space_on = 0u;
+    g_sim_cur_space = 0u;
+    g_elf_fork_space = 0u;
+
 
     /* fork 失败映射：每种装载器错误都要落回 Linux 的 errno */
     {
@@ -83740,6 +83904,15 @@ static void t_t106(t_ctx *c)
     (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                (unsigned long)T_O_WRONLY, 0UL);
     ck_ret(c, -T_ENOENT, "T106: 不存在且无 O_CREAT 回 -ENOENT");
+    /* T129: 不存在 + O_CREAT|O_EXCL 建新文件应成功（bzip2 -k 就这样建 *.bz2） */
+    g_stat_rc = -1;
+    g_write_calls = 0;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_CREAT | 0x80u | T_O_WRONLY), 0UL);
+    ck_ret(c, 3, "T129: O_CREAT|O_EXCL 新建文件成功给 fd 3");
+    ck(g_write_calls == 1 && strcmp(g_write_path, "/t106.txt") == 0,
+       "T129: O_CREAT|O_EXCL 新建文件仍走 app write_file");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     g_stub_mount_ro = 1u;
     (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                (unsigned long)(T_O_CREAT | T_O_WRONLY), 0UL);
