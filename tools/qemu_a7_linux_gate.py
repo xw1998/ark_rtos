@@ -45,8 +45,12 @@ Linux 系统调用 → 退出码回收」这条整链路跑通。这一档（`LX
   - `win_base`   = ARKRTOS_A7_PG_WIN_BASE（0x40000000）
   - `win_size`   = ARKRTOS_A7_PG_WIN_SIZE（4 MB）
   - `sp_expected` = (win_base + win_size - ARGV_SIZE) & ~0xF
-    其中 ARGV_SIZE / STACK_SIZE 是 `arkrtos_elf.c` 的内核默认（16 KB / 32 KB），
-    见 `elf_window_layout()`。
+    其中 ARGV_SIZE / STACK_SIZE 不再写死：T127 起共享头 `arkrtos_elf.h` 按窗口
+    几何自动伸缩（栈 = clamp((窗口/16)&~4095, 32 KB, 8 MB)、argv = clamp((栈/4)
+    &~4095, 16 KB, 2 MB)；4 MB 窗口 -> 栈 256 KB / argv 64 KB，`argv_start`
+    = `0x403F0000`）。门禁在这里**独立重算**同一公式（不 include 内核头，保持
+    「门禁另算一份」），板级头显式定义 `ARKRTOS_ELF_STACK_SIZE`/`_ARGV_SIZE`
+    时按 `#ifndef` 覆盖口优先。
   - `len_expected` = 构建产物 `$(BUILD)/linux_hello_arm.elf` 的真实字节数。
 
 边界
@@ -87,9 +91,14 @@ SIG_FIXTURE_REL = os.path.join(BUILD_REL, "linux_signal_arm.elf")
 
 BOARD_HDR = os.path.join("board", "imx6ull_100ask", "arkrtos_board_config.h")
 
-# `arkrtos_elf.c` 的内核默认几何（elf_window_layout）。
-ELF_ARGV_SIZE = 16 * 1024
-ELF_STACK_SIZE = 32 * 1024
+# T127 自适应几何的钳位区间（与 kernelsrc/include/arkrtos_elf.h 的口径同源，
+# 这里独立重算一份，不从内核头读宏：门禁与实现一起错才测得出来是别处的事）。
+ELF_STACK_MIN = 32 * 1024
+ELF_STACK_MAX = 8 * 1024 * 1024
+ELF_ARGV_MIN = 16 * 1024
+ELF_ARGV_MAX = 2 * 1024 * 1024
+# T127 之前的旧写死值：只在自检退化样本里用来造「按旧口径算出的 sp」。
+ELF_LEGACY_ARGV_SIZE = 16 * 1024
 
 # 信号夹具的 check 条数（linux_signal_arm.c 里每个 check() 一行）。
 # 少一条就是有人悄悄删了考题，宁可红也不许它过。
@@ -167,8 +176,30 @@ def _header_num(text, name):
         return None
 
 
+def _adapt_stack(win_size):
+    """T127：用户栈 = clamp((窗口/16) & ~4095, 32 KB, 8 MB)。"""
+    v = (win_size // 16) & ~0xFFF
+    if v < ELF_STACK_MIN:
+        return ELF_STACK_MIN
+    if v > ELF_STACK_MAX:
+        return ELF_STACK_MAX
+    return v
+
+def _adapt_argv(stack_size):
+    """T127：argv 区 = clamp((栈/4) & ~4095, 16 KB, 2 MB)。"""
+    v = (stack_size // 4) & ~0xFFF
+    if v < ELF_ARGV_MIN:
+        return ELF_ARGV_MIN
+    if v > ELF_ARGV_MAX:
+        return ELF_ARGV_MAX
+    return v
+
 def load_geometry():
-    """从板级头求期望几何；取不到就返回 None（门禁直接判红，不猜）。"""
+    """从板级头求期望几何；取不到就返回 None（门禁直接判红，不猜）。
+
+    T127 之后默认栈/argv 随窗口几何自动伸缩；板级头若显式给了
+    ARKRTOS_ELF_STACK_SIZE / ARKRTOS_ELF_ARGV_SIZE，按 #ifndef 覆盖口优先。
+    """
     path = os.path.join(ROOT, BOARD_HDR)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -180,12 +211,20 @@ def load_geometry():
     spaces = _header_num(text, "ARKRTOS_PAGING_APPS_MAX")
     if not win_base or not win_size or not spaces:
         return None
-    if win_size <= ELF_ARGV_SIZE + ELF_STACK_SIZE:
+    stack_size = _header_num(text, "ARKRTOS_ELF_STACK_SIZE")
+    if not stack_size:
+        stack_size = _adapt_stack(win_size)
+    argv_size = _header_num(text, "ARKRTOS_ELF_ARGV_SIZE")
+    if not argv_size:
+        argv_size = _adapt_argv(stack_size)
+    if win_size <= argv_size + stack_size:
         return None
-    sp_expected = (win_base + win_size - ELF_ARGV_SIZE) & ~0xF
+    sp_expected = (win_base + win_size - argv_size) & ~0xF
     return {
         "win_base": win_base,
         "win_size": win_size,
+        "argv_size": argv_size,
+        "stack_size": stack_size,
         "sp_expected": sp_expected,
         "spaces": spaces,
     }
@@ -290,8 +329,10 @@ def judge(text, geo, expect_len, sig_len=None):
             problems.append("[LX] segs=%d < 1（没有可装载段）" % nsegs)
         if sp != geo["sp_expected"]:
             problems.append("[LX] sp=0x%08X != 0x%08X（用户初始 sp != argv_start："
-                            "窗口布局或 ARGV/STACK 尺寸不对）"
-                            % (sp, geo["sp_expected"]))
+                            "窗口布局或 ARGV/STACK 尺寸不对；窗口 0x%X 下按 T127 "
+                            "口径 argv=0x%X stack=0x%X）"
+                            % (sp, geo["sp_expected"], geo["win_size"],
+                               geo["argv_size"], geo["stack_size"]))
 
     # --- 5) 4 KB 小页翻译 ---
     m, n = _one(r"\[LX\] walk ok=(\d+) pa=([0-9A-Fa-f]+) ps=([0-9A-Fa-f]+)", text)
@@ -580,7 +621,10 @@ def self_check():
         ("帧首不是 ELF 首指令", _synthetic(geo, expect_len, ph0="00000000")),
         ("装载字节数为 0", _synthetic(geo, expect_len, bytes=0)),
         ("没有可装载段", _synthetic(geo, expect_len, segs=0)),
-        ("用户 sp 不等于 argv_start", _synthetic(geo, expect_len, sp="403F8000")),
+        ("用户 sp 按旧写死 16 KB argv 算（T127 前口径）",
+         _synthetic(geo, expect_len,
+                    sp="%08X" % ((geo["win_base"] + geo["win_size"]
+                                 - ELF_LEGACY_ARGV_SIZE) & ~0xF))),
         ("窗口查不到翻译", _synthetic(geo, expect_len, walk_ok=0)),
         ("不是 4 KB 小页", _synthetic(geo, expect_len, wps="0000000A")),
         ("装载空间激活失败", _synthetic(geo, expect_len, act=-1)),
