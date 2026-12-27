@@ -259,4 +259,147 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待读数后填写）
+### 4.1 实现改动（提交 `6cbf610`，3 文件 +378/−20）
+
+1. **`kernelsrc/src/arkrtos_elf.c`：execve 原地换镜像前清可执行区驻留页**。Boot A 首轮实跑中
+   `xargs -a /mnt/ram/xargs_paths.txt /mnt/ram/tree --noreport` 的 fork 子进程 `execve` 换镜像时，
+   ld.so 在 `dl_main` 断言 `_dl_rtld_map.l_prev->l_next == _dl_rtld_map.l_next` 上失败（exit 123）。
+   根因：fork 克隆来的子空间整包保留父进程驻留页（堆、匿名 mmap），`arkrtos_elf_exec_replace()`
+   原地换镜像只覆盖新镜像自己的段、栈与 upcall 区，新程序从 brk/mmap 拿到的「零页」仍是旧程序
+   数据。修法：新增 `elf_reset_space()`（只在目标空间 == 当前空间且 `win_base` 4 KB 对齐时，对
+   `[win_base, stack_bottom)` 调 `arkrtos_port_paging_discard()` 就地清零；COW 共享对先拷后清，
+   父空间不受影响；不还帧，也不碰用户栈/trap 帧区），`elf_prepare_write()` 在校验通过之后、第一次
+   写窗口之前调用，`elf_load()` 新增 `reset_space` 参数（`arkrtos_elf_exec_replace()` 传 1，
+   `arkrtos_elf_exec_space_env()` 传 0）。不能用 `arkrtos_paging_space_release()`：本 port 在
+   「当前空间 + sp 在窗口内」时回 −3，会变成空操作。
+2. **`kernelsrc/src/arkrtos_linux_abi.c`**：fork 档接受 glibc `fork` 实发的
+   `SIGCHLD|CHILD_SETTID|CHILD_CLEARTID`（fork 前探测 tid/ctid 用户地址可写，子空间写 tid，
+   CLEARTID 登记到子任务退出时清零，父内存不动）；`lx_open_core()` 的 `O_CREAT|O_EXCL` 区分
+   「本次刚创建」（`created`），不再对刚建出的空文件误回 `-EEXIST`（bzip2 的 `*.bz2` 走这条）。
+3. **`kernelsrc/tests/test_linux_abi_host.c`**：上述改动的宿主断言（+173 行）。
+
+### 4.2 提交链
+
+- 判据冻结 `84e442d` → 勘误 `5be46f6` → 实现 `6cbf610` → 回填（本提交）。
+
+### 4.3 构建与几何自证
+
+- 临时动态档构建（探针头只设 `INTERP_ROOT="/mnt/ram"`，`EXTRA_CFLAGS` 按 §1.1 列出的档位：
+  `ARKRTOS_USE_DYNLOAD=1`、`ARKRTOS_LINUX_ABI_SYSSTAT=1`、`ARKRTOS_USE_PAGING_FILEMAP=1`、
+  `ARKRTOS_USE_PAGING_DEMAND=1`、`ARKRTOS_USE_LINUX_SCHED=1`、`ARKRTOS_USE_LWIP=1`、
+  `ARKRTOS_USE_LINUX_SOCKET=1`、`ARKRTOS_USE_LINUX_FORK=1`、`ARKRTOS_USE_LINUX_FUTEX=1`、
+  `ARKRTOS_USE_LINUX_SELECT=1`，另加 `ARKRTOS_USE_USHELL_ISO=0`；`make clean` 后 `-j8`）：
+  `EXIT=0`、0 warning，ELF 6 251 448 B。
+- 几何自证（同参数短 boot）：`[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、
+  `[FS] format rc=0`、`[FS] vfs_init rc=0`、`[FS] PASS`；Boot A 上传 26 个文件、Boot B 上传 30 个，
+  `PUT-END` 与上传数一致；两 boot `ls /mnt/ram` 与 `ls /mnt/ram/lib64` 含 §2 判据 1 列出的全部
+  程序与库（Boot A 含 make/find/xargs/tree/bc/less/nano/jq 与 10 个库，Boot B 含
+  gawk/bzip2/zip/unzip/xz/zstd/nc.openbsd 与 16 个库，`lib64` 各含
+  `ld-linux-loongarch-lp64d.so.1`）。
+
+### 4.4 Boot A 读数（构建/文本，15 条正向 + 8 条反假绿）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出核对 |
+|---|---|---|---|---|
+| `make --version` | 0 | 44 | 0 / 0 | `GNU Make 4.4.1` |
+| `make -f /mnt/ram/Mkfile -n` | 0 | 63 | 0 / 0 | `echo 6*7` |
+| `find /mnt/ram -maxdepth 1 -name lines*` | 0 | 85 | 0 / 0 | `/mnt/ram/lines.txt`、`/mnt/ram/lines2.txt` |
+| `find /mnt/ram -maxdepth 1 -name lines.txt`（见偏离①） | 0 | 85 | 0 / 0 | `/mnt/ram/lines.txt` |
+| `xargs --version` | 0 | 39 | 0 / 0 | `xargs (GNU findutils) 4.11.0`（见偏离②） |
+| `xargs -a /mnt/ram/xargs_paths.txt /mnt/ram/tree --noreport` | 0 | 96 | 0 / 0 | `/mnt/ram/lines.txt`、`/mnt/ram/lines2.txt`（见偏离③） |
+| `tree --version` | 0 | 26 | 0 / 0 | `tree v2.3.2` |
+| `tree --noreport /mnt/ram/lines.txt` | 0 | 30 | 0 / 0 | `/mnt/ram/lines.txt`（见偏离③） |
+| `bc -v` | 0 | 51 | 0 / 0 | `bc 1.07.1` |
+| `bc /mnt/ram/calc.bc` | 0 | 56 | 0 / 0 | `42`、`2.50` |
+| `less --version` | 0 | 37 | 0 / 0 | `less 668 (GNU regular expressions)` |
+| `nano --version` | 0 | 50 | 0 / 0 | `GNU nano, version 9.3` |
+| `jq --version` | 0 | 61 | 0 / 0 | `jq-1.8.2` |
+| `jq -c '.a, (.b|add)' /mnt/ram/data.json` | 0 | 79 | 0 / 0 | `42`、`6` |
+| `jq -c '.b' /mnt/ram/data.json` | 0 | 79 | 0 / 0 | `[1,2,3]` |
+
+- **反假绿（8 条，去 `LD_LIBRARY_PATH`）**：全部 `exit code 127`、`handled=3 enosys=0 efault=0
+  other=10 mprotect=0`；首缺库：make/xargs/tree `libc.so.6`、find `libselinux.so.1`、
+  bc `libreadline.so.8`、less `libtinfo.so.6`、nano `libncursesw.so.6`、jq `libjq.so.1`。
+- **偏离登记（不改 §2 数值）**：
+  ① find 第二条实际命令为 `-maxdepth 1 -name lines.txt`（去掉了 `-type f`：exec 参数格 8 token
+  上限），输出与判据一致；
+  ② `xargs --version` 实际输出 `xargs (GNU findutils) 4.11.0`，含版本号 `4.11.0` 但不含判据写
+  的字面子串 `GNU xargs 4.11.0`；
+  ③ tree 对文件路径打印 `<path>  [error opening dir]`（xargs 第二条同样两条），输出均含
+  `lines.txt`/`lines2.txt` 且退出码 0。
+
+### 4.5 Boot B 读数（计算/压缩/归档/网络，17 条正向 + 7 条反假绿）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出核对 |
+|---|---|---|---|---|
+| `gawk --version` | 0 | 99 | 0 / 0 | `GNU Awk 5.3.2` |
+| `gawk -f /mnt/ram/awk1.awk /mnt/ram/lines.txt` | 0 | 115 | 0 / 0 | `1 banana` / `2 apple` / `3 cherry` |
+| `gawk -M 'BEGIN{print 2^100}'` | 0 | 99 | 0 / 0 | `1267650600228229401496703205376` |
+| `bzip2 --version` | 0 | 42 | 0 / 0 | `Version 1.0.8` |
+| `bzip2 -k /mnt/ram/t_bz.txt` | 1（未达成） | 66 | 0 / 0 | `bzip2: I/O or other error, bailing out.` / `bzip2: Function not implemented`；未生成 `t_bz.txt.bz2` |
+| `bzip2 -dc /mnt/ram/t_bz.txt.bz2` | 1（未达成） | 38 | 0 / 0 | `Can't open input file ... No such file or directory`（前一步未生成） |
+| `zip -v` | 0 | 45 | 0 / 0 | `Zip 3.0` |
+| `zip -j /mnt/ram/a.zip /mnt/ram/lines.txt` | 0 | 75 | 0 / 0 | `adding: lines.txt (stored 0%)`，a.zip 188 B |
+| `unzip -l /mnt/ram/a.zip` | 0 | 64 | 0 / 0 | `lines.txt` |
+| `unzip -p /mnt/ram/a.zip lines.txt` | 0 | 56 | 0 / 0 | `banana` / `apple` / `cherry` |
+| `xz --version` | 1（未达成） | 49 | 0 / 0 | `/mnt/ram/xz: Failed to enable the sandbox` |
+| `xz -k /mnt/ram/t_xz.txt` | 1（未达成） | 49 | 0 / 0 | 同上，未生成 `t_xz.txt.xz` |
+| `xz -dc /mnt/ram/t_xz.txt.xz` | 1（未达成） | 49 | 0 / 0 | 同上 |
+| `zstd --version` | 0 | 78 | 0 / 0 | `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***` |
+| `zstd -k /mnt/ram/t_zs.txt` | 0 | 115 | 0 / 0 | `( 8 B => 21 B, /mnt/ram/t_zs.txt.zst)`，生成 21 B |
+| `zstd -dc /mnt/ram/t_zs.txt.zst` | 104（未达成） | 86 | 0 / 0 | `zstd: error 104 : Failed creating I/O thread pool` |
+| `nc.openbsd -h` | 0（判据期望 1，见偏离④） | 61 | 0 / 0 | `OpenBSD netcat (Debian patchlevel 1.239-1)` + usage 全文 |
+
+- **反假绿（7 条，去 `LD_LIBRARY_PATH`）**：全部 `exit code 127`、`handled=3 enosys=0 efault=0
+  other=10 mprotect=0`；首缺库：gawk `libreadline.so.8`、bzip2/zip/unzip `libbz2.so.1.0`、
+  xz `liblzma.so.5`、zstd `libz.so.1`、nc.openbsd `libbsd.so.0`。
+- **结果汇总**：全项符合 3 个（gawk、zip、unzip）；部分符合 1 个（zstd：`--version`/`-k` 过，
+  `-dc` 未达成）；未达成 2 个（bzip2、xz）；输出符合但退出码口径偏离 1 个（nc.openbsd `-h`）。
+  全部命令 `enosys=0 efault=0`（没有 `-ENOSYS` 暴露面）。
+- **缺口根因（均按偏离登记，不改冻结断言、不改板级几何）**：
+  ① **bzip2 `-k` exit 1**：负返回 `fchmod(52) ret -38`（`-ENOSYS`）与
+  `mmap ret -12 arg 00000000 0036f000 00000003`（3.6 MB 匿名映射 `-ENOMEM`）。`/mnt/ram` 是
+  littlefs（`arkrtos_vfs_lfs.c` fs ops 表 `chmod`/`utimes` 为 NULL），VFS 如实回 `-ENOSYS`；
+  宿主 `test_linux_abi_host.c` 冻结断言「chmod 在无权限位文件系统上 `-ENOSYS`」不放宽；bzip2
+  把 `fchmod` 失败当致命（`Function not implemented`），zstd 容忍。12 MB 窗口可用堆约 8.2 MB
+  （栈 768 KB + argv 192 KB + 窗口固定开销），bzip2 默认 900k 块需两份约 3.6 MB 缓冲；改窗口
+  属改板级几何，判据冻结。
+  ② **xz 三条全 exit 1**：负返回 `nr 444 ? ret -22 arg 20bcfc40 00000030 00000000`
+  （`landlock_create_ruleset`，size=48）。`lx_landlock_create_ruleset()` 只支持
+  `LX_LL_FS_SUPPORTED = WRITE_FILE|READ_FILE`（ABI v1），xz 请求 v1 全 13 位 → `-EINVAL`；
+  宿主 `test_linux_abi_host.c` 冻结断言「handled 含未支持位 → `-EINVAL`」不放宽；xz 5.8.5 把
+  sandbox 启用失败当致命且无环境变量关闭，连 `--version` 都不过。
+  ③ **zstd `-k` 的负返回与 `-dc` exit 104**：`-k` 有 `clock_gettime(113) ret -22 arg 00000002`
+  （`CLOCK_PROCESS_CPUTIME_ID`，×2；`lx_clock_gettime()` 只认 0/1/4/5/6，宿主冻结断言用
+  clockid 2 断言「未知 clockid 回 `-EINVAL`」）、`fchmod(52) ret -38`、`utimensat(88) ret -38`
+  （同 ①，littlefs），zstd 容忍故 exit 0。`-dc` 另有 `nr 435 ? ret -22`（`clone3`，size=0x58）：
+  `ARKRTOS_USE_LINUX_THREAD` 默认 0 且需 SMP=1（结构性不可用），带 `CLONE_THREAD` 的 `clone3`
+  回 `-EINVAL`，glibc 见 EINVAL 不回退到 `clone`，线程池建不起来。
+  ④ **nc.openbsd `-h` exit 0**：判据写退出码 1 是口径假设错误。Debian `netcat-openbsd` 1.239-1
+  源码 `help()` 末尾就是 `exit(0)`、`usage(int ret)` 仅在 `ret != 0` 时 `exit(1)`（已下载源码
+  核对），实际输出与判据一致。
+
+### 4.6 局部检查读数（改 `elf_reset_space` 之后重跑）
+
+- `tools/warn_gate.py`：`WARN-GATE OK`（322 个宿主可编 TU，另 1 档按口径关掉指定选项；
+  `-Wall -Wextra -Wshadow -Wmissing-prototypes -Wstrict-prototypes -Wold-style-definition
+  -Wconversion -Wcast-qual -Wwrite-strings -Wpointer-arith -Wundef -Wbad-function-cast` 零告警）。
+- 宿主 6 档（`coverage_gate` 同口径，mingw32 gcc）：`elf` 97.751%、`elfup0` 97.751%、`elfoff`
+  空档、`linuxabi` 92.443%、`linuxabifork` 94.655%、`linuxabifutex` 95.09%，全部 0 failed。
+- `tools/kconfig/genboard.py --board qemu_loongarch64 --check`：`board\qemu_loongarch64\arkrtos_board_config.h is up to date`。
+- `ci_gate.check_encoding_eol()`：`ok encoding all own sources decode as utf-8 (1 vendored file(s)
+  still GBK)`、`ok mixed-eol no file mixes CRLF and LF`；`ci_gate.check_doc_index()`：`ok doc-index
+  all 236 docs pages are indexed (zh + en), and every en link resolves`。
+- 未跑全量 `ci_gate` / `coverage_gate.py` 全模块（须用户明确许可）；未改
+  `tools/coverage_gate.py`、`tools/coverage_baseline.json`。
+
+### 4.7 未达成项与边界
+
+- Boot B 未达成 2 个程序（bzip2、xz）+ zstd `-dc`（线程池）+ nc 退出码口径偏离；原因见 4.5，
+  均为已登记边界（littlefs 无 chmod/utimes、landlock 支持面、线程/SMP、12 MB 窗口堆、判据
+  误设），不是回归。
+- 只 QEMU LA64 动态档 L2 证据，不声称真机、不声称 100%；`less`/`nano` 只验 `--version`；
+  `nc.openbsd` 只验 `-h`；`zip`/`unzip` 只验单文件打包/列表/解出；`make` 只验 `--version` 与
+  `-n`。
+- 未提交临时探针/签名副本/夹具/日志。
+
