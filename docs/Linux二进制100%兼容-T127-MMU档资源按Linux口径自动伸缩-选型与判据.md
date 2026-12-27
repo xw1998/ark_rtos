@@ -88,4 +88,65 @@
 - 读数（临时目录，不提交）：宏展开数值表（4 MB/12 MB/1 MB/极值）、受影响宿主档运行结果与断言条数、构建日志（warning 条数、镜像大小）、Boot A 逐命令读数表、`t127.sh` 输出、文档检查结论。
 - 回填：本判据 §4（宏值、宿主档、QEMU 构建与 Boot A、`t127.sh` 观测、大主程序自证、提交链）；`docs/已知限制.md`/`.en.md`；`docs/欠账盘点.md` §八；`docs/Linux二进制100%兼容-口径与路线图.md` 1 行。
 
-## 4. 验证读数（待回填）
+## 4. 验证读数（回填）
+
+提交链：判据冻结 `e1692af`（本判据 §2 + `docs/README.md`/`docs/README.en.md` 索引行，已推）→ 实现 `ed8198f`（6 files changed 242 insertions 94 deletions，已推）→ 本回填提交（§4 + 已知限制/欠账盘点/路线图）。以下读数均来自冻结判据之后的 `ed8198f` 只读副本与临时目录产物（不提交）。
+
+### 4.1 宏展开数值（判据 1，预处理器实际展开）
+
+临时探针只包含共享头并逐项打印 `STACK/ARGV/UPCALL/WIN_TOP/ARGV_START/STACK_BOTTOM/EXEC_TOP`，5 档结果（地址均相对窗口基址）：
+
+| 窗口 | `STACK` | `ARGV` | `UPCALL` | `ARGV_START` | `STACK_BOTTOM` | `EXEC_TOP` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 MB（`0x400000`） | 262144 | 65536 | 8192 | `+0x3F0000` | `+0x3B0000` | `+0x3AE000` |
+| 12 MB（`0xC00000`） | 786432 | 196608 | 8192 | `+0xBD0000` | `+0xB10000` | `+0xB0E000` |
+| 1 MB（`0x100000`） | 65536 | 16384 | 8192 | `+0xFC000` | `+0xEC000` | `+0xEA000` |
+| 512 KB（夹到下限） | 32768 | 16384 | 8192 | `+0x7C000` | `+0x74000` | `+0x72000`（466944） |
+| 256 MB（夹到上限） | 8388608 | 2097152 | 8192 | `+0xFE00000` | `+0xF600000` | `+0xF5FE000`（257941504） |
+
+注：512 KB 档 `ARGV_START = 0x80000-0x4000 = 0x7C000`、`STACK_BOTTOM = 0x7C000-0x8000 = 0x74000`、`EXEC_TOP = 0x74000-0x2000 = 0x72000`（466944）。5 档展开值与 §2 判据 1 冻结数值及展开算式逐项一致；`STACK` 夹在 `[32768, 8388608]`、`ARGV` 夹在 `[16384, 2097152]` 已由 512 KB / 256 MB 两档实测验证。
+
+### 4.2 单一来源、护栏与生成器（判据 2）
+
+- `elf_window_layout()` 使用 `ARKRTOS_ELF_WIN_TOP/ARGV_START/STACK_BOTTOM/EXEC_TOP` 四个共享布局宏；`lx_heap_end()` 直接返回 `ARKRTOS_ELF_EXEC_TOP`；`lx_heap_base()` 动态档读 `arkrtos_elf_image_end()`（有效且 `< EXEC_TOP` 时用，否则回退 `INTERP_BASE+INTERP_SIZE`）。
+- 实现路径无 32 KB/16 KB 默认值残留；两处显式保留的兜底只在被裁掉的分支里可见：`arkrtos_linux_abi.c` 的 `#ifdef ... #else` 下 `128u*1024u`（`ARKRTOS_USE_ELF=0` 的堆顶兜底）与 `32u*1024u`（ELF 未编入时 `RLIMIT_STACK` 兜底）。`arkrtos_elf.c` 保留 `INTERP_BASE`/`INTERP_SIZE` 两条 `#error` 护栏。
+- `genboard.py --board qemu_loongarch64 --check` → `is up to date`（rc=0）；板级头仅 §六 注释变化，宏值逐字节不变。
+- `dynlink_gate` 静态 4 项全部 PASS：`default-off`（`ARKRTOS_USE_DYNLOAD 0`）、`kconfig-wired`（Kconfig 项存在、depends on `USE_ELF`、默认关）、`elf-guards`（`INTERP_BASE`/`INTERP_SIZE` `#error` 在）、`board-layout`（解释器区间 `0x2100000..0x2200000` 与窗口 `0x2000000..0x2400000` 不重叠）。
+
+### 4.3 宿主档读数（判据 3、4）
+
+- 三档 `elf`/`elfup0`/`elfoff`：`ELF-HOST OK 226 checks, 0 failed`、`ELF-HOST OK 218 checks, 0 failed`、`ELF-HOST OFF OK 0 failed`；`test_elf_host.c` 零改动（其独立布局 helper 与 `-D` 显式覆盖仍优先）。
+- 13 档 `linuxabi*` 全部 `0 failed`：`linuxabi` 14621、`linuxabifork` 17264、`linuxabi64` 14851、`linuxabioff` 0（空档）、`linuxabifutex` 15821、`linuxabifilemap` 15079、`linuxabiselect` 18233、`linuxabisocket` 24045、`linuxabi64sock` 23562、`linuxabisched` 14744、`linuxabiarm` 14739、`linuxabiarmfilemap` 15197、`linuxabisigio` 14846（均 checks，`0 failed`）。
+- 全部 16 档以 `-std=gnu11 -O0 -Wall -Wextra` 逐档编译运行：**0 warning、0 failed**。新增 T127 断言含 `RLIMIT_STACK=262144`、`RLIMIT_DATA=0x1AE000`（4 MB 窗口）、`EXEC_TOP=U_BASE+0x3AE000`、`brk`/`mmap` 收边、`ARGV=65536`。
+- 测试适配（写死旧几何的两处按新布局改为相对 `U_EXEC_TOP`，语义不变）：`t_t6` 的 mremap 跨窗起止改到 `U_EXEC_TOP-0x1000` 并跨窗尾；`t_t82_body` 判据 8f 的 MAP_FIXED 钉页改到 `U_EXEC_TOP-0x1000`、堆外判据改到 `U_EXEC_TOP`。改动前这两条按旧堆顶 `base+0x1E0000` 写死，T127 后首跑 `FAIL mremap ... got -22 want -14` 与 `T82 判据8f ... got -22 want 0x23df000`，改断言后 16 档全过。
+
+### 4.4 QEMU LA64 动态档构建与静态默认档短 boot（判据 5）
+
+- 只读副本（`ed8198f` archive）动态档构建：`EXIT=0`、**0 warning**、镜像 `5 814 384 B`；临时探针头只含 `ARKRTOS_ELF_INTERP_ROOT "/mnt/ram"`、`#undef/#define ARKRTOS_QEMU_APP_SIZE 0xC00000u`，**无** `INTERP_BASE`/`INTERP_SIZE` 覆盖。
+- 同一副本静态默认档（不定义 `USE_DYNLOAD`，仅带同一探针头）构建：`EXIT=0`、0 warning、镜像 `5 636 672 B`；短 boot 抓取 16 848 B 串口，含 `[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`。
+
+### 4.5 QEMU 动态档 Boot A（判据 6、8）
+
+Boot A 全量命令序列（3 `--pre` + 18 `--put` + 15 exec/lxstat + 2 `ls`）`DRIVER-EXIT=0`。14 条既有命令输出/退出码与 T126/T123 逐项一致：`bash --version`（`GNU bash, version 5.3.15(1)-release (loongarch64-unknown-linux-gnu)`）、`t.sh`（`bash-ok | item1 | item2 | item3`）、`t7.sh` exit 7、`tar -cf/-tf/-xOf`（`lines.txt`、`banana/apple/cherry`）、`lua5.4 -v`、`t.lua`（`lua-ok 42`）、`sqlite3` 建表输出 `42` / 查询输出 `84` 全部 exit 0；4 条去 `LD_LIBRARY_PATH` 反假绿全部 exit 127 且首缺库同 T123（`libtinfo.so.6`/`libacl.so.1`/`libreadline.so.8`/`libm.so.6`）。**判据 8**：`sqlite3` 主程序 hi `0x255c60` ≈ 2.34 MB（> 旧 1 MB 死分区）在无 `INTERP_BASE`/`INTERP_SIZE` 覆盖的构建下正常输出 `42`/`84`、exit 0，即主程序越过旧线、解释器自动落到其后的 8 KB 对齐地址并加载成功。
+
+`lxstat` 对照（含判据 6 要求的 `lua5.4`/`sqlite3` 观测）：
+- 4 条反假绿 `lxstat`（#11–#14）与 T126 完全一致：`handled=3 enosys=0 efault=0 other=10 mprotect=0`，直方图 `brk×1 faccessat×1 openat×5 nr291×4 writev×1 exit_group×1`，负返回环 8 条 `nr 56 openat -2` / `nr 291 -2` 交替。
+- 10 条正向命令 `enosys=0 efault=0` 全保持；`lua5.4` 两条 `other=2`（环无 `nr 113 -22`）、`sqlite3` 建表 `other=25`（环无 `nr 83 -22`）、查询 `other=21`，负返回环 syscall 序列与 T126 相同（仅栈上实参地址随栈/参数区几何变化，如 `20bf...`→`20bc...`）。
+- **偏离登记（判据 6 的 `handled` 计数）**：10 条正向命令 `handled` 各比 T126 `+1`（41/92/85/90/76/76/63/70/175/145 对 40/91/84/89/75/75/62/69/174/144），差异逐项定位为**恰好 1 次 `munmap`**（`munmap×4` 对 `×3`、`×8` 对 `×7`、`×10` 对 `×9`），其余全部直方图项、`mprotect`、`other`、负返回环逐项相同。几何事实：动态档堆基点由旧 `INTERP_BASE+INTERP_SIZE`（`+0x300000`，64 KB 对齐）变为实测镜像末尾（`bash` 为 `+0x1D6000`，8 KB 对齐）；匿名 `mmap` 游标从堆基点起顺序分配，glibc ld.so 装载 `p_align=0x10000` 的共享库需 64 KB 对齐，首段映射因此多做一次对齐裁剪 `munmap`；所有 10 条正程序都恰好 +1、4 条反假绿为 0 差异，与该机制一致。此差异不影响输出/退出码/错误语义，按偏离如实登记。
+- 判据 7 的 `t127.sh`：原始夹具在冻结判据里写作 `exec LD_LIBRARY_PATH=/mnt/ram bash /mnt/ram/t127.sh`，guest shell 把裸 `bash` 当相对文件名，报 `bash: cannot read file (rc=-2)`、无 `finished` 行（判据原命令行缺绝对路径 `/mnt/ram/bash`）。改为与其余 14 条一致的绝对路径重跑后，原夹具 `$(ulimit -s)` 命令替换会让 bash `fork`，guest 未实现 `clone` 返回 `-ENOSYS`（`fork: Function not implemented`、exit 254、`enosys=1`）；因为判据要的是 rlimit 读数而不是 fork，新增纯内建夹具 `t127b.sh`（`ulimit -s/-v/-d > 文件` 重定向不 fork + `read` + `echo`，保留原三个标签），最小 boot 实跑两次均：
+
+```
+stack=768
+as=12288
+data=9440
+[ELF] /mnt/ram/bash: finished after 0 ms (space 1, exit code 0)
+lxstat: handled=168 enosys=0 efault=0 other=16 mprotect=6
+```
+
+  与判据 7 冻结值 `stack=768`（12 MB 窗口 `786432/1024`）、`as=12288`（`12582912/1024`）、`data=9440`（`bash` 主程序 hi `0x193d68` → `interp_lo=0x120194000`，ld.so hi `0x41268` → 镜像末尾 `0x1201D6000`，堆顶 `0x120B0E000`，差 `0x938000` = 9666560 B = 9440 KB）、退出码 0、`enosys=0 efault=0` 逐项一致；`[ELF]` 行另示 `bash` 装载 `sp 0x0000000120BD0000`（12 MB 窗口 `ARGV_START` = `+0xBD0000`），间接证明栈/参数区几何按新公式展开。最小 boot 的串口 `ls` 显示 `bash`、`libc.so.6`、`libtinfo.so.6`、`lib64/ld-linux-loongarch-lp64d.so.1`、`t127b.sh`，与同镜像其它内嵌夹具一致。
+
+### 4.6 残留边界与结论
+
+- 板级几何（窗口 4 MB 默认、帧池、空间数）仍编译期；自适应只作用于窗口内切分与装载期实测（`interp_lo`、堆基点）。`ET_EXEC` 解释器在主程序 hi > `INTERP_BASE` 时仍返回 `ERR_INTERP`（真发行版 ld.so 与 musl libc 为 `ET_DYN`）；`MAX_ARGS/MAX_ENVS` 等接口上限本批不动。
+- 未跑全量 `ci_gate`/覆盖率并集（未获许可）；只跑受影响宿主档 + QEMU 动态档 Boot A/最小 boot + 静态默认档短 boot + `dynlink_gate` 静态 4 项 + `genboard --check`。以上全部通过（偏离均在上文登记）。
+
