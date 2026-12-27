@@ -950,6 +950,11 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #else
 #define T_LXLONG            (8u)
 #endif
+/* 原生 timespec / timeval / itimerspec 的宽度跟目标 ABI 的 long 走（T124：
+ * 内核侧 lx_tspec_unit() 已按 LX_ABI_ILP32 归一，测试侧按同一判据铺/读，
+ * 不能在 64 位布局档里还按宿主 32 位 long 写）。一个 timespec 占 2 个
+ * long，一个 itimerspec / timeval 对占 2 个 timespec。 */
+#define T_TS_NAT            (2u * (uint32)T_LXLONG)
 #define T_HDR_BYTES         (4u * (unsigned)sizeof(unsigned long))
 #define T_SI_OFF            (T_HDR_BYTES)
 #define T_UC_OFF            (T_SI_OFF + 128u)
@@ -1150,6 +1155,54 @@ static unsigned long long u_get64(uint32 off)
         v |= ((unsigned long long)g_user[off + i]) << (8u * i);
     }
     return v;
+}
+
+/* 按目标 ABI 宽度铺/取一个 long（ILP32 4 字节、LP64 8 字节）。原生
+ * timespec 的 sec/nsec、itimerval 的 sec/usec 都是 long 字段。 */
+static void __attribute__((unused)) t_lnat_put(uint32 off, long long v)
+{
+#if (T_ABI_ILP32 == 1)
+    u_put32(off, (uint32)(unsigned long long)v);
+#else
+    u_put64(off, (unsigned long long)v);
+#endif
+}
+
+static long long __attribute__((unused)) t_lnat_get(uint32 off)
+{
+#if (T_ABI_ILP32 == 1)
+    return (long long)(int32)u_get32(off);
+#else
+    return (long long)u_get64(off);
+#endif
+}
+
+/* 铺一份原生 timespec / timeval（T_TS_NAT 字节）。 */
+static void __attribute__((unused)) t_ts_put(uint32 off, long long sec,
+                                             long long nsec)
+{
+    t_lnat_put(off, sec);
+    t_lnat_put(off + (uint32)T_LXLONG, nsec);
+}
+
+/* 铺一份原生 itimerspec：interval 在前、value 在后，各一个 timespec。 */
+static void __attribute__((unused)) t_its_put(uint32 off, long long iv_sec,
+                                              long long iv_nsec,
+                                              long long val_sec,
+                                              long long val_nsec)
+{
+    t_ts_put(off, iv_sec, iv_nsec);
+    t_ts_put(off + (uint32)T_TS_NAT, val_sec, val_nsec);
+}
+
+/* 铺一份 sigevent：sigval 占一个指针宽度的 long（= T_LXLONG），signo 与
+ * notify 紧随其后两个 int32（与内核 lx_sigevent_read 的 unit 偏移同源）。 */
+static void __attribute__((unused)) t_sev_put(uint32 off, uint32 signo,
+                                              uint32 notify)
+{
+    t_lnat_put(off, 0LL);
+    u_put32(off + (uint32)T_LXLONG, signo);
+    u_put32(off + (uint32)T_LXLONG + 4u, notify);
 }
 
 /* 按目标 ABI 的 struct stack_t 布局写一份（sp/flags/size 三字段）。ILP32
@@ -4621,7 +4674,6 @@ static void t_fcntl_lock(t_ctx *c)
 
 static void t_meta(t_ctx *c)
 {
-    uint32 ts[2];
     char sysname[65];
     char machine[65];
 
@@ -4630,16 +4682,17 @@ static void t_meta(t_ctx *c)
     ck_ret(c, -T_EFAULT, "clock_gettime 空指针 -EFAULT");
     (void)call(c, T_NR_CLOCK_GETTIME, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "CLOCK_REALTIME 成功（T123：墙钟 = 开机时长 + 纪元偏移 0）");
-    u_get(T_DATA_OFF, ts, 8u);
-    ck(ts[0] == 1234u && ts[1] == 567000000u,
+    ck(t_lnat_get(T_DATA_OFF) == 1234LL &&
+       t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG) == 567000000LL,
        "CLOCK_REALTIME 与 MONOTONIC 同读数（偏移初值 0）");
     (void)call(c, T_NR_CLOCK_GETTIME, 2UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "未知 clockid 回 -EINVAL");
 
     (void)call(c, T_NR_CLOCK_GETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "CLOCK_MONOTONIC 成功");
-    u_get(T_DATA_OFF, ts, 8u);
-    ck(ts[0] == 1234u && ts[1] == 567000000u, "timespec = ms 换算的秒/纳秒");
+    ck(t_lnat_get(T_DATA_OFF) == 1234LL &&
+       t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG) == 567000000LL,
+       "timespec = ms 换算的秒/纳秒");
 
     (void)call(c, T_NR_CLOCK_GETTIME, 4UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "CLOCK_MONOTONIC_RAW 也接受");
@@ -4850,8 +4903,9 @@ static void t_compat_t1(t_ctx *c)
     (void)call(c, T_NR_CLOCK_GETRES, T_CLOCK_MONOTONIC, u_ptr(T_DATA_OFF),
                0UL, 0UL);
     ck_ret(c, 0, "clock_getres(MONOTONIC) 成功");
-    ck_u(u_get32(T_DATA_OFF + 0u), 0u, "getres 秒 = 0");
-    ck_u(u_get32(T_DATA_OFF + 4u), 1000000u, "getres 纳秒 = 1 ms");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + 0u), 0u, "getres 秒 = 0");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG), 1000000u,
+         "getres 纳秒 = 1 ms");
     (void)call(c, T_NR_CLOCK_GETRES64, T_CLOCK_MONOTONIC, u_ptr(T_DATA_OFF),
                0UL, 0UL);
     ck_ret(c, 0, "clock_getres64(406) 成功");
@@ -4862,8 +4916,10 @@ static void t_compat_t1(t_ctx *c)
     (void)call(c, T_NR_CLOCK_GETRES, T_CLOCK_REALTIME, u_ptr(T_DATA_OFF),
                0UL, 0UL);
     ck_ret(c, 0, "getres(REALTIME) 成功（T123：与 MONOTONIC 同分辨率）");
-    ck_u(u_get32(T_DATA_OFF + 0u), 0u, "getres(REALTIME) 秒 = 0");
-    ck_u(u_get32(T_DATA_OFF + 4u), 1000000u, "getres(REALTIME) 纳秒 = 1 ms");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + 0u), 0u,
+         "getres(REALTIME) 秒 = 0");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG), 1000000u,
+         "getres(REALTIME) 纳秒 = 1 ms");
     (void)call(c, T_NR_CLOCK_GETRES, 7UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "getres 不认识的 clockid -EINVAL");
 
@@ -8452,13 +8508,11 @@ static void t_pselect6(t_ctx *c)
     (void)call6(c, T_NR_PSELECT6, 1025UL, 0UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "pselect6 nfds > 1024 回 -EINVAL");
 
-    u_put32(tpo, 0u);
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 0LL, 0LL);
     (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, TP, 0UL);
     ck_ret(c, 0, "pselect6 nfds=0 且 timeout=0 回 0");
 
-    u_put32(tpo, 3000000u);                     /* 约 34 天：截到 int32 上限 */
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 3000000LL, 0LL);
     (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, TP, 0UL);
     ck_ret(c, -T_EAGAIN, "pselect6 超大时长按上限登记（没有重放端口回 -EAGAIN）");
 
@@ -8494,8 +8548,7 @@ static void t_pselect6(t_ctx *c)
     (void)call(c, T_NR_CLOSE, 7UL, 0UL, 0UL, 0UL);
     (void)call(c, T_NR_CLOSE, 8UL, 0UL, 0UL, 0UL);
 
-    u_put32(tpo, 0u);                           /* 纯轮询 */
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 0LL, 0LL);
     u_put32(T_DATA_OFF, 0x02u);                 /* bit1 选读：stderr 不可读 */
     (void)call6(c, T_NR_PSELECT6, 2UL, R0, 0UL, 0UL, TP, 0UL);
     ck_ret(c, 0, "pselect6 fd1 不可读回 0");
@@ -8534,8 +8587,7 @@ static void t_pselect6(t_ctx *c)
     ck_ret(c, 0, "pselect6 前置：建管道");
     u_get(T_DATA_OFF + 0x400u, fds, 8u);
 
-    u_put32(tpo, 0u);
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 0LL, 0LL);
     u_put32(T_DATA_OFF, 0x08u);                 /* bit3 = 读端 */
     (void)call6(c, T_NR_PSELECT6, 4UL, R0, 0UL, 0UL, TP, 0UL);
     ck_ret(c, 0, "pselect6 空管道 timeout=0 回 0");
@@ -8616,8 +8668,7 @@ static void t_pselect6(t_ctx *c)
     ck(g_block_calls == 0, "pselect6 -EAGAIN 时不假装睡过");
 
     g_restart_rc = 0;
-    u_put32(tpo, 1u);                            /* 相对 1 s */
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 1LL, 0LL);
     (void)call6(c, T_NR_PSELECT6, 4UL, R0, 0UL, 0UL, TP, 0UL);
     ck_pending(c, "pselect6 无就绪就登记并阻塞（不写 a0）");
     ck(g_block_calls == 1, "pselect6 阻塞走 block_in_critical 一次");
@@ -8636,20 +8687,17 @@ static void t_pselect6(t_ctx *c)
 
     (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, U_BASE - 8UL, 0UL);
     ck_ret(c, -T_EFAULT, "pselect6 timeout 指针不可读回 -EFAULT");
-    u_put32(tpo, 0u);
-    u_put32(tpo + 4u, 1000000000u);
+    t_ts_put(tpo, 0LL, 1000000000LL);
     (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, TP, 0UL);
     ck_ret(c, -T_EINVAL, "pselect6 tv_nsec 越界回 -EINVAL");
-    u_put32(tpo, 0xFFFFFFFFu);
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, -1LL, 0LL);
     (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, TP, 0UL);
     ck_ret(c, -T_EINVAL, "pselect6 负 tv_sec 回 -EINVAL");
 
     /* 就绪优先于未到期的超时 */
     g_ms = 1000u;
     g_block_calls = 0;
-    u_put32(tpo, 5u);
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 5LL, 0LL);
     u_put32(T_DATA_OFF, 0x08u);
     (void)call6(c, T_NR_PSELECT6, 4UL, R0, 0UL, 0UL, TP, 0UL);
     ck_pending(c, "pselect6 前置：挂一次 5 s 等待");
@@ -8667,8 +8715,7 @@ static void t_pselect6(t_ctx *c)
     (void)call(c, T_NR_READ, (unsigned long)fds[0],
                u_ptr(T_DATA_OFF + 0x600u), 1UL, 0UL);
     ck_ret(c, 1, "pselect6 前置：排空 1 字节");
-    u_put32(tpo, 5u);
-    u_put32(tpo + 4u, 0u);
+    t_ts_put(tpo, 5LL, 0LL);
     u_put32(T_DATA_OFF, 0x08u);
     (void)call6(c, T_NR_PSELECT6, 4UL, R0, 0UL, 0UL, TP, 0UL);
     ck_pending(c, "pselect6 前置：挂一次 5 s 等待");
@@ -10514,8 +10561,7 @@ static void t_sendmsg(t_ctx *c)
     g_net_full = 0;
     g_net_bytes = 5;
     g_net_fail_after = 1;
-    u_put32(T_SEC2_OFF + 0u, 1u);
-    u_put32(T_SEC2_OFF + 4u, 0u);
+    t_ts_put(T_SEC2_OFF, 1LL, 0LL);
     (void)call6(c, T_NR_RECVMMSG, 3UL, umsg2, 2UL, 0UL,
                 u_ptr(T_SEC2_OFF), 0UL);
     ck_ret(c, 1, "recvmmsg 带超时第二条 EAGAIN 就收手，回 1");
@@ -10523,8 +10569,10 @@ static void t_sendmsg(t_ctx *c)
          "recvmmsg 带超时第一条 msg_len = 4");
     ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
          "recvmmsg 带超时第二条未收不发 msg_len");
-    ck_u(u_get32(T_SEC2_OFF + 0u), 1u, "recvmmsg 剩余超时 sec = 1");
-    ck_u(u_get32(T_SEC2_OFF + 4u), 0u, "recvmmsg 剩余超时 nsec = 0");
+    ck_u((unsigned long)t_lnat_get(T_SEC2_OFF), 1u,
+         "recvmmsg 剩余超时 sec = 1");
+    ck_u((unsigned long)t_lnat_get(T_SEC2_OFF + (uint32)T_LXLONG), 0u,
+         "recvmmsg 剩余超时 nsec = 0");
     g_net_fail_after = -1;
     g_net_bytes = 0;
 
@@ -13905,11 +13953,9 @@ static void t_meta_edit(t_ctx *c)
     ck_ret(c, 0, "utimensat times=NULL 回 0");
     ck_u(g_meta_mtime, 5u, "times=NULL 用开机秒数（5000 ms → 5 s）");
 
-    /* 明确的时刻：atime=100 s、mtime=200 s（本目标自然宽度 = 两个 32 位） */
-    u_put32(T_TIME_OFF + 0u, 100u);
-    u_put32(T_TIME_OFF + 4u, 0u);
-    u_put32(T_TIME_OFF + 8u, 200u);
-    u_put32(T_TIME_OFF + 12u, 0u);
+    /* 明确的时刻：atime=100 s、mtime=200 s（本目标自然宽度 = 两个 long） */
+    t_ts_put(T_TIME_OFF, 100LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 200LL, 0LL);
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, 0, "utimensat 明确时刻回 0");
@@ -13924,10 +13970,8 @@ static void t_meta_edit(t_ctx *c)
          "st_mtime 读回 VFS 的 mtime（LP64@88 / ARM64@72）");
 
     /* mtime = UTIME_OMIT：不改，但仍要确认路径存在 */
-    u_put32(T_TIME_OFF + 0u, 100u);
-    u_put32(T_TIME_OFF + 4u, 0u);
-    u_put32(T_TIME_OFF + 8u, 0u);
-    u_put32(T_TIME_OFF + 12u, T_UTIME_OMIT);
+    t_ts_put(T_TIME_OFF, 100LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, (long long)T_UTIME_OMIT);
     base_utimes = g_utimes_calls;
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0UL);
@@ -13937,8 +13981,7 @@ static void t_meta_edit(t_ctx *c)
     ck(g_utimes_calls == base_utimes, "mtime=UTIME_OMIT 不调用 utimes 门面");
 
     /* mtime = UTIME_NOW */
-    u_put32(T_TIME_OFF + 8u, 0u);
-    u_put32(T_TIME_OFF + 12u, T_UTIME_NOW);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, (long long)T_UTIME_NOW);
     g_ms = 9000u;
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0UL);
@@ -13946,17 +13989,13 @@ static void t_meta_edit(t_ctx *c)
     ck_u(g_meta_mtime, 9u, "UTIME_NOW 用开机秒数（9000 ms → 9 s）");
 
     /* 参数边界：Linux 先校验两份 timespec，再谈落点 */
-    u_put32(T_TIME_OFF + 0u, 0u);
-    u_put32(T_TIME_OFF + 4u, 1000000000u);
-    u_put32(T_TIME_OFF + 8u, 200u);
-    u_put32(T_TIME_OFF + 12u, 0u);
+    t_ts_put(T_TIME_OFF, 0LL, 1000000000LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 200LL, 0LL);
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "atime 的 tv_nsec = 1e9 -EINVAL");
-    u_put32(T_TIME_OFF + 0u, 0u);
-    u_put32(T_TIME_OFF + 4u, 0u);
-    u_put32(T_TIME_OFF + 8u, 0xFFFFFFFFu);
-    u_put32(T_TIME_OFF + 12u, 0u);
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, -1LL, 0LL);
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "mtime 的 tv_sec 为负（-1）-EINVAL");
@@ -13970,8 +14009,7 @@ static void t_meta_edit(t_ctx *c)
     u_put_str(T_PATH_OFF, "/f.bin");
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, 3, "空名字段先开 /f.bin 拿到 fd 3");
-    u_put32(T_TIME_OFF + 8u, 321u);
-    u_put32(T_TIME_OFF + 12u, 0u);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 321LL, 0LL);
     u_put_str(T_PATH_OFF, "");
     (void)call(c, T_NR_UTIMENSAT, 3UL, u_ptr(T_PATH_OFF), u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, 0, "utimensat 空名字按 fd 回 0（futimens）");
@@ -13980,7 +14018,7 @@ static void t_meta_edit(t_ctx *c)
     /* 不存在的路径：UTIME_OMIT 那一半也要 -ENOENT */
     g_stat_rc = -1;
     u_put_str(T_PATH_OFF, "/gone.txt");
-    u_put32(T_TIME_OFF + 12u, T_UTIME_OMIT);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, (long long)T_UTIME_OMIT);
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, -T_ENOENT, "mtime=UTIME_OMIT 但路径不存在 -ENOENT");
@@ -14069,28 +14107,28 @@ static void t_nanosleep(t_ctx *c)
     g_block_calls = 0;
     (void)call(c, T_NR_NANOSLEEP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "nanosleep 空 rqtp -EFAULT");
-    u_put32(T_DATA_OFF, 0u);
-    u_put32(T_DATA_OFF + 4u, 1000000000u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(1000000000u));
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "tv_nsec = 1e9 回 -EINVAL");
-    u_put32(T_DATA_OFF + 4u, 0xFFFFFFFFu);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0xFFFFFFFFu));
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "tv_nsec 为负回 -EINVAL");
-    u_put32(T_DATA_OFF, 0xFFFFFFFFu);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0xFFFFFFFFu));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "tv_sec 为负回 -EINVAL");
     ck(g_block_calls == 0, "参数非法时不登记、不睡");
 
     /* ---- 2) 0 ns：立刻成功，不登记 ---- */
-    u_put32(T_DATA_OFF, 0u);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "0 ns 的 nanosleep 立刻成功");
     ck(g_block_calls == 0, "0 ns 不睡");
 
     /* ---- 3) 1 ns：向上取整到 1 ms（截断成 0 会让「睡一下」变成忙等） ---- */
-    u_put32(T_DATA_OFF + 4u, 1u);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(1u));
 #if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "端口不能重放时 nanosleep 回 -ENOSYS（不假装睡过）");
@@ -14108,8 +14146,8 @@ static void t_nanosleep(t_ctx *c)
     /* ---- 4) 跨多个时间片：250 ms 分三段睡完，截止点不因重放而顺延 ---- */
     fresh(c);
     g_ms = 2000000u;
-    u_put32(T_DATA_OFF, 0u);
-    u_put32(T_DATA_OFF + 4u, 250000000u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(250000000u));
     g_block_ms = 0u;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_pending(c, "250 ms 的睡眠先睡一个时间片");
@@ -14130,16 +14168,16 @@ static void t_nanosleep(t_ctx *c)
 
     /* ---- 5) 绝对时刻：过去就立刻成功，不需要登记也不需要端口 ---- */
     g_ms = 3000000u;
-    u_put32(T_DATA_OFF, 2900u);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(2900u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC,
                (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, 0, "ABSTIME 的过去时刻立刻成功");
 
     /* ---- 6) 未来的绝对时刻：第一段睡「到点还差多少」，不是整个时间片 ---- */
     g_block_ms = 0u;
-    u_put32(T_DATA_OFF, 3000u);
-    u_put32(T_DATA_OFF + 4u, 20000000u);        /* 3000.020 s，还差 20 ms */
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(3000u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(20000000u));   /* 3000.020 s，还差 20 ms */
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC,
                (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
     ck_pending(c, "未来的绝对时刻登记重放");
@@ -14154,18 +14192,18 @@ static void t_nanosleep(t_ctx *c)
     /* ---- 7) clock_nanosleep 的前置校验 ---- */
     fresh(c);
     g_ms = 1000000u;
-    u_put32(T_DATA_OFF, 0u);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, 0, "CLOCK_REALTIME 的 clock_nanosleep 相对 0 ns 立刻成功（T123）");
-    u_put32(T_DATA_OFF, 1000u);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(1000u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME,
                (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, 0, "CLOCK_REALTIME + TIMER_ABSTIME 过去的墙钟时刻立刻成功");
-    u_put32(T_DATA_OFF, 0u);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call(c, T_NR_CLOCK_NANOSLEEP, 2UL, 0UL, u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "未知 clockid 回 -EINVAL");
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
@@ -14183,19 +14221,20 @@ static void t_nanosleep(t_ctx *c)
     ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
        "给 SIGUSR1 装一个投递不到的处理函数");
     (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
-    u_put32(T_DATA_OFF, 1u);
-    u_put32(T_DATA_OFF + 4u, 0u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(1u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     u_put32(T_DATA_OFF + 0x20u, 0xA5A5A5A5u);
     u_put32(T_DATA_OFF + 0x24u, 0xA5A5A5A5u);
     u_put32(T_DATA_OFF + 0x28u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x20u + (uint32)T_TS_NAT, 0xA5A5A5A5u);
     g_block_calls = 0;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF),
                u_ptr(T_DATA_OFF + 0x20u), 0UL, 0UL);
     ck_ret(c, -T_EINTR, "有未屏蔽待投递信号时 nanosleep 回 -EINTR");
     ck(g_block_calls == 0, "有信号要处理时不睡");
-    ck_u(u_get32(T_DATA_OFF + 0x20u), 1u, "rmtp 回填剩余秒数");
-    ck_u(u_get32(T_DATA_OFF + 0x24u), 0u, "rmtp 回填剩余纳秒");
-    ck_u(u_get32(T_DATA_OFF + 0x28u), 0xA5A5A5A5u, "rmtp 只写两个 long（不越界）");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + 0x20u), 1u, "rmtp 回填剩余秒数");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + 0x20u + (uint32)T_LXLONG), 0u, "rmtp 回填剩余纳秒");
+    ck_u(u_get32(T_DATA_OFF + 0x20u + (uint32)T_TS_NAT), 0xA5A5A5A5u, "rmtp 只写两个 long（不越界）");
     /* 收尾：把 pending 真的销掉（改成 SIG_IGN，下一次返回时信号层丢掉它）。 */
     /* ---- 8b) rmtp 为空 / 写不进去 ---- */
     ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
@@ -14275,8 +14314,8 @@ static void t_nanosleep(t_ctx *c)
     ck_ret(c, -T_EFAULT, "rqtp 在窗口外 -EFAULT（time64）");
 
     /* ---- 12) 毫秒数超出 2^31-1：压到上限，不许回绕成「很短」 ---- */
-    u_put32(T_DATA_OFF, 2147483u);
-    u_put32(T_DATA_OFF + 4u, 999999999u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(2147483u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(999999999u));
 #if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "2147483 s 的睡眠在上限处仍然登记（不是变成 0 ns）");
@@ -14293,8 +14332,8 @@ static void t_nanosleep(t_ctx *c)
 #endif
 
     /* ---- 13) 没有任务身份：如实拒绝，不假装睡过 ---- */
-    u_put32(T_DATA_OFF, 0u);
-    u_put32(T_DATA_OFF + 4u, 1000000u);
+    t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(1000000u));
     arkrtos_current_task_id = 0;
     g_block_calls = 0;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
@@ -16618,8 +16657,7 @@ static void t_cov_edges(t_ctx *c)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     /* ---- pselect6：集合里含未打开的 fd 必须 -EBADF（Linux 语义） ---- */
     fresh(c);
-    u_put32(T_TIME_OFF + 0u, 0u);
-    u_put32(T_TIME_OFF + 4u, 0u);
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
     u_put32(T_DATA_OFF, 1u << 9);
     (void)call6(c, T_NR_PSELECT6, 10UL, u_ptr(T_DATA_OFF), 0UL, 0UL,
                 u_ptr(T_TIME_OFF), 0UL);
@@ -16894,8 +16932,15 @@ static void t_compat_t2d(t_ctx *c)
     u_put64(T_DATA_OFF + 8u, 0ull);
     (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
+#if (T_ABI_ILP32 == 1)
     ck_ret(c, -T_EINVAL,
            "time32 布局把 offset 4 的 1e9 当 tv_nsec → -EINVAL");
+#else
+    /* T124：LP64 目标下 115 号就是 time64 布局，offset 0..8 读成 tv_sec
+     * （约 4.3e18 秒，被夹到 24.8 天），端口不重放 → -ENOSYS。 */
+    ck_ret(c, -T_ENOSYS,
+           "LP64 下 115 号按 time64 布局读（offset 0..8 当 tv_sec）→ -ENOSYS");
+#endif
     (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_ENOSYS,
@@ -16958,7 +17003,14 @@ static void t_compat_t2d(t_ctx *c)
     u_put64(T_DATA_OFF + 8u, 1000000000ull);
     (void)call6x(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
                 u_ptr(T_DATA_OFF), 0UL);
+#if (T_ABI_ILP32 == 1)
     ck_ret(c, 0, "pselect6(time32) 把 nsec 读在 offset 4（这里是 0）→ 回 0");
+#else
+    /* T124：LP64 目标下原生 270 号就是 time64 布局，offset 8..16 读成
+     * tv_nsec=1e9 → -EINVAL。 */
+    ck_ret(c, -T_EINVAL,
+           "LP64 下 pselect6 原生号按 time64 布局读（nsec=1e9）→ -EINVAL");
+#endif
     (void)call6x(c, T_NR_PSELECT6_TIME64, 0UL, 0UL, 0UL, 0UL,
                 u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_EINVAL,
@@ -17235,8 +17287,7 @@ static void t_ppoll(t_ctx *c)
     u_get(T_DATA_OFF, fds, 8u);
     u_put32(T_IOV_OFF + 0u, fds[0]);
     u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
-    u_put32(T_TIME_OFF + 0u, 0u);
-    u_put32(T_TIME_OFF + 4u, 0u);
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
     (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF), 0UL,
                 0UL);
     ck_ret(c, 0, "ppoll 空管道读端 + 超时 0 → 回 0");
@@ -17298,7 +17349,14 @@ static void t_ppoll(t_ctx *c)
     u_put64(T_TIME_OFF + 0u, 0ull);
     u_put64(T_TIME_OFF + 8u, 1000000000ull);
     (void)call5(c, T_NR_PPOLL, 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL, 0UL);
+#if (T_ABI_ILP32 == 1)
     ck_ret(c, 0, "ppoll(time32) nsec 读在 offset 4（这里 0）→ 超时 0 回 0");
+#else
+    /* T124：LP64 目标下原生 73 号就是 time64 布局，offset 8..16 读成
+     * tv_nsec=1e9 → -EINVAL。 */
+    ck_ret(c, -T_EINVAL,
+           "LP64 下 ppoll 原生号按 time64 布局读（nsec=1e9）→ -EINVAL");
+#endif
     (void)call5(c, T_NR_PPOLL64, 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ppoll_time64 nsec 读在 offset 8（1e9）→ -EINVAL");
 
@@ -17367,15 +17425,13 @@ static void t_ppoll(t_ctx *c)
     arkrtos_current_task_id = 7;
 
     /* 时长越界：先装回掩码再回 -EINVAL */
-    u_put32(T_TIME_OFF + 0u, 0u);
-    u_put32(T_TIME_OFF + 4u, 1000000000u);
+    t_ts_put(T_TIME_OFF, 0LL, 1000000000LL);
     (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
                 u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, -T_EINVAL, "ppoll 时长越界 + 带掩码 → -EINVAL（掩码已装回）");
 
     /* 超时 0：纯轮询立即回 0 */
-    u_put32(T_TIME_OFF + 0u, 0u);
-    u_put32(T_TIME_OFF + 4u, 0u);
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
     (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
                 u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "ppoll 超时 0 + 带掩码 → 回 0（掩码已装回）");
@@ -17386,8 +17442,7 @@ static void t_ppoll(t_ctx *c)
     g_ms          = 2000u;
     u_put32(T_IOV_OFF + 0u, fds[0]);
     u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
-    u_put32(T_TIME_OFF + 0u, 5u);
-    u_put32(T_TIME_OFF + 4u, 0u);
+    t_ts_put(T_TIME_OFF, 5LL, 0LL);
     (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
                 u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
     ck_pending(c, "ppoll 登记重放（不写 a0）");
@@ -17792,8 +17847,7 @@ static void t_sig_extra(t_ctx *c)
     (void)call(c, T_NR_RT_SIGTIMEDWAIT, U_BASE - 8UL, u_ptr(T_SIQ_OFF),
                0UL, 8UL);
     ck_ret(c, -T_EFAULT, "rt_sigtimedwait these 指针不可读 → -EFAULT");
-    u_put32(T_TS_OFF + 0u, 0u);
-    u_put32(T_TS_OFF + 4u, 0u);
+    t_ts_put(T_TS_OFF, 0LL, 0LL);
     (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
                u_ptr(T_TS_OFF), 8UL);
     ck_ret(c, -T_EAGAIN, "rt_sigtimedwait 无信号 + timeout=0 → -EAGAIN");
@@ -17803,8 +17857,7 @@ static void t_sig_extra(t_ctx *c)
                U_BASE - 8UL, 8UL);
     ck_ret(c, -T_EFAULT, "rt_sigtimedwait timespec 指针不可读 → -EFAULT");
     /* timespec 里 nsec 越界（>= 1e9）→ -EINVAL */
-    u_put32(T_TS_OFF + 0u, 0u);
-    u_put32(T_TS_OFF + 4u, 1000000000u);
+    t_ts_put(T_TS_OFF, 0LL, 1000000000LL);
     (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
                u_ptr(T_TS_OFF), 8UL);
     ck_ret(c, -T_EINVAL, "rt_sigtimedwait nsec 越界 → -EINVAL");
@@ -17831,8 +17884,7 @@ static void t_sig_extra(t_ctx *c)
     ck_u(u_get32(T_SIQ_OFF + T_SI_PID), (uint32)me,
          "回填 siginfo.si_pid = 自己");
     /* pending 已被取走：再等一次 timeout=0 就是 -EAGAIN */
-    u_put32(T_TS_OFF + 0u, 0u);
-    u_put32(T_TS_OFF + 4u, 0u);
+    t_ts_put(T_TS_OFF, 0LL, 0LL);
     (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
                u_ptr(T_TS_OFF), 8UL);
     ck_ret(c, -T_EAGAIN, "取走后 pending 已清：再等 → -EAGAIN");
@@ -17871,8 +17923,7 @@ static void t_sig_extra(t_ctx *c)
     fresh(c);
     u_put32(T_STK_OUT_OFF + 0u, 0u);
     u_put32(T_STK_OUT_OFF + 4u, 0u);
-    u_put32(T_TS_OFF + 0u, 1u);             /* sec = 1 */
-    u_put32(T_TS_OFF + 4u, 0u);             /* nsec = 0 */
+    t_ts_put(T_TS_OFF, 1LL, 0LL);           /* sec = 1、nsec = 0 */
     g_ms          = 1000u;
     g_restart_rc  = 0;
     g_block_calls = 0;
@@ -17894,8 +17945,7 @@ static void t_sig_extra(t_ctx *c)
     fresh(c);
     u_put32(T_STK_OUT_OFF + 0u, 0u);
     u_put32(T_STK_OUT_OFF + 4u, 0u);
-    u_put32(T_TS_OFF + 0u, 1u);
-    u_put32(T_TS_OFF + 4u, 0u);
+    t_ts_put(T_TS_OFF, 1LL, 0LL);
     g_restart_rc  = -1;
     g_block_calls = 0;
     (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
@@ -18016,8 +18066,7 @@ static void t_events(t_ctx *c)
     u_put64(T_OBJ_OFF, 1ull);
     (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T_OBJ_OFF), 8UL, 0UL);
     ck_ret(c, -T_EAGAIN, "eventfd 满计数再加（非阻塞）→ -EAGAIN");
-    u_put32(T_TMS2_OFF + 0u, 0u);
-    u_put32(T_TMS2_OFF + 4u, 0u);
+    t_ts_put(T_TMS2_OFF, 0LL, 0LL);
     u_put32(T_OBJ2_OFF + 0u, (uint32)(1UL << (uint32)efdn));
     (void)call6(c, T_NR_PSELECT6, (unsigned long)(efdn + 1), 0UL,
                 u_ptr(T_OBJ2_OFF), 0UL, u_ptr(T_TMS2_OFF), 0UL);
@@ -18035,19 +18084,19 @@ static void t_events(t_ctx *c)
 
     g_ms = 1000u;
     /* interval 100ms，value 5ms */
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 100000000u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 5000000u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(100000000u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(5000000u));
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timerfd_settime → 0");
     (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)tfd,
                u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, 0, "timerfd_gettime → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 4u), 100000000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_LXLONG)), 100000000UL,
          "timerfd interval nsec = 100ms");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 5000000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 5000000UL,
          "timerfd value nsec = 5ms（未到期）");
     (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
     ck_ret(c, -T_EAGAIN, "timerfd 未到期 → -EAGAIN");
@@ -18177,8 +18226,8 @@ static void t_events(t_ctx *c)
     (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
                4UL, 0UL);
     ck_ret(c, 0, "epoll_pwait 超时 0 无事件 → 0");
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
     (void)call5(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
                 4UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "epoll_pwait2 timespec 0 无事件 → 0");
@@ -18839,10 +18888,8 @@ static void t_t36(t_ctx *c)
     ck_ret(c, 16, "T36 H: utimensat NULL 发 ATTRIB");
     t36_ck_hdr(T36_BUF, 1, T36_IN_ATTRIB, 0u, 0u,
                "T36 H: utimensat ATTRIB 头");
-    u_put32(T36_TS + 0u, 100u);
-    u_put32(T36_TS + 4u, 0u);
-    u_put32(T36_TS + 8u, 0u);
-    u_put32(T36_TS + 12u, (uint32)T_UTIME_OMIT);
+    t_ts_put(T36_TS, 100LL, 0LL);
+    t_ts_put(T36_TS + (uint32)T_TS_NAT, 0LL, (long long)T_UTIME_OMIT);
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
                u_ptr(T36_TS), 0UL);
     ck_ret(c, 0, "T36 H: utimensat(mtime=OMIT) → 0");
@@ -19097,8 +19144,7 @@ static void t_t36(t_ctx *c)
     ck_ret(c, 0, "T36 N: 读走后 epoll_pwait → 0");
     memset(&g_user[T36_FDS], 0, 128u);
     u_put32(T36_FDS + 0u, (uint32)1u << (uint32)ino);
-    u_put32(T36_TS + 0u, 0u);
-    u_put32(T36_TS + 4u, 0u);
+    t_ts_put(T36_TS, 0LL, 0LL);
     (void)call6(c, T_NR_PSELECT6, (unsigned long)(ino + 1),
                 u_ptr(T36_FDS), 0UL, 0UL, u_ptr(T36_TS), 0UL);
     ck_ret(c, 0, "T36 N: 队列空 pselect6 → 0");
@@ -19821,19 +19867,19 @@ static void t_t4(t_ctx *c)
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "屏蔽 SIGALRM/SIGUSR1");
     g_ms = 1000u;
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 1u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(1u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
     ck_ret(c, 0, "setitimer 1s → 0");
     (void)call(c, T_NR_GETITIMER, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getitimer → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 1UL, "itimer 剩余 sec = 1");
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_TS_NAT)), 1UL, "itimer 剩余 sec = 1");
     g_ms = 2500u;
     (void)call(c, T_NR_GETITIMER, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, 0, "到期后 getitimer → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 0UL, "itimer 到期 value = 0");
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_TS_NAT)), 0UL, "itimer 到期 value = 0");
     (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_OBJ_OFF),
                (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
     ck_ret(c, 0, "rt_sigpending(itimer) → 0");
@@ -19847,28 +19893,26 @@ static void t_t4(t_ctx *c)
     (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "屏蔽 SIGUSR1（POSIX timer）");
-    u_put32(T_SEV_OFF + 0u, 0u);
-    u_put32(T_SEV_OFF + 4u, 10u);     /* signo = SIGUSR1 */
-    u_put32(T_SEV_OFF + 8u, 0u);      /* notify = SIGEV_SIGNAL */
+    t_sev_put(T_SEV_OFF, 10u, 0u);    /* signo = SIGUSR1, notify = SIGEV_SIGNAL */
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF), u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, 0, "timer_create → 0");
     ck_u((unsigned long)u_get32(T_TID_OFF), 1UL, "timer id = 1");
     (void)call(c, T_NR_TIMER_CREATE, 9UL, u_ptr(T_SEV_OFF), u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "timer_create clockid 9 → -EINVAL");
     g_ms = 1000u;
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 1u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(1u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timer_settime 1s → 0");
     (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, 0, "timer_gettime → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 1UL, "timer 剩余 sec = 1");
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_TS_NAT)), 1UL, "timer 剩余 sec = 1");
     g_ms = 2500u;
     (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, 0, "到期后 timer_gettime → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 0UL, "timer 到期 value = 0");
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_TS_NAT)), 0UL, "timer 到期 value = 0");
     (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_OBJ_OFF),
                (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
     ck_ret(c, 0, "rt_sigpending(timer) → 0");
@@ -19971,10 +20015,10 @@ static void t_t5_select(t_ctx *c)
     (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENFILE, "timerfd 第 5 个 → -ENFILE");
     tfd = efd[0];
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 1000000u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(1000000u));
     (void)call(c, T_NR_TIMERFD_SETTIME, 999UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, -T_EBADF, "timerfd_settime 坏 fd → -EBADF");
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 2UL,
@@ -19992,33 +20036,33 @@ static void t_t5_select(t_ctx *c)
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T_TMS_OFF), u_ptr(T_TMS2_OFF));
     ck_ret(c, 0, "timerfd_settime 旧值回写 → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 0UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 0UL,
          "原先未装：旧 value = 0");
     (void)call(c, T_NR_TIMERFD_GETTIME, 999UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, -T_EBADF, "timerfd_gettime 坏 fd → -EBADF");
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T_TMS_OFF), u_ptr(T_TMS2_OFF));
     ck_ret(c, 0, "timerfd_settime 再装一次（旧值已 armed）");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 1000000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 1000000UL,
          "回写的旧 value = 1ms");
     /* disarm：value=0 */
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timerfd_settime value=0 → disarm");
     (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)tfd,
                u_ptr(T_TMS2_OFF), 0UL, 0UL);
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 0UL, "disarm 后 value = 0");
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 0UL, "disarm 后 value = 0");
     /* ABSTIME：绝对 6s，now=5000ms → 剩余 1s */
-    u_put32(T_TMS_OFF + 8u, 6u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(6u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd,
                (unsigned long)1UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timerfd_settime ABSTIME → 0");
     (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)tfd,
                u_ptr(T_TMS2_OFF), 0UL, 0UL);
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 1UL, "ABSTIME 剩余 sec = 1");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 0UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_TS_NAT)), 1UL, "ABSTIME 剩余 sec = 1");
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 0UL,
          "ABSTIME 剩余 nsec = 0");
     /* 到期后读缓冲越窗 */
     g_ms = 6001u;
@@ -20281,8 +20325,7 @@ static void t_t5_select(t_ctx *c)
 
     /* ---------------------- G. pselect6 的每个就绪判定 --------------- */
     fresh(c);
-    u_put32(T_TS_OFF + 0u, 0u);
-    u_put32(T_TS_OFF + 4u, 0u);
+    t_ts_put(T_TS_OFF, 0LL, 0LL);
     /* 一个 memfd：读、写都恒就绪 */
     (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_XNAM_OFF), 0UL, 0UL, 0UL);
     mfd[0] = (int32)c->ret;
@@ -20327,10 +20370,10 @@ static void t_t5_select(t_ctx *c)
     tfd = (int32)c->ret;
     ck(tfd >= 3, "pselect 用例 timerfd 落地");
     g_ms = 3000u;
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 5000000u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(5000000u));
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "pselect 用例 timerfd 装 5ms");
@@ -20757,10 +20800,10 @@ static void t_t5(t_ctx *c)
     ck_ret(c, -T_EINVAL, "getitimer which 1 → -EINVAL");
     (void)call(c, T_NR_GETITIMER, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "getitimer 未 arm 且 uold 0 → 0");
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 1000000u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(1000000u));
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "setitimer usec 1000000 → -EINVAL");
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(U_SIZE + 0x100u), 0UL, 0UL);
@@ -20769,23 +20812,23 @@ static void t_t5(t_ctx *c)
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(U_SIZE - 4u), 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "setitimer 第二段 itimerval 越窗 → -EFAULT");
     /* 正常 arm：interval 300ms / value 1s */
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 300000u);
-    u_put32(T_TMS_OFF + 8u, 1u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(300000u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(1u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
     ck_ret(c, 0, "setitimer 1s / iv300ms → 0");
     g_ms = 1400u;
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 300000u);
-    u_put32(T_TMS_OFF + 8u, 2u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(300000u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(2u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF),
                u_ptr(T_TMS2_OFF), 0UL);
     ck_ret(c, 0, "setitimer 再 arm（回写旧值）→ 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 4u), 300000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)T_LXLONG)), 300000UL,
          "旧 interval = 300ms");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 600000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 600000UL,
          "旧 value 剩余 = 600ms");
     /* 回写目标越窗 → -EFAULT */
     (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF),
@@ -20801,31 +20844,26 @@ static void t_t5(t_ctx *c)
     /* --------------------- H. POSIX 定时器参数与回写 ---------------- */
     fresh(c);
     g_ms = 1000u;
-    u_put32(T_SEV_OFF + 0u, 0u);
-    u_put32(T_SEV_OFF + 4u, 10u);
-    u_put32(T_SEV_OFF + 8u, 0u);
+    t_sev_put(T_SEV_OFF, 10u, 0u);
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF), 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "timer_create uid 0 → -EFAULT");
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(U_SIZE + 0x100u),
                u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, -T_EFAULT, "timer_create sigevent 越窗 → -EFAULT");
-    u_put32(T_SEV_OFF + 4u, 0u);
-    u_put32(T_SEV_OFF + 8u, 2u);
+    t_sev_put(T_SEV_OFF, 0u, 2u);
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
                u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "timer_create notify 2 → -EINVAL");
-    u_put32(T_SEV_OFF + 8u, 0u);
+    t_sev_put(T_SEV_OFF, 0u, 0u);
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
                u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "timer_create signo 0 → -EINVAL");
-    u_put32(T_SEV_OFF + 4u, 0u);
-    u_put32(T_SEV_OFF + 8u, 1u);
+    t_sev_put(T_SEV_OFF, 0u, 1u);
     (void)call(c, T_NR_TIMER_CREATE, 0UL, u_ptr(T_SEV_OFF),
                u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, 0, "timer_create SIGEV_NONE → 0");
     ck_u((unsigned long)u_get32(T_TID_OFF), 1UL, "SIGEV_NONE timer id = 1");
-    u_put32(T_SEV_OFF + 4u, 10u);
-    u_put32(T_SEV_OFF + 8u, 0u);
+    t_sev_put(T_SEV_OFF, 10u, 0u);
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
                u_ptr(U_SIZE + 0x100u), 0UL);
     ck_ret(c, -T_EFAULT, "timer_create 回写 id 越窗 → -EFAULT（已回滚）");
@@ -20846,10 +20884,10 @@ static void t_t5(t_ctx *c)
     ck_ret(c, -T_EFAULT, "timer_settime unew 0 → -EFAULT");
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(U_SIZE + 0x100u), 0UL);
     ck_ret(c, -T_EFAULT, "timer_settime unew 越窗 → -EFAULT");
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 1u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(1u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF),
                u_ptr(T_TMS2_OFF));
     ck_ret(c, 0, "timer_settime 1s（带 uold）→ 0");
@@ -20857,29 +20895,29 @@ static void t_t5(t_ctx *c)
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF),
                u_ptr(T_TMS2_OFF));
     ck_ret(c, 0, "timer_settime 再设（回写剩余）→ 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 800000000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 800000000UL,
          "旧 value 剩余 = 800ms（nsec）");
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 0u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(0u));
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timer_settime value 0 → disarm");
-    u_put32(T_TMS_OFF + 8u, 1500u);
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(1500u));
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 1UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timer_settime ABSTIME 1500ms → 0");
     /* 周期 100ms：跨 150ms 后一次补两次（18723-18725） */
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 100000000u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 100000000u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(100000000u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(100000000u));
     g_ms = 1450u;
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "timer_settime 周期 100ms → 0");
     g_ms = 1700u;
     (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
     ck_ret(c, 0, "跨周期后 timer_gettime → 0");
-    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 50000000UL,
+    ck_u((unsigned long)((unsigned long)t_lnat_get(T_TMS2_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG))), 50000000UL,
          "补两次后剩余 = 50ms（nsec）");
 
     (void)call(c, T_NR_TIMER_GETTIME, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
@@ -21002,10 +21040,10 @@ static void t_t6(t_ctx *c)
     ck_u((unsigned long)u_get32(T_TID_OFF), 1UL, "回写 timer id = 1");
     (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(U_SIZE - 8u), u_ptr(T_TID_OFF), 0UL);
     ck_ret(c, -T_EFAULT, "timer_create sigevent 越窗 → -EFAULT");
-    u_put32(T_TMS_OFF + 0u, 0u);
-    u_put32(T_TMS_OFF + 4u, 0u);
-    u_put32(T_TMS_OFF + 8u, 0u);
-    u_put32(T_TMS_OFF + 12u, 10000000u);
+    t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(10000000u));
     (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF),
                u_ptr(U_SIZE - 4u));
     ck_ret(c, -T_EFAULT, "timer_settime 旧值越窗 → -EFAULT");
@@ -21244,8 +21282,7 @@ static void t_t6(t_ctx *c)
                    4UL, 0UL);
         ck_ret(c, 0, "空 ep + task_id 0 → 0");
         arkrtos_current_task_id = 7;
-        u_put32(T_TS_OFF + 0u, 0xFFFFFFFFu);
-        u_put32(T_TS_OFF + 4u, 0u);
+        t_ts_put(T_TS_OFF, -1LL, 0LL);
         (void)call5(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep,
                     u_ptr(T_EPOUT_OFF), 4UL, u_ptr(T_TS_OFF), 0UL);
         ck_ret(c, -T_EINVAL, "pwait2 时窗 sec=-1 → -EINVAL");
@@ -21303,14 +21340,14 @@ static void t_t6(t_ctx *c)
         (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
         tfd = (int32)c->ret;
         ck(tfd >= 3, "timerfd 建成");
-        u_put32(T_TMS_OFF + 0u, 0u);
-        u_put32(T_TMS_OFF + 4u, 0u);
-        u_put32(T_TMS_OFF + 8u, 0u);
-        u_put32(T_TMS_OFF + 12u, 2000000000u);
+        t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+        t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+        t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+        t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(2000000000u));
         (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                    u_ptr(T_TMS_OFF), 0UL);
         ck_ret(c, -T_EINVAL, "timerfd_settime nsec=2e9 → -EINVAL");
-        u_put32(T_TMS_OFF + 12u, 1000000u);
+        t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(1000000u));
         (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                    u_ptr(T_TMS_OFF), u_ptr(U_SIZE - 4u));
         ck_ret(c, -T_EFAULT, "timerfd_settime 旧值越窗 → -EFAULT");
@@ -21322,10 +21359,10 @@ static void t_t6(t_ctx *c)
         (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
         tfd = (int32)c->ret;
         ck(tfd >= 3, "timerfd 建成");
-        u_put32(T_TMS_OFF + 0u, 0u);
-        u_put32(T_TMS_OFF + 4u, 0u);
-        u_put32(T_TMS_OFF + 8u, 0u);
-        u_put32(T_TMS_OFF + 12u, 100000000u);
+        t_lnat_put(T_TMS_OFF, (long long)(int32)(0u));
+        t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, (long long)(int32)(0u));
+        t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, (long long)(int32)(0u));
+        t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), (long long)(int32)(100000000u));
         (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                    u_ptr(T_TMS_OFF), 0UL);
         ck_ret(c, 0, "timerfd 装 100ms");
@@ -22447,10 +22484,8 @@ static void t_t23b(t_ctx *c)
         u_get(T_DATA_OFF, fds, 8u);
         spfd = (uint32)fds[1];
         u_put32(T_DATA_OFF, (uint32)(1u << spfd));
-        u_put32(T_TIME_OFF, 0u);
-        u_put32(T_TIME_OFF + 4u, 0u);
-        u_put32(T_TIME_OFF + 8u, 0u);
-        u_put32(T_TIME_OFF + 12u, 0u);
+        t_ts_put(T_TIME_OFF, 0LL, 0LL);
+        t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, 0LL);
         (void)call6(c, T_NR_PSELECT6, (unsigned long)(spfd + 1u),
                     u_ptr(T_DATA_OFF), 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
         ck_ret(c, 0, "T23b select 空 STREAM 读端不可读回 0");
@@ -22463,10 +22498,8 @@ static void t_t23b(t_ctx *c)
         u_get(T_DATA_OFF, fds, 8u);
         spfd = (uint32)fds[1];
         u_put32(T_DATA_OFF, (uint32)(1u << spfd));
-        u_put32(T_TIME_OFF, 0u);
-        u_put32(T_TIME_OFF + 4u, 0u);
-        u_put32(T_TIME_OFF + 8u, 0u);
-        u_put32(T_TIME_OFF + 12u, 0u);
+        t_ts_put(T_TIME_OFF, 0LL, 0LL);
+        t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, 0LL);
         (void)call6(c, T_NR_PSELECT6, (unsigned long)(spfd + 1u),
                     u_ptr(T_DATA_OFF), 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
         ck_ret(c, 0, "T23b select 空 DGRAM 读端不可读回 0");
@@ -22475,10 +22508,8 @@ static void t_t23b(t_ctx *c)
         spfd = (uint32)fds[0];
         u_put32(T_DATA_OFF, 0u);
         u_put32(T_DATA_OFF + 0x100u, (uint32)(1u << spfd));
-        u_put32(T_TIME_OFF, 0u);
-        u_put32(T_TIME_OFF + 4u, 0u);
-        u_put32(T_TIME_OFF + 8u, 0u);
-        u_put32(T_TIME_OFF + 12u, 0u);
+        t_ts_put(T_TIME_OFF, 0LL, 0LL);
+        t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, 0LL);
         (void)call6(c, T_NR_PSELECT6, (unsigned long)(spfd + 1u),
                     0UL, u_ptr(T_DATA_OFF + 0x100u), 0UL, u_ptr(T_TIME_OFF), 0UL);
         ck_ret(c, 1, "T23b select DGRAM 写端可写回 1");
@@ -24885,8 +24916,7 @@ static void t_t10(t_ctx *c)
         unsigned long TP = u_ptr(T_DATA_OFF + 0x300u);
         uint32        bit = 1u << (uint32)qfd;
 
-        u_put32(T_DATA_OFF + 0x300u, 0u);        /* 轮询：timeout = 0 */
-        u_put32(T_DATA_OFF + 0x304u, 0u);
+        t_ts_put(T_DATA_OFF + 0x300u, 0LL, 0LL); /* 轮询：timeout = 0 */
         u_put32(T_DATA_OFF, bit);
         (void)call6(c, T_NR_PSELECT6, (unsigned long)qfd + 1UL, R, 0UL, 0UL,
                     TP, 0UL);
@@ -52267,10 +52297,12 @@ static void t32_argpack_put(uint32 off, unsigned long p, unsigned long sz)
 #endif
 }
 
+/* pselect6 / epoll_pwait2 的超时都是 LX_TS_NATIVE（目标 ABI 的 long 宽）：
+ * ILP32 档一格 4 字节、LP64 档一格 8 字节（T124：原来只铺 4 字节，64 位
+ * 布局档会把 sec 的高 4 字节读成 nsec）。 */
 static void t32_ts32(uint32 off, uint32 sec, uint32 nsec)
 {
-    u_put32(off + 0u, sec);
-    u_put32(off + 4u, nsec);
+    t_ts_put(off, (long long)(int32)sec, (long long)(int32)nsec);
 }
 
 static void t32_ts64(uint32 off, unsigned long long sec, unsigned long long nsec)
@@ -52342,10 +52374,10 @@ static void t32_mmsg2(unsigned long iov)
     }
 }
 
+/* recvmmsg(1024) 的 timeout 也是 LX_TS_NATIVE。 */
 static void t32_to32(uint32 sec, uint32 nsec)
 {
-    u_put32(T32_TO + 0u, sec);
-    u_put32(T32_TO + 4u, nsec);
+    t_ts_put(T32_TO, (long long)(int32)sec, (long long)(int32)nsec);
 }
 
 static void t32_to64(unsigned long long sec, unsigned long long nsec)
@@ -52806,12 +52838,12 @@ static void t_t32(t_ctx *c)
         t32_to32(0x11111111u, 0x22222222u);
         (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 0UL, 0UL, to, 0UL);
         ck_ret(c, 0, "T32 recvmmsg vlen=0 → 0");
-        ck_u(u_get32(T32_TO), 0x11111111u, "T32 recvmmsg vlen=0 不写回超时 sec");
-        ck_u(u_get32(T32_TO + 4u), 0x22222222u, "T32 recvmmsg vlen=0 不写回超时 nsec");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0x11111111u, "T32 recvmmsg vlen=0 不写回超时 sec");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0x22222222u, "T32 recvmmsg vlen=0 不写回超时 nsec");
         (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 0x401UL, 0UL, to, 0UL);
         ck_ret(c, -T_EINVAL, "T32 recvmmsg vlen=1025 → -EINVAL");
-        ck_u(u_get32(T32_TO), 0x11111111u, "T32 recvmmsg vlen 越界不写回超时 sec");
-        ck_u(u_get32(T32_TO + 4u), 0x22222222u, "T32 recvmmsg vlen 越界不写回超时 nsec");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0x11111111u, "T32 recvmmsg vlen 越界不写回超时 sec");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0x22222222u, "T32 recvmmsg vlen 越界不写回超时 nsec");
         ck_u((unsigned long)g_net_calls, 0UL, "T32 recvmmsg vlen 非法不发请求");
 
         /* e) 满队列 + 非零超时：收两条，剩余超时按毫秒写回 */
@@ -52825,8 +52857,8 @@ static void t_t32(t_ctx *c)
         ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 第一条 msg_len=4");
         ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 4u,
              "T32 recvmmsg 第二条 msg_len=4");
-        ck_u(u_get32(T32_TO), 1u, "T32 recvmmsg 剩余超时 sec=1");
-        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 剩余超时 nsec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 1u, "T32 recvmmsg 剩余超时 sec=1");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0u, "T32 recvmmsg 剩余超时 nsec=0");
         ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_RECV], 2UL,
              "T32 recvmmsg 两条各问一次 RECV");
 
@@ -52853,8 +52885,8 @@ static void t_t32(t_ctx *c)
         ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 零超时第一条 msg_len=4");
         ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
              "T32 recvmmsg 零超时第二条不写 msg_len");
-        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg 零超时写回 sec=0");
-        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 零超时写回 nsec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0u, "T32 recvmmsg 零超时写回 sec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0u, "T32 recvmmsg 零超时写回 nsec=0");
         g_net_fail_after = -1;
 
         /* h) recvmmsg_time64 非零超时：16 字节写回不越界 */
@@ -52905,8 +52937,8 @@ static void t_t32(t_ctx *c)
         t32_to32(0u, 1000001u);
         r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
         ck(r == 2, "T32 recvmmsg 亚毫秒超时向上取整仍收两条");
-        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg 向上取整剩余 sec=0");
-        ck_u(u_get32(T32_TO + 4u), 2000000u, "T32 recvmmsg 向上取整剩余 nsec=2e6");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0u, "T32 recvmmsg 向上取整剩余 sec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 2000000u, "T32 recvmmsg 向上取整剩余 nsec=2e6");
 
         /* k) 超大超时钳位到 0x7FFFFFFF ms */
         net_reset();
@@ -52916,8 +52948,8 @@ static void t_t32(t_ctx *c)
         t32_to32(2147484u, 0u);
         r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 1UL, T_MSG_DONTWAIT, to, 0UL);
         ck(r == 1, "T32 recvmmsg 超大超时钳位收一条");
-        ck_u(u_get32(T32_TO), 2147483u, "T32 recvmmsg 钳位剩余 sec=2147483");
-        ck_u(u_get32(T32_TO + 4u), 647000000u, "T32 recvmmsg 钳位剩余 nsec=647000000");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 2147483u, "T32 recvmmsg 钳位剩余 sec=2147483");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 647000000u, "T32 recvmmsg 钳位剩余 nsec=647000000");
 
         net_reset();
         g_ms = 1000u;
@@ -52926,8 +52958,8 @@ static void t_t32(t_ctx *c)
         t32_to32(2147483u, 999999999u);
         r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 1UL, T_MSG_DONTWAIT, to, 0UL);
         ck(r == 1, "T32 recvmmsg 毫秒进位超限同样钳位");
-        ck_u(u_get32(T32_TO), 2147483u, "T32 recvmmsg 进位钳位剩余 sec=2147483");
-        ck_u(u_get32(T32_TO + 4u), 647000000u, "T32 recvmmsg 进位钳位剩余 nsec=647000000");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 2147483u, "T32 recvmmsg 进位钳位剩余 sec=2147483");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 647000000u, "T32 recvmmsg 进位钳位剩余 nsec=647000000");
 
         /* l) 第一条 EAGAIN：原样回 -EAGAIN，不写回超时/msg_len */
         net_reset();
@@ -52939,8 +52971,8 @@ static void t_t32(t_ctx *c)
         t32_to32(0x11111111u, 0x22222222u);
         (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
         ck_ret(c, -T_EAGAIN, "T32 recvmmsg 第一条 EAGAIN → -EAGAIN");
-        ck_u(u_get32(T32_TO), 0x11111111u, "T32 recvmmsg 零条不写回超时 sec");
-        ck_u(u_get32(T32_TO + 4u), 0x22222222u, "T32 recvmmsg 零条不写回超时 nsec");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0x11111111u, "T32 recvmmsg 零条不写回超时 sec");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0x22222222u, "T32 recvmmsg 零条不写回超时 nsec");
         ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
              "T32 recvmmsg 零条不写 msg_len");
         g_net_rc = 0;
@@ -52958,8 +52990,8 @@ static void t_t32(t_ctx *c)
         ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 流式第一条 msg_len=4");
         ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0u,
              "T32 recvmmsg 流式第二条 msg_len=0");
-        ck_u(u_get32(T32_TO), 1u, "T32 recvmmsg 流式剩余超时 sec=1");
-        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 流式剩余超时 nsec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 1u, "T32 recvmmsg 流式剩余超时 sec=1");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0u, "T32 recvmmsg 流式剩余超时 nsec=0");
 
         /* n) copy_to 预算：msg_len / 超时写回失败要如实 -EFAULT */
         net_reset();
@@ -53027,8 +53059,8 @@ static void t_t32(t_ctx *c)
              "T32 recvmmsg WAITFORONE 第一条 msg_len=4");
         ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
              "T32 recvmmsg WAITFORONE 第二条不写 msg_len");
-        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg WAITFORONE 剩余超时 sec=0");
-        ck_u(u_get32(T32_TO + 4u), 100000000u,
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0u, "T32 recvmmsg WAITFORONE 剩余超时 sec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 100000000u,
              "T32 recvmmsg WAITFORONE 剩余超时 nsec=1e8");
         ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_RECV], 3UL,
              "T32 recvmmsg WAITFORONE 重放第二轮不再阻塞");
@@ -53056,8 +53088,8 @@ static void t_t32(t_ctx *c)
              "T32 recvmmsg 到期重放第一条 msg_len=4");
         ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
              "T32 recvmmsg 到期重放第二条不写 msg_len");
-        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg 到期写回 sec=0");
-        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 到期写回 nsec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO), 0u, "T32 recvmmsg 到期写回 sec=0");
+        ck_u((unsigned long)t_lnat_get(T32_TO + (uint32)T_LXLONG), 0u, "T32 recvmmsg 到期写回 nsec=0");
 
         /* q) WAITFORONE + 满队列 + 无超时：收两条 */
         net_reset();
@@ -59918,11 +59950,11 @@ static void t48_arm(t_ctx *c, int32 tfd, uint32 now_ms, uint32 nsec)
     uint32 i;
 
     g_ms = now_ms;
-    for(i = 0u; i < 16u; i++)
+    for(i = 0u; i < 32u; i++)
     {
         g_user[T48_TMS_OFF + i] = 0u;
     }
-    u_put32(T48_TMS_OFF + 12u, nsec);
+    t_ts_put(T48_TMS_OFF + (uint32)T_TS_NAT, 0LL, (long long)(int32)nsec);
     (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T48_TMS_OFF), 0UL);
     ck_ret(c, 0, "T48: timerfd_settime 装 5ms");
@@ -61019,15 +61051,12 @@ static void t_t49(t_ctx *c)
 #define T50_P_OFF       (0x531C0u)
 #define T50_NAME_OFF    (0x531E0u)
 
-/* native timespec 的宽度在 linux_abi.c 里由 sizeof(long) 决定，宿主与实现
- * 同一编译器，按同样的 long[2] 铺字节最不会错位。 */
+/* native timespec 的格宽跟目标 ABI 的 long 走（ILP32 4 字节 / LP64 8 字节，
+ * 与内核 lx_tspec_unit(LX_TS_NATIVE) 同一判据）；宿主是 32 位时 long[2] 只剩
+ * 8 字节，64 位布局档会把 sec 高字当成 nsec。 */
 static void t50_ts_native(uint32 off, long long sec, long long nsec)
 {
-    long v[2];
-
-    v[0] = (long)sec;
-    v[1] = (long)nsec;
-    u_put(off, v, (uint32)sizeof(v));
+    t_ts_put(off, sec, nsec);
 }
 
 static void t50_ts_w64(uint32 off, long long sec, long long nsec)
@@ -63479,9 +63508,7 @@ static void t_t70cov(t_ctx *c)
     /* ---- timer_settime 第二份 timespec 越窗 -> -EFAULT ---- */
     {
         fresh(c);
-        u_put32(T_SEV_OFF + 0u, 0u);
-        u_put32(T_SEV_OFF + 4u, 10u);
-        u_put32(T_SEV_OFF + 8u, 0u);
+        t_sev_put(T_SEV_OFF, 10u, 0u);
         (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
                    u_ptr(T_TID_OFF), 0UL);
         ck_ret(c, 0, "T70C5: timer_create");
@@ -63620,16 +63647,13 @@ static void t_t70cov(t_ctx *c)
         fresh(c);
         g_meta_rc = 0;
         u_put_str(T_PATH_OFF, "/t70c5u");
-        u_put32(T70C_TS + 0u, 100u);
-        u_put32(T70C_TS + 4u, 0u);
-        u_put32(T70C_TS + 8u, 0u);
-        u_put32(T70C_TS + 12u, (uint32)T_UTIME_NOW);
+        t_ts_put(T70C_TS, 100LL, 0LL);
+        t_ts_put(T70C_TS + (uint32)T_TS_NAT, 0LL, (long long)T_UTIME_NOW);
         g_meta_rc = -11;
         (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD,
                    u_ptr(T_PATH_OFF), u_ptr(T70C_TS), 0UL);
         ck_ret(c, -T_EIO, "T70C5: utimensat UTIME_NOW 门面失败 -EIO");
-        u_put32(T70C_TS + 8u, 123u);
-        u_put32(T70C_TS + 12u, 0u);
+        t_ts_put(T70C_TS + (uint32)T_TS_NAT, 123LL, 0LL);
         (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD,
                    u_ptr(T_PATH_OFF), u_ptr(T70C_TS), 0UL);
         ck_ret(c, -T_EIO, "T70C5: utimensat 具体时刻门面失败 -EIO");
@@ -67275,10 +67299,7 @@ static void __attribute__((unused)) t83_tfd_sfd(t_ctx *c)
                (unsigned long)T83_TFD_NONBLOCK, 0UL, 0UL);
     ck(c->ret_written && ((int32)c->ret >= 3), "T83: timerfd_create -> fd");
     tfd = (int32)c->ret;
-    u_put32(T83_TMS + 0u, 0u);
-    u_put32(T83_TMS + 4u, 100000000u);
-    u_put32(T83_TMS + 8u, 0u);
-    u_put32(T83_TMS + 12u, 5000000u);
+    t_its_put(T83_TMS, 0LL, 100000000LL, 0LL, 5000000LL);
     (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T83_TMS), 0UL);
     ck_ret(c, 0, "T83: timerfd_settime -> 0");
@@ -67323,10 +67344,7 @@ static void __attribute__((unused)) t83_tfd_sfd(t_ctx *c)
          "T83: timerfd 到期次数 = 1");
 
     /* READV 消费到期 tick（一次性 5ms） */
-    u_put32(T83_TMS + 0u, 0u);
-    u_put32(T83_TMS + 4u, 0u);
-    u_put32(T83_TMS + 8u, 0u);
-    u_put32(T83_TMS + 12u, 5000000u);
+    t_its_put(T83_TMS, 0LL, 0LL, 0LL, 5000000LL);
     g_ms = 2000u;
     (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                u_ptr(T83_TMS), 0UL);
@@ -67457,10 +67475,7 @@ static void __attribute__((unused)) t83_tfd_sfd(t_ctx *c)
         ck(c->ret_written && ((int32)c->ret >= 3),
            "T83: 阻塞 timerfd_create -> fd");
         tfd = (int32)c->ret;
-        u_put32(T83_TMS + 0u, 0u);
-        u_put32(T83_TMS + 4u, 100000000u);
-        u_put32(T83_TMS + 8u, 0u);
-        u_put32(T83_TMS + 12u, 5000000u);
+        t_its_put(T83_TMS, 0LL, 100000000LL, 0LL, 5000000LL);
         (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
                    u_ptr(T83_TMS), 0UL);
         ck_ret(c, 0, "T83: 阻塞 timerfd settime -> 0");
@@ -85252,6 +85267,37 @@ static void t_t117(t_ctx *c)
     t117_more2(c);
 }
 
+/* ============================================================ T124
+ * 13 档并集未覆盖行收口（A 类：经公共入口可构造的补测）。
+ * 只补 lx_vfs_to_errno 的 LX_VFS_EPERM(-17) 分支（T123 的 VFS 对照表
+ * 停在 -13/-12/-3，未给 -17）；其余未覆盖行均经核验为不可达，登记在
+ * 选型与判据 §4.4，不在本用例里另造断言。
+ */
+static void t_t124(t_ctx *c)
+{
+    fresh(c);
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    /* lx_vfs_to_errno：LX_VFS_EPERM(-17) -> -EPERM（unlink 路径） */
+    g_vfs_rc = -17;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T124: VFS -17(EPERM) 翻成 -EPERM");
+    /* 同一映射在 rmdir 路径（AT_REMOVEDIR）上同样成立 */
+    g_vfs_rc = -17;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)0x200L, 0UL);
+    ck_ret(c, -T_EPERM, "T124: AT_REMOVEDIR 下 VFS -17 同样翻成 -EPERM");
+    g_vfs_rc = 0;
+    /* 未知 flag 位：按正确签名（dirfd, path, flags）再锚一次 -EINVAL。
+     * 注：P117 那条既有断言把 path 指针传到了 dirfd 位，只因外层同样
+     * 回 -EINVAL 才“看着对”；既有断言不动，这里补正确签名。 */
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)0x100000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T124: unlinkat 未知 flag 位（正确签名）回 -EINVAL");
+    g_vfs_rc = 0;
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -85432,6 +85478,7 @@ int main(void)
     t_t115(&c);
     t_t116(&c);
     t_t117(&c);
+    t_t124(&c);
     t_t106(&c);
     t_t106_cov(&c);
     t_t107(&c);

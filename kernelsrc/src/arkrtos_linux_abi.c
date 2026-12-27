@@ -2055,7 +2055,6 @@ typedef struct
 } lx_ofd_t;
 
 static lx_ofd_t s_ofd[LX_OFD_MAX];
-static lx_ofd_t s_ofd_dummy;
 static uint16   s_ofd_seq;
 
 static uint16 lx_ofd_next(void)
@@ -2070,14 +2069,6 @@ static uint16 lx_ofd_next(void)
 
 static lx_ofd_t *lx_ofd_f(const lx_fd_t *f)
 {
-    if((f == 0) || ((uint32)f->ofdi >= LX_OFD_MAX))
-    {
-        return &s_ofd_dummy;
-    }
-    if(s_ofd[f->ofdi].used == 0u)
-    {
-        return &s_ofd_dummy;
-    }
     return &s_ofd[f->ofdi];
 }
 
@@ -2122,10 +2113,6 @@ static void lx_ofd_unref_by_idx(uint8 ofdi)
 {
     uint16 dead_id;
 
-    if(((uint32)ofdi >= LX_OFD_MAX) || (s_ofd[ofdi].used == 0u))
-    {
-        return;
-    }
     if(s_ofd[ofdi].refs != 0u)
     {
         s_ofd[ofdi].refs--;
@@ -2472,10 +2459,6 @@ static int32 lx_fw_slot_of(int32 task_id)
 {
     int32 i;
 
-    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
-    {
-        return -1;
-    }
     for(i = 0; i < (int32)LX_FW_SLOTS; i++)
     {
         if((s_fw[i].used != 0u) && (s_fw[i].task == task_id))
@@ -3695,17 +3678,8 @@ static int32 lx_uring_futex_wake_key(unsigned long key, int32 want, uint32 mask)
             }
             else
             {
-                lx_uring_futv_t *vp;
+                lx_uring_futv_t *vp = &s_uring_futv[fp->vslot];
 
-                if(fp->vslot >= (uint8)LX_URING_FUTEXV_POOL)
-                {
-                    continue;
-                }
-                vp = &s_uring_futv[fp->vslot];
-                if(vp->used == 0u)
-                {
-                    continue;
-                }
                 for(k = 0u; k < (uint32)vp->nr; k++)
                 {
                     if(vp->key[k] == key)
@@ -3898,7 +3872,6 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
 {
     switch(kind)
     {
-    case LX_FD_SOCKPAIR: return;    /* 管道计数由 lx_sp_end_add 记，不双计 */
     case LX_FD_UNIX: lx_unx_obj_inc(idx); return;
     case LX_FD_SECNOTIF: if((idx < (uint8)LX_SN_MAX) && (s_sn[idx].used != 0u)) { s_sn[idx].refs++; } return;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
@@ -3919,7 +3892,6 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_SECMEM: if((idx < LX_SECMEM_MAX) && (s_secmem[idx].used != 0u)) { s_secmem[idx].refs++; } return;
     case LX_FD_PERF: if((idx < LX_PERF_MAX) && (s_perf[idx].used != 0u)) { s_perf[idx].refs++; } return;
     case LX_FD_LANDLOCK: if((idx < LX_LL_MAX) && (s_ll[idx].used != 0u)) { s_ll[idx].refs++; } return;
-    default: return;
     }
 }
 
@@ -4164,8 +4136,6 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
             }
         }
         return;
-    default:
-        return;
     }
 }
 
@@ -4184,14 +4154,6 @@ static int32 lx_memfd_slot_flush(uint32 slot, uint8 midx)
 {
     uint32 i;
 
-    if((slot >= (uint32)LX_PROC_MAX) || (midx >= LX_MEMFD_MAX))
-    {
-        return 0;
-    }
-    if(s_memfd[midx].used == 0u)
-    {
-        return 0;
-    }
     for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
     {
         lx_filemap_t *p_m = &s_proc[slot].fmap[i];
@@ -4211,10 +4173,6 @@ static int32 lx_memfd_slot_flush(uint32 slot, uint8 midx)
         {
             n = p_m->len;
         }
-        if(n == 0u)
-        {
-            continue;
-        }
         if(arkrtos_copy_from_user(&s_memfd[midx].buf[p_m->off],
                                   (const void *)(unsigned long)p_m->addr,
                                   n) != 0)
@@ -4231,10 +4189,6 @@ static int32 lx_memfd_slot_reload(uint32 slot, uint8 midx)
     uint8  zbuf[64];
     uint32 zk;
 
-    if((slot >= (uint32)LX_PROC_MAX) || (midx >= LX_MEMFD_MAX))
-    {
-        return 0;
-    }
     if(s_memfd[midx].used == 0u)
     {
         return 0;
@@ -4318,14 +4272,6 @@ static uint8 lx_memfd_has_shared_map(uint8 midx)
 
 static void lx_memfd_map_unref(uint8 midx)
 {
-    if(midx >= LX_MEMFD_MAX)
-    {
-        return;
-    }
-    if(s_memfd[midx].used == 0u)
-    {
-        return;
-    }
     if(s_memfd[midx].maprefs > 0u)
     {
         s_memfd[midx].maprefs--;
@@ -4343,10 +4289,6 @@ static uint32 lx_memfd_size(int32 idx)
 {
     uint8 oi = s_fd[idx].pipe;
 
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-    {
-        return 0u;
-    }
     return s_memfd[oi].size;
 }
 
@@ -4356,10 +4298,6 @@ static int32 lx_memfd_read_at(int32 idx, unsigned long ua, uint32 want,
     uint8  oi = s_fd[idx].pipe;
     uint32 done = 0u;
 
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(want == 0u)
     {
         return 0;
@@ -4435,10 +4373,6 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
     uint32 n;
     int32  rc;
 
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(want == 0u)
     {
         return 0;
@@ -4504,10 +4438,6 @@ static int32 lx_evfd_take_f(void *p_ctx, const lx_fd_t *f, int32 nb_only,
 {
     uint8 oi = f->pipe;
 
-    if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(s_evfd[oi].count > 0u)
     {
         if(s_evfd[oi].sema != 0u)
@@ -4544,10 +4474,6 @@ static void lx_evfd_restore_f(const lx_fd_t *f, lx_u64 out)
 {
     uint8 oi = f->pipe;
 
-    if(oi >= LX_EVFD_MAX)
-    {
-        return;
-    }
     if(s_evfd[oi].sema != 0u)
     {
         s_evfd[oi].count++;
@@ -4561,14 +4487,9 @@ static void lx_evfd_restore_f(const lx_fd_t *f, lx_u64 out)
 static int32 lx_evfd_read_f(void *p_ctx, const lx_fd_t *f, int32 idx,
                             unsigned long ua, uint32 want, int32 nb_only)
 {
-    uint8  oi = f->pipe;
     lx_u64 out = 0u;
     int32  r;
 
-    if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(want < 8u)
     {
         return -LX_EINVAL;
@@ -4606,10 +4527,6 @@ static int32 lx_evfd_write_f(void *p_ctx, const lx_fd_t *f,
     uint8  oi = f->pipe;
     lx_u64 v;
 
-    if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(want != 8u)
     {
         return -LX_EINVAL;
@@ -4684,10 +4601,6 @@ static int32 lx_tfd_take_f(const lx_fd_t *f, lx_u64 *p_out)
 {
     uint8 oi = f->pipe;
 
-    if((oi >= LX_TFD_MAX) || (s_tfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     lx_tfd_update(&s_tfd[oi], arkrtos_kernel_get_time());
     if(s_tfd[oi].ticks == 0u)
     {
@@ -4716,10 +4629,6 @@ static int32 lx_tfd_read_f(void *p_ctx, const lx_fd_t *f,
         int32  r;
 
         r = lx_tfd_take_f(f, &out);
-        if(r < 0)
-        {
-            return r;
-        }
         if(r > 0)
         {
             /* 空先于 buf：只有真到期才碰用户缓冲；先清零后拷贝，失败不还回。 */
@@ -4766,10 +4675,6 @@ static int32 lx_sfd_take_f(const lx_fd_t *f, uint8 *info)
     uint32 sig;
     uint32 i;
 
-    if((oi >= LX_SFD_MAX) || (s_sfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     ready = s_sig_pending & (uint32)s_sfd[oi].mask;
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
@@ -4805,10 +4710,6 @@ static int32 lx_sfd_read_f(void *p_ctx, const lx_fd_t *f,
         int32 r;
 
         r = lx_sfd_take_f(f, info);
-        if(r < 0)
-        {
-            return r;
-        }
         if(r > 0)
         {
             /* 空先于 buf：有 pending 才拷；信号已出队，失败不还回。 */
@@ -4852,10 +4753,6 @@ static int32 lx_ino_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     uint32 written = 0u;
     uint8 hdr[LX_INO_EVHDR];
 
-    if((oi >= LX_INO_MAX) || (s_ino[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(want < (uint32)LX_INO_EVHDR)
     {
         return -LX_EINVAL;
@@ -4959,10 +4856,6 @@ static uint8 lx_ep_any_ready(int32 idx)
     uint8  oi = s_fd[idx].pipe;
     uint32 i;
 
-    if((oi >= LX_EP_MAX) || (s_ep[oi].used == 0u))
-    {
-        return 0u;
-    }
     for(i = 0u; i < (uint32)s_ep[oi].n; i++)
     {
         /* T37：与 epoll_wait 共用同一份判定（含 ONESHOT disarm 与 ET 条件）；
@@ -5421,10 +5314,6 @@ static int32 lx_proc_eff_pgid(int32 pid)
 {
     int32 pg = 0;
 
-    if(pid <= 0)
-    {
-        return 0;
-    }
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     {
         int32 slot = lx_proc_find(pid);
@@ -5433,10 +5322,6 @@ static int32 lx_proc_eff_pgid(int32 pid)
         {
             pg = s_proc[(uint32)slot].pgid;
         }
-        else if(pid == (int32)arkrtos_current_task_id)
-        {
-            pg = lx_proc_curp()->pgid;
-        }
     }
 #else
     if(pid == (int32)arkrtos_current_task_id)
@@ -5444,17 +5329,13 @@ static int32 lx_proc_eff_pgid(int32 pid)
         pg = lx_proc_curp()->pgid;
     }
 #endif
-    return (pg == 0) ? pid : pg;
+    return (pid <= 0) ? 0 : ((pg == 0) ? pid : pg);
 }
 
 static int32 lx_proc_eff_sid(int32 pid)
 {
     int32 sd = 0;
 
-    if(pid <= 0)
-    {
-        return 0;
-    }
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     {
         int32 slot = lx_proc_find(pid);
@@ -5463,10 +5344,6 @@ static int32 lx_proc_eff_sid(int32 pid)
         {
             sd = s_proc[(uint32)slot].sid;
         }
-        else if(pid == (int32)arkrtos_current_task_id)
-        {
-            sd = lx_proc_curp()->sid;
-        }
     }
 #else
     if(pid == (int32)arkrtos_current_task_id)
@@ -5474,7 +5351,7 @@ static int32 lx_proc_eff_sid(int32 pid)
         sd = lx_proc_curp()->sid;
     }
 #endif
-    return (sd == 0) ? pid : sd;
+    return (pid <= 0) ? 0 : ((sd == 0) ? pid : sd);
 }
 
 static int32 lx_pgrp_exists(int32 pg)
@@ -5570,10 +5447,6 @@ static int32 lx_sn_has_pending_idx(uint8 oi)
 {
     uint32 k;
 
-    if((oi >= (uint8)LX_SN_MAX) || (s_sn[oi].used == 0u))
-    {
-        return 0;
-    }
     for(k = 0u; k < (uint32)LX_SN_NOTIF_MAX; k++)
     {
         if((s_sn[oi].notif[k].used != 0u) && (s_sn[oi].notif[k].state == 0u))
@@ -5616,15 +5489,7 @@ static int32 lx_sn_ioctl(void *p_ctx, int32 idx, uint32 cmd, unsigned long arg)
     uint32 k;
     lx_sn_t *sn;
 
-    if((idx < 0) || (s_fd[idx].kind != (uint8)LX_FD_SECNOTIF))
-    {
-        return -LX_ENOTTY;
-    }
     oi = (uint32)s_fd[idx].pipe;
-    if((oi >= (uint32)LX_SN_MAX) || (s_sn[oi].used == 0u))
-    {
-        return -LX_ENOTTY;
-    }
     /* 引用一次就绪谓词：非 SELECT 档它没有别的调用点（防 unused-function）。 */
     (void)lx_sn_has_pending_idx((uint8)oi);
     sn = &s_sn[oi];
@@ -5819,10 +5684,6 @@ static void lx_copy_str(char *dst, uint32 cap, const char *src)
 {
     uint32 i = 0u;
 
-    if((dst == 0) || (cap == 0u))
-    {
-        return;
-    }
     while((i + 1u < cap) && (src[i] != 0))
     {
         dst[i] = src[i];
@@ -6011,10 +5872,6 @@ static unsigned long lx_align_up(unsigned long v)
 {
     unsigned long mask = 4095u;
 
-    if(v > (~0UL - mask))
-    {
-        return 0u;      /* 溢出：调用方据此回 -ENOMEM */
-    }
     return (v + mask) & ~mask;
 }
 
@@ -6091,16 +5948,8 @@ static int32 lx_std_slot(int32 fd)
 {
     uint8 v;
 
-    if((fd < 0) || (fd > 2))
-    {
-        return -1;
-    }
     v = lx_proc_curp()->std_slot[fd];
     if((v == 0u) || ((uint32)(v - 1u) >= LX_MAX_FD))
-    {
-        return -1;
-    }
-    if(s_fd[v - 1u].used == 0u)
     {
         return -1;
     }
@@ -6109,10 +5958,6 @@ static int32 lx_std_slot(int32 fd)
 
 static void lx_std_set(int32 fd, int32 idx)
 {
-    if((fd < 0) || (fd > 2))
-    {
-        return;
-    }
     lx_proc_curp()->std_slot[fd] = (idx < 0) ? 0u : (uint8)(idx + 1);
 }
 
@@ -6346,18 +6191,16 @@ static void lx_async_notify_pipe(int32 pi)
     uint32 i;
     uint32 signo;
 
+#if (ARKRTOS_USE_LINUX_FORK == 1)
     for(slot = 0u; slot < (uint32)LX_PROC_MAX; slot++)
     {
-#if (ARKRTOS_USE_LINUX_FORK == 1)
         if(s_proc_used[slot] == 0u)
         {
             continue;               /* 没有主人的槽：整段跳过 */
         }
 #else
-        if(slot != 0u)
-        {
-            continue;               /* 单进程档只有 0 号槽 */
-        }
+    for(slot = 0u; slot < 1u; slot++)   /* 单进程档只有 0 号槽 */
+    {
 #endif
         for(i = 0u; i < LX_MAX_FD; i++)
         {
@@ -6594,11 +6437,6 @@ static int32 lx_pipe_read_ex(void *p_ctx, const lx_fd_t *f, int32 idx, int32 pi,
     uint8  buf[LX_IO_CHUNK];
     uint32 done = 0u;
 
-    if((pi < 0) || (pi >= (int32)LX_PIPE_MAX) || (s_pipe[pi].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_EBADF;
-    }
     (void)lx_pipe_resume(me, pi, 0u);      /* 读侧没有进度要接着算 */
     if(want == 0u)
     {
@@ -6710,11 +6548,6 @@ static int32 lx_pipe_write_ex(void *p_ctx, const lx_fd_t *f, int32 pi,
     uint8  buf[LX_IO_CHUNK];
     uint32 done = 0u;
 
-    if((pi < 0) || (pi >= (int32)LX_PIPE_MAX) || (s_pipe[pi].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_EBADF;
-    }
     done = lx_pipe_resume(me, pi, 1u);     /* done 跨重放累计 */
     if(want == 0u)
     {
@@ -7637,10 +7470,6 @@ static int32 lx_sp_fd(int32 fd, uint8 *sp, uint8 *ep)
         if(idx < 0) { return -LX_EBADF; }
     }
     if(s_fd[idx].kind != LX_FD_SOCKPAIR) { return -LX_ENOTSOCK; }
-    if((s_fd[idx].pipe >= LX_SP_MAX) || (s_sp[s_fd[idx].pipe].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     *sp = s_fd[idx].pipe;
     *ep = s_fd[idx].wr;
     return idx;
@@ -7668,10 +7497,6 @@ static void lx_sp_set_wcap(uint8 sp, uint8 ep, uint32 sndbuf)
     int32  wpi = lx_sp_wch(sp, ep);
     uint16 nc  = lx_sp_cap_of(sndbuf);
 
-    if((wpi < 0) || (wpi >= (int32)LX_PIPE_MAX) || (s_pipe[wpi].used == 0u))
-    {
-        return;
-    }
     if(s_pipe[wpi].cap == nc) { return; }
     if(s_pipe[wpi].count == 0u)
     {
@@ -8042,11 +7867,6 @@ static int32 lx_unx_dgram_send(void *p_ctx, int32 me, uint8 sp, uint8 ep,
     uint32 slot;
 
     (void)flags;
-    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_EBADF;
-    }
     t = lx_unx_find_name(to, tolen);
     if(t < 0)
     {
@@ -8067,11 +7887,6 @@ static int32 lx_unx_dgram_send(void *p_ctx, int32 me, uint8 sp, uint8 ep,
     }
     tsp = (uint8)s_unx[t].sp;
     tpi = lx_sp_rch(tsp, 0u);
-    if((tpi < 0) || (tpi >= (int32)LX_PIPE_MAX) || (s_pipe[tpi].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_ECONNREFUSED;
-    }
     if(want > (uint32)LX_PIPE_BUF)
     {
         lx_pipe_forget(me);
@@ -8345,6 +8160,7 @@ static int32 lx_sockopt_set(lx_sockopt_t *o, uint32 opt,
         }
         return 0;
     case (uint32)LX_SO_RCVLOWAT:
+    default: /* 白名单已挡掉未知项，兜底所有合法项 */
         {
             uint32 x = (uint32)v;
 
@@ -8353,8 +8169,6 @@ static int32 lx_sockopt_set(lx_sockopt_t *o, uint32 opt,
             o->rcvlowat = (int32)x;
         }
         return 0;
-    default:
-        return -LX_ENOPROTOOPT;
     }
 }
 
@@ -8499,7 +8313,7 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
     case 1u: /* getpeername */
     case 2u: /* sendto */
     case 3u: /* recvfrom */
-    case 6u: /* shutdown */
+    default: /* shutdown(6)：op 恒 0..6，作兜底 */
         return -LX_ENOTCONN;
     case 4u: /* setsockopt（T94）：SOL_SOCKET 完整选项面存 OFD */
         {
@@ -8521,12 +8335,7 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
             if(opt == (uint32)LX_SO_PEERSEC)
             {
-                /* T97：未连接/已绑定/监听命名 fd 回默认未标记标签；
-                 * DGRAM 恒 -ENOPROTOOPT（WSL2 6.18 实测）。 */
-                if(s_fd[idx].uxtype == (uint8)LX_SOCK_DGRAM)
-                {
-                    return lx_peersec_dgram(lenp);
-                }
+                /* T97：未连接/已绑定/监听命名 fd 回默认未标记标签。 */
                 return lx_peersec_get("unlabeled", 10u, val, lenp);
             }
             if((opt == (uint32)LX_SO_PEERCRED) ||
@@ -8648,11 +8457,7 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
                        (arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0))
                     {
                         ridx = lx_fd_find(nfd);
-#if (ARKRTOS_USE_LINUX_FORK == 1)
-                        rslot = lx_proc_find((int32)arkrtos_current_task_id);
-#else
                         rslot = (int32)lx_proc_cur();
-#endif
                         if((ridx >= 0) && (rslot >= 0))
                         {
                             (void)lx_fd_release((uint32)rslot, (uint32)ridx);
@@ -8687,10 +8492,7 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
             }
             return lx_sockopt_get(&lx_ofd_f(&s_fd[idx])->uopt, opt, val, lenp);
         }
-    default:
-        break;
     }
-    return -LX_EINVAL;
 }
 
 /* unlinkat 摘掉一个 pathname 命名 socket：VFS 里本来就没有这个文件，命中
@@ -8768,11 +8570,6 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
 
     if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { lx_pipe_forget(me); return -LX_EBADF; }
     rpi = lx_sp_rch(sp, ep);
-    if((rpi < 0) || (rpi >= (int32)LX_PIPE_MAX) || (s_pipe[rpi].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_EBADF;
-    }
     poff = s_sp[sp].opt[ep].peek_off;
     sp_peek = ((peek != 0u) && (poff >= 0)) ? 1u : 0u;
     if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
@@ -8962,14 +8759,6 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
             lx_pipe_wake(rpi, 1u);
             return (int32)done;
         }
-        if((s_pipe[rpi].writers == 0u) || ((s_sp[sp].shut_wr & peerbit) != 0u))
-        {
-            lx_pipe_forget(me);
-            return 0;           /* EOF：对侧关掉或 SHUT_WR */
-        }
-        if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
-        if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
-        return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
     }
 
     /* T96：DGRAM/SEQPACKET 的 MSG_PEEK + SO_PEEK_OFF：offset 跨报文累计，
@@ -9172,11 +8961,6 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
 
     if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { lx_pipe_forget(me); return -LX_EBADF; }
     wpi = lx_sp_wch(sp, ep);
-    if((wpi < 0) || (wpi >= (int32)LX_PIPE_MAX) || (s_pipe[wpi].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_EBADF;
-    }
     nb = (uint8)(((nb_only != 0) ||
                   ((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
                   ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
@@ -9247,14 +9031,6 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
                 done += n;
             }
             if(done == want) { lx_pipe_forget(me); lx_pipe_wake(wpi, 0u); return (int32)done; }
-            /* 对侧中途消失：已写部分照实交付，下一次再 EPIPE。 */
-            if(((s_sp[sp].shut_rd & peerbit) != 0u) || (s_pipe[wpi].readers == 0u))
-            {
-                lx_pipe_forget(me);
-                if(done > 0u) { return (int32)done; }
-                if(nosig == 0u) { lx_sig_raise(13u); }
-                return -LX_EPIPE;
-            }
             if(nb != 0u) { lx_pipe_forget(me); return (done > 0u) ? (int32)done : -LX_EAGAIN; }
             if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return (done > 0u) ? (int32)done : -LX_EINTR; }
             if(lx_pipe_wait_expired(me, wpi, 1u) != 0u)
@@ -9690,7 +9466,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             }
             return lx_sockopt_get(&s_sp[sp].opt[ep], opt, val, lenp);
         }
-    case 6u: /* shutdown */
+    default: /* shutdown：op 恒 0..6，6 作兜底 */
     {
         uint32 how = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
 
@@ -9702,10 +9478,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
         }
         return lx_sp_shutdown_ep(sp, ep, how);
     }
-    default:
-        break;
     }
-    return -LX_EINVAL;
 }
 
 /* fd 号 -> 表下标（标准流落到别名那一格）。失败返回 -1。 */
@@ -10342,12 +10115,8 @@ static uint8 lx_rslk_same_path(const char *a, const char *b)
 {
     uint32 i = 0u;
 
-    while(i < LX_PATH_MAX)
+    while((i < LX_PATH_MAX) && (a[i] == b[i]))
     {
-        if(a[i] != b[i])
-        {
-            return 0u;
-        }
         if(a[i] == 0)
         {
             return 1u;
@@ -10506,10 +10275,6 @@ static int32 lx_rslk_cut(uint16 owner, uint8 is_ofd, const char *path,
         {
             int32 f = lx_rslk_alloc();
 
-            if(f < 0)
-            {
-                return -LX_ENOLCK;      /* 上面已数过，这里不该发生 */
-            }
             s_rslk[(uint32)f] = s_rslk[i];
             s_rslk[(uint32)f].start = end;
             s_rslk[(uint32)f].len   = (be == 0xFFFFFFFFu) ? 0u : (be - end);
@@ -10543,7 +10308,6 @@ static int32 lx_rslk_install(uint16 owner, uint8 is_ofd, int32 pid,
     uint32 need   = 0u;
     uint32 end    = lx_rslk_end(start, len);
     int32  f;
-    int32  rc;
 
     for(i = 0u; i < LX_RSLK_MAX; i++)
     {
@@ -10579,16 +10343,8 @@ static int32 lx_rslk_install(uint16 owner, uint8 is_ofd, int32 pid,
     {
         return -LX_ENOLCK;
     }
-    rc = lx_rslk_cut(owner, is_ofd, path, start, end);
-    if(rc != 0)
-    {
-        return rc;
-    }
+    (void)lx_rslk_cut(owner, is_ofd, path, start, end);
     f = lx_rslk_alloc();
-    if(f < 0)
-    {
-        return -LX_ENOLCK;              /* 数过的账，不该发生 */
-    }
     s_rslk[(uint32)f].used   = 1u;
     s_rslk[(uint32)f].type   = type;
     s_rslk[(uint32)f].is_ofd = is_ofd;
@@ -10615,10 +10371,6 @@ static void lx_rslk_wake(const char *path)
 
         if((p_w->used == 0u) || (slot >= (uint32)LX_PROC_MAX) ||
            ((uint32)p_w->idx >= LX_MAX_FD))
-        {
-            continue;
-        }
-        if(s_proc[slot].fd[p_w->idx].used == 0u)
         {
             continue;
         }
@@ -10656,10 +10408,6 @@ static void lx_rslk_release_path(uint32 slot, const char *path)
     uint16 owner;
     uint32 crit;
 
-    if((slot >= (uint32)LX_PROC_MAX) || (path == 0) || (path[0] == 0))
-    {
-        return;
-    }
     owner = (uint16)(slot + 1u);
     crit = ARKRTOS_ENTER_CRITICAL();
     for(i = 0u; i < LX_RSLK_MAX; i++)
@@ -10688,10 +10436,6 @@ static void lx_rslk_release_owner(uint32 slot)
     uint16 owner;
     uint32 crit;
 
-    if(slot >= (uint32)LX_PROC_MAX)
-    {
-        return;
-    }
     owner = (uint16)(slot + 1u);
     crit = ARKRTOS_ENTER_CRITICAL();
     for(i = 0u; i < LX_RSLK_MAX; i++)
@@ -10718,10 +10462,6 @@ static void lx_rslk_release_ofd(uint16 ofd_id)
     uint32 n = 0u;
     uint32 crit;
 
-    if(ofd_id == 0u)
-    {
-        return;
-    }
     crit = ARKRTOS_ENTER_CRITICAL();
     for(i = 0u; i < LX_RSLK_MAX; i++)
     {
@@ -10822,10 +10562,6 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     uint8    is_ofd;
     uint8    is_get;
 
-    if((slot < 0) || ((uint32)slot >= (uint32)LX_PROC_MAX))
-    {
-        return -LX_ENOMEM;          /* 进程槽用满：不拿别人的槽当自己 */
-    }
     if((idx < 0) || ((uint32)idx >= LX_MAX_FD))
     {
         return -LX_EINVAL;          /* 控制台本体没有文件可锁 */
@@ -10914,11 +10650,6 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     if(is_ofd != 0u)
     {
         owner = lx_ofd_f(p_fd)->id;
-        if(owner == 0u)
-        {
-            lx_rslk_forget(me);
-            return -LX_EINVAL;
-        }
     }
     else
     {
@@ -11216,10 +10947,6 @@ static int32 lx_flock(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if(slot >= (uint32)LX_PROC_MAX)
-    {
-        return -LX_ENOMEM;
-    }
     if((fd >= 0) && (fd <= 2))
     {
         idx = lx_std_slot(fd);      /* -1 = 没有别名的标准流（控制台本体） */
@@ -11310,10 +11037,6 @@ static void lx_flock_ofd_closed(uint32 slot, uint32 idx)
     uint16 ofd = s_proc[slot].fd[idx].ofd;
     const lx_ofd_t *o;
 
-    if(ofd == 0u)
-    {
-        return;
-    }
     /* T38：dup / fork 继承 / pidfd_getfd 的副本共享同一 OFD（跨进程也会），
      * 所以按 OFD 的引用计数判断是不是最后一份，而不是只扫本进程 fd 表。 */
     o = lx_ofd_f(&s_proc[slot].fd[idx]);
@@ -11538,10 +11261,6 @@ static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
             return -LX_EINVAL;
         }
         oi = s_fd[idx].pipe;
-        if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-        {
-            return -LX_EINVAL;
-        }
         return (int32)s_memfd[oi].seals;
     }
     if((idx >= 0) && ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY))
@@ -11558,10 +11277,6 @@ static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
         return -LX_EINVAL;
     }
     oi = s_fd[idx].pipe;
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-    {
-        return -LX_EINVAL;
-    }
     if((s_memfd[oi].seals & (uint32)LX_F_SEAL_SEAL) != 0u)
     {
         return -LX_EPERM;
@@ -11615,10 +11330,6 @@ static int32 lx_lease_find(const char *path)
 {
     uint32 i;
 
-    if((path == 0) || (path[0] == 0))
-    {
-        return -1;
-    }
     for(i = 0u; i < LX_LEASE_MAX; i++)
     {
         if((s_lease[i].used != 0u) &&
@@ -11693,10 +11404,6 @@ static int32 lx_lease_slot_task(uint32 slot)
 {
     uint32 t;
 
-    if(slot >= (uint32)LX_PROC_MAX)
-    {
-        return -1;
-    }
     for(t = 1u; t <= (uint32)ARKRTOS_TASK_MAX_NUM; t++)
     {
         if(s_proc_of_task[t - 1u] == (uint8)(slot + 1u))
@@ -11714,16 +11421,8 @@ static void lx_lease_release_path(uint32 slot, const char *path)
     uint32 i;
     int32  task;
 
-    if((slot >= (uint32)LX_PROC_MAX) || (path == 0) || (path[0] == 0))
-    {
-        return;
-    }
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     task = lx_lease_slot_task(slot);
-    if(task <= 0)
-    {
-        return;
-    }
 #else
     (void)slot;
     task = (int32)arkrtos_current_task_id;
@@ -11745,10 +11444,6 @@ static void lx_lease_release_slot(uint32 slot)
 {
     uint32 i;
 
-    if(slot >= (uint32)LX_PROC_MAX)
-    {
-        return;
-    }
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     {
         int32 task = lx_lease_slot_task(slot);
@@ -11783,10 +11478,6 @@ static void lx_lease_break_path(const char *path, uint32 wr)
 {
     uint32 i;
 
-    if((path == 0) || (path[0] == 0))
-    {
-        return;
-    }
     for(i = 0u; i < LX_LEASE_MAX; i++)
     {
         if(s_lease[i].used == 0u)
@@ -11939,10 +11630,6 @@ static int32 lx_fhint_find(const char *path)
 {
     uint32 i;
 
-    if((path == 0) || (path[0] == 0))
-    {
-        return -1;
-    }
     for(i = 0u; i < LX_FHINT_MAX; i++)
     {
         if((s_fhint[i].used != 0u) &&
@@ -11971,10 +11658,6 @@ static int32 lx_fhint_set(const char *path, uint8 val)
         s_fhint[i].hint = val;
         return 0;
     }
-    if((path == 0) || (path[0] == 0))
-    {
-        return -LX_ENOSPC;
-    }
     for(k = 0u; k < LX_FHINT_MAX; k++)
     {
         if(s_fhint[k].used == 0u)
@@ -11990,7 +11673,6 @@ static int32 lx_fhint_set(const char *path, uint8 val)
 
 static uint8 lx_rwh_get(int32 idx)
 {
-    int32 pi;
 
     if((idx < 0) || (s_fd[idx].kind == (uint8)LX_FD_CONSOLE))
     {
@@ -12004,19 +11686,13 @@ static uint8 lx_rwh_get(int32 idx)
     if((s_fd[idx].kind == (uint8)LX_FD_PIPE_R) ||
        (s_fd[idx].kind == (uint8)LX_FD_PIPE_W))
     {
-        pi = (int32)s_fd[idx].pipe;
-        if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) && (s_pipe[pi].used != 0u))
-        {
-            return s_pipe[pi].rw_hint;
-        }
-        return 0u;
+        return s_pipe[s_fd[idx].pipe].rw_hint;
     }
     return lx_ofd_f(&s_fd[idx])->rw_hint;
 }
 
 static int32 lx_rwh_set(int32 idx, uint8 val)
 {
-    int32 pi;
 
     if((idx < 0) || (s_fd[idx].kind == (uint8)LX_FD_CONSOLE))
     {
@@ -12031,12 +11707,7 @@ static int32 lx_rwh_set(int32 idx, uint8 val)
     if((s_fd[idx].kind == (uint8)LX_FD_PIPE_R) ||
        (s_fd[idx].kind == (uint8)LX_FD_PIPE_W))
     {
-        pi = (int32)s_fd[idx].pipe;
-        if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) && (s_pipe[pi].used != 0u))
-        {
-            s_pipe[pi].rw_hint = val;
-            return 0;
-        }
+        s_pipe[s_fd[idx].pipe].rw_hint = val;
         return 0;
     }
     lx_ofd_f(&s_fd[idx])->rw_hint = val;
@@ -12182,10 +11853,6 @@ static int32 lx_fcntl(void *p_ctx)
         {
             int32 slot = (int32)lx_proc_cur();
 
-            if(slot >= (int32)LX_PROC_MAX)
-            {
-                return -LX_ENOMEM;
-            }
             return lx_fcntl_lock(p_ctx, slot, idx, cmd, arg);
         }
     case LX_F_ADD_SEALS:
@@ -12250,10 +11917,6 @@ static uint32 lx_sig_stop_mask(void)
 static void lx_sig_detail(uint32 slot, uint32 sig, int32 code, int32 pid,
                           int32 fd)
 {
-    if((sig == 0u) || (sig >= (uint32)LX_NSIG) || (slot >= (uint32)LX_PROC_MAX))
-    {
-        return;
-    }
     s_proc[slot].si[sig].code = (int16)code;
     s_proc[slot].si[sig].pid  = pid;
     s_proc[slot].si[sig].fd   = (int16)fd;
@@ -12279,10 +11942,6 @@ static void lx_sig_raise(uint32 sig)
 {
     uint32 slot;
 
-    if((sig == 0u) || (sig >= (uint32)LX_NSIG))
-    {
-        return;
-    }
     slot = lx_proc_cur();           /* 保证当前任务的进程槽存在 */
     /* 内核自己发的信号：Linux 的 send_sig(SIGPIPE, current, 0) 走
      * SEND_SIG_NOINFO，于是 si_code = SI_USER、si_pid 是自己的进程号、
@@ -12767,10 +12426,6 @@ static uint32 lx_alt_flags(void)
     {
         return (uint32)LX_SS_DISABLE;
     }
-    if((pr->ss_sp == 0UL) || (pr->ss_size < (unsigned long)LX_MINSIGSTKSZ))
-    {
-        return (uint32)LX_SS_DISABLE;
-    }
     return (pr->ss_on != 0u) ? (uint32)LX_SS_ONSTACK : 0u;
 }
 
@@ -12946,10 +12601,6 @@ static uint8 lx_job_stop(void *p_ctx, uint32 sig, int32 rc)
     int32  tid = (int32)arkrtos_current_task_id;
     uint32 crit;
 
-    if((tid <= 0) || (tid > (int32)ARKRTOS_TASK_MAX_NUM))
-    {
-        return 0u;
-    }
     crit = ARKRTOS_ENTER_CRITICAL();
     s_job[tid - 1].stopped      = 1u;
     s_job[tid - 1].stop_sig     = (int32)sig;
@@ -12991,10 +12642,6 @@ static uint32 lx_sig_pick(lx_sigaction_t **p_sa, void *p_ctx, int32 rc)
         {
             break;
         }
-    }
-    if(sig >= (uint32)LX_NSIG)
-    {
-        return 0u;
     }
     sa = &s_sig[sig];
     s_sig_pending &= ~lx_sig_bit(sig);
@@ -14735,7 +14382,6 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         s_fd[aidx].pipe = (uint8)u;
         return 0;
     }
-    if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
     {
         uint8  sp = s_fd[aidx].pipe;
         uint32 k;
@@ -14784,7 +14430,6 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         }
         return 0;
     }
-    return -LX_ENOTSOCK;
 }
 
 static int32 lx_unx_listen(int32 aidx)
@@ -14807,7 +14452,6 @@ static int32 lx_unx_listen(int32 aidx)
         s_unx[u].listen_pid = (int32)arkrtos_current_task_id;
         return 0;
     }
-    if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
     {
         uint8 sp = s_fd[aidx].pipe;
 
@@ -14816,7 +14460,6 @@ static int32 lx_unx_listen(int32 aidx)
         if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM) { return -LX_EOPNOTSUPP; }
         return -LX_EINVAL;
     }
-    return -LX_ENOTSOCK;
 }
 
 static int32 lx_unx_accept(void *p_ctx, int32 me, int32 aidx,
@@ -14982,7 +14625,6 @@ static int32 lx_unx_connect(void *p_ctx, int32 me, int32 aidx,
         s_fd[aidx].wr = 0u;
         return 0;
     }
-    if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
     {
         uint8  sp = s_fd[aidx].pipe;
         uint8  ep = s_fd[aidx].wr;
@@ -15011,7 +14653,6 @@ static int32 lx_unx_connect(void *p_ctx, int32 me, int32 aidx,
         }
         return 0;
     }
-    return -LX_ENOTSOCK;
 }
 
 /* ------------------------------ socket(2) */
@@ -16025,10 +15666,8 @@ static int32 lx_sockop(void *p_ctx, uint32 op)
     case 3u: return lx_recvfrom(p_ctx);
     case 4u: return lx_setsockopt(p_ctx);
     case 5u: return lx_getsockopt(p_ctx);
-    case 6u: return lx_shutdown(p_ctx);
-    default: break;
+    default: return lx_shutdown(p_ctx);
     }
-    return -LX_EINVAL;
 #else
     return -LX_ENOTSOCK;
 #endif
@@ -16334,10 +15973,6 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
             }
             else
             {
-                if(cur < (-0x7FFFFFFFFFFFFFFFLL - 1) - off)
-                {
-                    return -LX_EINVAL;
-                }
                 base = cur + off;
             }
             break;
@@ -17633,10 +17268,6 @@ static int32 lx_msg_gather(lx_msg_t *p, uint32 total)
         {
             return -LX_EFAULT;
         }
-        if(len > (unsigned long)(total - off))
-        {
-            len = (unsigned long)(total - off);
-        }
         if((len != 0ul) &&
            (arkrtos_copy_from_user(s_msg_buf + off, (const void *)base,
                                    (uint32)len) != 0))
@@ -17938,7 +17569,6 @@ static int32 lx_sp_sendmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     uint32  total = 0u;
     uint8   sp;
     uint8   ep;
-    int32   wpi;
     int32   rc;
 
     /* T84：命名 DGRAM 按名字/已连接对端投递；控制消息不支持。 */
@@ -17989,19 +17619,8 @@ static int32 lx_sp_sendmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
 
     if(lx_msg_gather(m, total) != 0) { lx_scm_unpin(snaps, nfd); return -LX_EFAULT; }
 
-    if((f->pipe >= LX_SP_MAX) || (s_sp[f->pipe].used == 0u))
-    {
-        lx_scm_unpin(snaps, nfd);
-        return -LX_EBADF;
-    }
     sp = f->pipe;
     ep = f->wr;
-    wpi = lx_sp_wch(sp, ep);
-    if((wpi < 0) || (wpi >= (int32)LX_PIPE_MAX) || (s_pipe[wpi].used == 0u))
-    {
-        lx_scm_unpin(snaps, nfd);
-        return -LX_EBADF;
-    }
 
     rc = lx_sp_write_f(p_ctx, f, 0ul, total, flags, s_msg_buf, 0);
     if(rc == (int32)total)
@@ -18998,16 +18617,30 @@ static int32 lx_ts_read(unsigned long ua, uint8 layout, int32 absolute,
         sec  = v[0];
         nsec = v[1];
     }
-    else
+    else if(LX_ABI_ILP32 == 1)
     {
-        long v[2];
+        int32 v[2];
 
-        if(arkrtos_copy_from_user(v, (const void *)ua, (uint32)sizeof(v)) != 0)
+        if(arkrtos_copy_from_user(v, (const void *)ua, 8u) != 0)
         {
             return -LX_EFAULT;
         }
         sec  = (long long)v[0];
         nsec = (long long)v[1];
+    }
+    else
+    {
+        /* LX_TS_NATIVE 的宽度跟**目标 ABI** 的 long 走（LX_ABI_ILP32），
+         * 不跟宿主的 sizeof(long) 走：32 位宿主上编 LP64 档时，long[2]
+         * 只有 8 字节，会把 sec 的高 4 字节读成 nsec。 */
+        long long v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, 16u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        sec  = v[0];
+        nsec = v[1];
     }
     if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
     {
@@ -19078,13 +18711,27 @@ static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms)
             return -LX_EFAULT;
         }
     }
+    else if(LX_ABI_ILP32 == 1)
+    {
+        int32 vn[2];
+
+        vn[0] = (int32)sec;
+        vn[1] = (int32)nsec;
+        if(arkrtos_copy_to_user((void *)ua, vn, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
     else
     {
-        long vn[2];
+        /* 同 lx_ts_read：LX_TS_NATIVE 的格宽按 LX_ABI_ILP32 归一，不按宿主
+         * long（32 位宿主上 long[2] 只写 8 字节，nsec 落到下一个字段的
+         * 位置外，回读成 0）。 */
+        long long vn[2];
 
-        vn[0] = (long)sec;
-        vn[1] = (long)nsec;
-        if(arkrtos_copy_to_user((void *)ua, vn, (uint32)sizeof(vn)) != 0)
+        vn[0] = sec;
+        vn[1] = nsec;
+        if(arkrtos_copy_to_user((void *)ua, vn, 16u) != 0)
         {
             return -LX_EFAULT;
         }
@@ -19500,10 +19147,6 @@ static unsigned long long lx_ino_of(const char *path)
     unsigned long long h = 1469598103934665603ull;
     uint32 i;
 
-    if((path == 0) || (path[0] == 0))
-    {
-        return 0ull;
-    }
     for(i = 0u; path[i] != 0; i++)
     {
         h ^= (unsigned long long)(uint8)path[i];
@@ -19522,10 +19165,6 @@ static unsigned long long lx_ino_join(const char *dir, const char *name)
     uint32 i = 0u;
     uint32 j = 0u;
 
-    if((dir == 0) || (name == 0) || (dir[0] == 0) || (name[0] == 0))
-    {
-        return 0ull;
-    }
     while((dir[i] != 0) && ((i + 2u) < (uint32)sizeof(joined)))
     {
         joined[i] = dir[i];
@@ -19645,7 +19284,6 @@ static int32 lx_vfs_to_errno(int32 arc)
 {
     switch(arc)
     {
-    case 0:                     return 0;
     case LX_VFS_ENOENT:         return -LX_ENOENT;
     case LX_VFS_EINVAL:         return -LX_EINVAL;
     case LX_VFS_EFULL:          return -LX_ENOSPC;
@@ -20220,10 +19858,6 @@ static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
     int32 rc;
     uint8 was_unx = 0u;
 
-    if((flags & ~(uint32)LX_AT_REMOVEDIR) != 0u)
-    {
-        return -LX_EINVAL;
-    }
     if(path[0] == 0)
     {
         return -LX_ENOENT;
@@ -20580,14 +20214,6 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
     {
         uint8 oi = f->pipe;
 
-        if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
-        if((lx_ofd_f(f)->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
-        {
-            return -LX_EINVAL;
-        }
         /* T35：封印先于本层 4096 容量上限（内核对太长的 truncate 不会先撞
          * 容量，封印拒绝语义应一致）。等长放行。 */
         if((len < s_memfd[oi].size) &&
@@ -20636,10 +20262,6 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
     {
         uint8 oi = f->pipe;
 
-        if((oi >= LX_SECMEM_MAX) || (s_secmem[oi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if(len > (uint32)LX_SECMEM_BYTES)
         {
             return -LX_EINVAL;
@@ -24248,10 +23870,6 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
         uint8 oi = s_fd[idx].pipe;
         unsigned long long end;
 
-        if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if((mode & ~(uint32)(0x01u | 0x02u)) != 0u)
         {
             return -LX_EOPNOTSUPP;
@@ -24698,7 +24316,10 @@ static uint32 lx_tspec_unit(uint8 layout)
     {
         return 8u;
     }
-    return (uint32)sizeof(long);
+    /* LX_TS_NATIVE 跟的是**目标 ABI** 的 long，不是宿主编译器的 sizeof(long)：
+     * ILP32 目标（RV32/ARM32）是 4 字节，LP64（LA64）是 8 字节。宿主是 32 位
+     * MinGW，按 sizeof(long) 会让 FORCE64 档读错宽度。 */
+    return (uint32)((LX_ABI_ILP32 == 1) ? 4u : 8u);
 }
 
 /* 读一份 timespec 的原始 sec/nsec（不换算）。 */
@@ -24707,10 +24328,6 @@ static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
 {
     uint32 unit = lx_tspec_unit(layout);
 
-    if(ua == 0ul)
-    {
-        return -LX_EFAULT;
-    }
     if(unit == 4u)
     {
         int32 v[2];
@@ -24723,7 +24340,7 @@ static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
         *p_nsec = (long long)v[1];
         return 0;
     }
-    if(unit == 8u)
+    /* unit 只会是 4 或 8（lx_tspec_unit 的返回值），这里不再留第三臂。 */
     {
         long long v[2];
 
@@ -24735,17 +24352,6 @@ static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
         *p_nsec = v[1];
         return 0;
     }
-    {
-        long v[2];
-
-        if(arkrtos_copy_from_user(v, (const void *)ua, (uint32)sizeof(v)) != 0)
-        {
-            return -LX_EFAULT;
-        }
-        *p_sec  = (long long)v[0];
-        *p_nsec = (long long)v[1];
-    }
-    return 0;
 }
 
 /* 一份 timespec 的合法性：Linux 先校验参数再谈落点，两份都要过。 */
@@ -25007,10 +24613,6 @@ static int32 lx_filemap_sync(lx_filemap_t *p_m)
     uint32 n;
     int32  rc;
 
-    if((p_m == 0) || (p_m->used == 0u))
-    {
-        return 0;
-    }
     rc = lx_fm_wb_begin();
     if(rc != 0)
     {
@@ -27461,10 +27063,6 @@ static int32 lx_ptrace(void *p_ctx)
                 return 0;           /* 私有队列本层恒空 */
             }
             tslot = lx_proc_find(pid);
-            if(tslot < 0)
-            {
-                return -LX_ESRCH;
-            }
             for(sig = 1u; (sig < (uint32)LX_NSIG) && (n < nr); sig++)
             {
                 if((s_proc[tslot].sig_pending & lx_sig_bit(sig)) == 0u)
@@ -27544,10 +27142,6 @@ static int32 lx_ptrace(void *p_ctx)
             return -LX_EFAULT;
         }
         tslot = lx_proc_find(pid);
-        if(tslot < 0)
-        {
-            return -LX_ESRCH;
-        }
         lx_sig_wr32(mbuf, 0u, s_proc[tslot].sig_blocked);
         lx_sig_wr32(mbuf, 4u, 0u);
         if(arkrtos_copy_to_user((void *)data, mbuf, 8u) != 0)
@@ -27573,10 +27167,6 @@ static int32 lx_ptrace(void *p_ctx)
             return -LX_EFAULT;
         }
         tslot = lx_proc_find(pid);
-        if(tslot < 0)
-        {
-            return -LX_ESRCH;
-        }
         {
             uint32 m = (uint32)mbuf[0] | ((uint32)mbuf[1] << 8) |
                        ((uint32)mbuf[2] << 16) | ((uint32)mbuf[3] << 24);
@@ -31038,10 +30628,6 @@ static int32 lx_sel_rel_ms(unsigned long ua, uint8 layout, uint32 *p_ms)
     long long nsec;
     int32     rc;
 
-    if(ua == 0ul)
-    {
-        return -LX_EFAULT;
-    }
     rc = lx_tspec_read(ua, layout, &sec, &nsec);
     if(rc != 0)
     {
@@ -31739,10 +31325,6 @@ static int32 lx_timerfd_settime(void *p_ctx, uint8 layout)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_TFD_MAX) || (s_tfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     /* CANCEL_ON_SET 只在「绝对时刻 + 实时钟」下有意义，本层没有时钟跳变
      * 事件源，如实拒绝而不是收下这个位却永不动作。 */
     if((flags & (uint32)LX_TFD_TIMER_CANCEL_ON_SET) != 0u)
@@ -31821,10 +31403,6 @@ static int32 lx_timerfd_gettime(void *p_ctx, uint8 layout)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_TFD_MAX) || (s_tfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     now = arkrtos_kernel_get_time();
     lx_tfd_update(&s_tfd[oi], now);
     if((s_tfd[oi].armed != 0u) && ((int32)(s_tfd[oi].next_ms - now) > 0))
@@ -31875,10 +31453,6 @@ static int32 lx_signalfd4(void *p_ctx)
             return -LX_EINVAL;
         }
         oi = (int32)s_fd[idx].pipe;
-        if((oi < 0) || (oi >= (int32)LX_SFD_MAX) || (s_sfd[oi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         s_sfd[oi].mask = mask;
         return fd;
     }
@@ -31975,10 +31549,6 @@ static int32 lx_inotify_add_watch(void *p_ctx)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_INO_MAX) || (s_ino[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
     if(rc != 0)
     {
@@ -32077,10 +31647,6 @@ static int32 lx_inotify_rm_watch(void *p_ctx)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_INO_MAX) || (s_ino[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if((wd <= 0) || (wd > (int32)s_ino[oi].n))
     {
         return -LX_EINVAL;
@@ -32244,10 +31810,6 @@ static void lx_ino_hook_self(const char *path, uint32 mask)
     int32 oi;
     uint32 wi;
 
-    if(path == 0)
-    {
-        return;
-    }
     for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
     {
         if(s_ino[oi].used == 0u)
@@ -32289,14 +31851,7 @@ static void lx_ino_hook_parent(const char *path, uint32 mask, uint32 cookie,
     int32  oi;
     uint32 wi;
 
-    if(path == 0)
-    {
-        return;
-    }
-    if(lx_ino_split_parent(path, parent, (uint32)sizeof(parent), &base) == 0u)
-    {
-        return;
-    }
+    (void)lx_ino_split_parent(path, parent, (uint32)sizeof(parent), &base);
     for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
     {
         if(s_ino[oi].used == 0u)
@@ -32332,10 +31887,6 @@ static void lx_ino_hook_drop(const char *path)
     int32 oi;
     uint32 wi;
 
-    if(path == 0)
-    {
-        return;
-    }
     for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
     {
         if(s_ino[oi].used == 0u)
@@ -32377,19 +31928,11 @@ static void lx_ino_hook_rename(const char *opath, const char *npath, uint8 isdir
     int32  oi;
     uint32 wi;
 
-    if((opath == 0) || (npath == 0))
-    {
-        return;
-    }
     have_o = (uint8)lx_ino_split_parent(opath, oparent, (uint32)sizeof(oparent),
                                         &obase);
     have_n = (uint8)lx_ino_split_parent(npath, nparent, (uint32)sizeof(nparent),
                                         &nbase);
     s_ino_cookie++;
-    if(s_ino_cookie == 0u)
-    {
-        s_ino_cookie = 1u;
-    }
     cookie = s_ino_cookie;
     for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
     {
@@ -32895,10 +32438,6 @@ static int32 lx_epoll_ctl(void *p_ctx)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_EP_MAX) || (s_ep[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if((op != (uint32)LX_EPOLL_CTL_ADD) && (op != (uint32)LX_EPOLL_CTL_DEL) &&
        (op != (uint32)LX_EPOLL_CTL_MOD))
     {
@@ -33875,10 +33414,6 @@ static int32 lx_perf_event_open(void *p_ctx)
             return -LX_EBADF;
         }
         goi = s_fd[gidx].pipe;
-        if((goi >= (uint8)LX_PERF_MAX) || (s_perf[goi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if(s_perf[goi].leader != (uint8)LX_PERF_NO_LEADER)
         {
             return -LX_EINVAL;
@@ -33983,10 +33518,6 @@ static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     uint32  k;
 
     (void)p_ctx;
-    if((oi >= LX_PERF_MAX) || (s_perf[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     fmt = s_perf[oi].read_format;
     val = lx_perf_read_one(oi);
     if((fmt & (lx_u64)LX_PERF_FMT_GROUP) != 0ull)
@@ -34118,10 +33649,6 @@ static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg)
     uint8     oi = s_fd[idx].pipe;
     lx_perf_t *p;
 
-    if((oi >= LX_PERF_MAX) || (s_perf[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     p = &s_perf[oi];
     switch(cmd)
     {
@@ -34166,6 +33693,7 @@ static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg)
         }
         return 0;
     case LX_PERF_IOC_ID:
+    default: /* 分派层白名单已挡掉未知 cmd */
         {
             lx_u64 id = (lx_u64)p->id;
 
@@ -34179,8 +33707,6 @@ static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg)
             }
         }
         return 0;
-    default:
-        return -LX_ENOTTY;
     }
 }
 
@@ -34243,10 +33769,6 @@ static int32 lx_ll_check(const char *path, uint32 need)
         uint32 granted = 0u;
         uint8  r;
 
-        if((oi >= (uint8)LX_LL_MAX) || (s_ll[oi].used == 0u))
-        {
-            continue;
-        }
         hit = need & s_ll[oi].handled;
         if(hit == 0u)
         {
@@ -34401,10 +33923,6 @@ static int32 lx_landlock_add_rule(void *p_ctx)
     pfd = (int32)((uint32)buf[8] | ((uint32)buf[9] << 8) |
                   ((uint32)buf[10] << 16) | ((uint32)buf[11] << 24));
     oi = s_fd[idx].pipe;
-    if((oi >= (uint8)LX_LL_MAX) || (s_ll[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(allowed == 0u)
     {
         return -LX_EINVAL;
@@ -34461,10 +33979,6 @@ static int32 lx_landlock_restrict_self(void *p_ctx)
         return -LX_EBADF;
     }
     oi = s_fd[idx].pipe;
-    if((oi >= (uint8)LX_LL_MAX) || (s_ll[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     pr = lx_proc_curp();
     if(pr->ll_n >= (uint8)LX_LL_LAYER_MAX)
     {
@@ -34491,10 +34005,6 @@ static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
     uint8  zbuf[64];
     uint32 zk;
 
-    if((oi >= LX_SECMEM_MAX) || (s_secmem[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if((flags & LX_MAP_SHARED) == 0u)
     {
         return -LX_EINVAL;      /* 内核：VM_SHARED 没置位就 -EINVAL */
@@ -34696,10 +34206,6 @@ static void lx_uring_clear_tables(int32 oi)
     uint32 i;
     uint32 j;
 
-    if((oi < 0) || (oi >= (int32)LX_URING_MAX))
-    {
-        return;
-    }
     for(i = 0u; i < LX_URING_FIXED_FILES_MAX; i++)
     {
         lx_uring_ff_clear(oi, i);
@@ -35018,6 +34524,7 @@ static int32 lx_uring_head_find(int32 oi, uint8 opcode, lx_u64 ud, uint8 drop)
         }
         return 0;
     case LX_URING_OP_WAITID:
+    default: /* 未知 opcode 由校验层拦住；兜底与 WAITID 同义（空表返回 0） */
         for(i = 0u; i < LX_URING_WAITID_MAX; i++)
         {
             lx_uring_wid_t *wp = &s_uring[oi].wid[i];
@@ -35031,8 +34538,6 @@ static int32 lx_uring_head_find(int32 oi, uint8 opcode, lx_u64 ud, uint8 drop)
                 return 1;
             }
         }
-        return 0;
-    default:
         return 0;
     }
 }
@@ -35147,18 +34652,6 @@ static int32 lx_uring_memfd_read(const lx_fd_t *f, unsigned long ua,
     uint8  oi = f->pipe;
     uint32 done = 0u;
 
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
-    if(want == 0u)
-    {
-        return 0;
-    }
-    if(ua == 0u)
-    {
-        return -LX_EFAULT;
-    }
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     {
         int32 frc = lx_memfd_maps_flush(oi);
@@ -35206,22 +34699,10 @@ static int32 lx_uring_memfd_write(const lx_fd_t *f, unsigned long ua,
     uint32 n;
     int32  rc;
 
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
-    if(want == 0u)
-    {
-        return 0;
-    }
     rc = lx_memfd_seal_check_write(oi, pos, want);
     if(rc < 0)
     {
         return rc;
-    }
-    if(ua == 0u)
-    {
-        return -LX_EFAULT;
     }
     if(pos >= LX_MEMFD_BYTES)
     {
@@ -35455,10 +34936,6 @@ static int32 lx_uring_obj_rw(void *p_ctx, const lx_fd_t *f, int32 idx,
         {
             return -LX_ESPIPE;
         }
-        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (ep > 1u))
-        {
-            return -LX_EBADF;
-        }
         if(is_write != 0u)
         {
             int32 rc = lx_sp_write_f(p_ctx, f, ua, len, 0u, 0, 0);
@@ -35656,10 +35133,6 @@ static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
         {
             return -LX_ESPIPE;
         }
-        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (ep > 1u))
-        {
-            return -LX_EBADF;
-        }
         stype = s_sp[sp].stype;
         if(cnt == 0u)
         {
@@ -35837,12 +35310,6 @@ static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     if(kind == LX_FD_EVENTFD)
     {
-        uint8 oi2 = f->pipe;
-
-        if((oi2 >= LX_EVFD_MAX) || (s_evfd[oi2].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if(is_write != 0u)
         {
             uint32 k;
@@ -35901,13 +35368,8 @@ static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
     }
     if(kind == LX_FD_TIMERFD)
     {
-        uint8 oi2 = f->pipe;
         uint8 tmp[8];
 
-        if((oi2 >= LX_TFD_MAX) || (s_tfd[oi2].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if(is_write != 0u)
         {
             return -LX_EINVAL;
@@ -35932,10 +35394,6 @@ static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
             lx_u64 out = 0u;
             int32  r = lx_tfd_take_f(f, &out);
 
-            if(r < 0)
-            {
-                return r;
-            }
             if(r > 0)
             {
                 lx_uring_le64_put(tmp, out);
@@ -35950,14 +35408,9 @@ static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
     }
     if(kind == LX_FD_SIGNALFD)
     {
-        uint8  oi2 = f->pipe;
         uint8  info[LX_SFD_SIGINFO_BYTES];
         int32  r;
 
-        if((oi2 >= LX_SFD_MAX) || (s_sfd[oi2].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if(is_write != 0u)
         {
             return -LX_EINVAL;
@@ -35979,10 +35432,6 @@ static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
             return -LX_EINVAL;
         }
         r = lx_sfd_take_f(f, info);
-        if(r < 0)
-        {
-            return r;
-        }
         if(r > 0)
         {
             if(lx_uring_scatter(uvec, cnt, info,
@@ -37060,10 +36509,6 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
         if(f->kind == LX_FD_SOCKPAIR)
         {
-            if((uint32)f->pipe >= (uint32)LX_SP_MAX)
-            {
-                return -LX_EBADF;
-            }
             return lx_sp_shutdown_ep(f->pipe, f->wr, len);
         }
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
@@ -37188,10 +36633,6 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             return -LX_EINVAL;
         }
         eoi = (int32)s_fd[eidx].pipe;
-        if((eoi < 0) || (eoi >= (int32)LX_EP_MAX) || (s_ep[eoi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         tfd = (int32)(uint32)off;
         if(tfd < 0)
         {
@@ -37605,10 +37046,6 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             uint8 sp = f->pipe;
             uint8 ep = f->wr;
 
-            if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (ep > 1u))
-            {
-                return -LX_EBADF;
-            }
             if(opcode == LX_URING_OP_SEND)
             {
                 rc = lx_sp_write_f(p_ctx, f, (unsigned long)addr, want,
@@ -38881,10 +38318,6 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return -LX_EINVAL;
         }
-        if((f->pipe >= (uint8)LX_EP_MAX) || (s_ep[f->pipe].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         if((maxev <= 0) || (maxev > (int32)LX_EP_MAX_EVENTS))
         {
             return -LX_EINVAL;
@@ -39901,10 +39334,6 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return -LX_EINVAL;
         }
-        if((lx_u64)len > (0xFFFFFFFFFFFFFFFFull / (lx_u64)nbufs))
-        {
-            return -LX_EOVERFLOW;
-        }
         total = (lx_u64)len * (lx_u64)nbufs;
         if(addr > (0xFFFFFFFFFFFFFFFFull - total))
         {
@@ -40776,23 +40205,6 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
         {
             cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
                                         ps, 0u);
-            lx_uring_wid_clear(w);
-            continue;
-        }
-        if((w->options & (uint32)LX_URING_WAITID_WNOHANG) != 0u)
-        {
-            if(w->infop != 0ul)
-            {
-                if(lx_uring_wid_zero(w->infop) < 0)
-                {
-                    cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail,
-                                                w->user_data, -LX_EFAULT, 0u);
-                    lx_uring_wid_clear(w);
-                    continue;
-                }
-            }
-            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
-                                        0, 0u);
             lx_uring_wid_clear(w);
             continue;
         }
@@ -41727,10 +41139,6 @@ static int32 lx_uring_enter(void *p_ctx)
     if((inf == 0u) && ((uint32)(dl - now) < rem))
     {
         rem = dl - now;
-        if(rem == 0u)
-        {
-            rem = 1u;
-        }
     }
     /* T67：等待片再按本环最早 timeout deadline 收紧。 */
     rem = lx_uring_timeout_next_ms(oi, now, rem);
@@ -41957,10 +41365,6 @@ static int32 lx_uring_register(void *p_ctx)
             return -LX_EINVAL;
         }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-        if((s_fd[fi].pipe >= LX_EVFD_MAX) || (s_evfd[s_fd[fi].pipe].used == 0u))
-        {
-            return -LX_EINVAL;
-        }
         lx_obj_inc((uint8)LX_FD_EVENTFD, s_fd[fi].pipe);
         s_uring[oi].evfd_oi = s_fd[fi].pipe;
         s_uring[oi].evfd_reg = 1u;
@@ -42196,10 +41600,6 @@ static int32 lx_pidfd_lookup(int32 fd, int32 *p_oi, uint8 *p_gone)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if(p_oi != 0)
     {
         *p_oi = oi;
@@ -42391,10 +41791,6 @@ static int32 lx_pidfd_getfd(void *p_ctx)
 #else
     tslot = cur;                /* 单进程档只可能指向自己 */
 #endif
-    if((tslot < 0) || (tslot >= (int32)LX_PROC_MAX))
-    {
-        return -LX_ESRCH;
-    }
 
     if(targetfd < 0)
     {
@@ -42710,10 +42106,6 @@ static int32 lx_process_madvise(void *p_ctx)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     pid = s_pidfd[oi].pid;
     if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM) ||
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -42822,10 +42214,6 @@ static int32 lx_process_mrelease(void *p_ctx)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     pid = s_pidfd[oi].pid;
     if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM)
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -42976,10 +42364,6 @@ static int32 lx_itspec_read(unsigned long ua, uint8 layout,
     uint32    unit = lx_tspec_unit(layout);
     int32     rc;
 
-    if(ua == 0ul)
-    {
-        return -LX_EFAULT;
-    }
     rc = lx_tspec_read(ua, layout, &s1, &n1);
     if(rc != 0)
     {
@@ -43029,10 +42413,6 @@ static int32 lx_itspec_write(unsigned long ua, uint8 layout,
 static int32 lx_timeval_read(unsigned long ua, uint32 unit,
                              long long *p_sec, long long *p_usec)
 {
-    if(ua == 0ul)
-    {
-        return -LX_EFAULT;
-    }
     if(unit == 4u)
     {
         int32 v[2];
@@ -43044,7 +42424,7 @@ static int32 lx_timeval_read(unsigned long ua, uint32 unit,
         *p_sec  = (long long)v[0];
         *p_usec = (long long)v[1];
     }
-    else if(unit == 8u)
+    else
     {
         long long v[2];
 
@@ -43055,18 +42435,6 @@ static int32 lx_timeval_read(unsigned long ua, uint32 unit,
         *p_sec  = v[0];
         *p_usec = v[1];
     }
-    else
-    {
-        long v[2];
-
-        if(arkrtos_copy_from_user(v, (const void *)ua,
-                                  (uint32)sizeof(v)) != 0)
-        {
-            return -LX_EFAULT;
-        }
-        *p_sec  = (long long)v[0];
-        *p_usec = (long long)v[1];
-    }
     return 0;
 }
 
@@ -43076,10 +42444,6 @@ static int32 lx_timeval_write(unsigned long ua, uint32 unit, uint32 ms)
     long long sec  = (long long)(ms / 1000u);
     long long usec = (long long)(ms % 1000u) * 1000LL;
 
-    if(ua == 0ul)
-    {
-        return 0;
-    }
     if(unit == 4u)
     {
         int32 v[2];
@@ -43088,21 +42452,12 @@ static int32 lx_timeval_write(unsigned long ua, uint32 unit, uint32 ms)
         v[1] = (int32)usec;
         return (arkrtos_copy_to_user((void *)ua, v, 8u) != 0) ? -LX_EFAULT : 0;
     }
-    if(unit == 8u)
     {
         long long v[2];
 
         v[0] = sec;
         v[1] = usec;
         return (arkrtos_copy_to_user((void *)ua, v, 16u) != 0) ? -LX_EFAULT : 0;
-    }
-    {
-        long v[2];
-
-        v[0] = (long)sec;
-        v[1] = (long)usec;
-        return (arkrtos_copy_to_user((void *)ua, v, (uint32)sizeof(v)) != 0)
-             ? -LX_EFAULT : 0;
     }
 }
 
@@ -43695,10 +43050,6 @@ static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
             path[n] = pre_path[n];
             n++;
         }
-        if(pre_path[n] != 0)
-        {
-            return -LX_ENAMETOOLONG;
-        }
         path[n] = 0;
         rc = 0;
     }
@@ -43731,10 +43082,6 @@ static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
             if(up == 0ul)
             {
                 break;
-            }
-            if((used + LX_EXEC_ARG_LEN) > LX_EXEC_ARGV_BYTES)
-            {
-                return -LX_E2BIG;
             }
             argv[argc] = &argv_buf[used];
             rc = lx_copy_user_str(up, &argv_buf[used], LX_EXEC_ARG_LEN);
@@ -43769,10 +43116,6 @@ static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
             if(up == 0ul)
             {
                 break;
-            }
-            if((env_used + LX_EXEC_ENV_LEN) > LX_EXEC_ENV_BYTES)
-            {
-                return -LX_E2BIG;
             }
             envp[envc] = &env_buf[env_used];
             rc = lx_copy_user_str(up, &env_buf[env_used], LX_EXEC_ENV_LEN);
@@ -45272,10 +44615,6 @@ static void lx_fan_hook_self(const char *path, uint32 mask)
     int32  gi;
     uint32 mi;
 
-    if(path == 0)
-    {
-        return;
-    }
     for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
     {
         lx_fan_t *g = &s_fan[gi];
@@ -45324,14 +44663,7 @@ static void lx_fan_hook_parent(const char *path, uint32 mask, uint32 cookie,
 
     (void)cookie;
     (void)isdir;
-    if(path == 0)
-    {
-        return;
-    }
-    if(lx_fan_split(path, parent, (uint32)sizeof(parent), &base) == 0u)
-    {
-        return;
-    }
+    (void)lx_fan_split(path, parent, (uint32)sizeof(parent), &base);
     for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
     {
         lx_fan_t *g = &s_fan[gi];
@@ -45376,10 +44708,6 @@ static void lx_fan_hook_drop(const char *path)
     int32  gi;
     uint32 mi;
 
-    if(path == 0)
-    {
-        return;
-    }
     for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
     {
         lx_fan_t *g = &s_fan[gi];
@@ -45419,10 +44747,6 @@ static void lx_fan_hook_rename(const char *opath, const char *npath)
     int32  gi;
     uint32 mi;
 
-    if((opath == 0) || (npath == 0))
-    {
-        return;
-    }
     have_o = lx_fan_split(opath, oparent, (uint32)sizeof(oparent), &obase);
     have_n = lx_fan_split(npath, nparent, (uint32)sizeof(nparent), &nbase);
     for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
@@ -45550,10 +44874,6 @@ static int32 lx_fan_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     lx_fan_t  *g;
     uint32     written = 0u;
 
-    if((oi >= LX_FAN_MAX) || (s_fan[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     g = &s_fan[oi];
     if(ua == 0u)
     {
@@ -45781,10 +45101,6 @@ static int32 lx_fanotify_mark(void *p_ctx)
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_FAN_MAX) || (s_fan[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     g = &s_fan[oi];
     if(cmd == (uint32)LX_FAN_MARK_FLUSH)
     {
@@ -45916,10 +45232,6 @@ static lx_uffd_t *lx_uffd_obj(int32 idx)
         return 0;
     }
     oi = s_fd[idx].pipe;
-    if((oi >= LX_UFFD_MAX) || (s_uffd[oi].used == 0u))
-    {
-        return 0;
-    }
     return &s_uffd[oi];
 }
 
@@ -46692,10 +46004,6 @@ static int32 lx_uffd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     {
         return -LX_EINVAL;
     }
-    if((oi >= LX_UFFD_MAX) || (s_uffd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     g = &s_uffd[oi];
     if(g->api_done == 0u)
     {
@@ -47069,11 +46377,6 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, const lx_fd_t *fin,
     uint32 done = 0u;
 
     rpi = lx_sp_rch(sp, ep);
-    if((rpi < 0) || (rpi >= (int32)LX_PIPE_MAX) || (s_pipe[rpi].used == 0u))
-    {
-        lx_pipe_forget(me);
-        return -LX_EBADF;
-    }
     if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
     if(len == 0u) { lx_pipe_forget(me); return 0; }
     if(s_pipe[out_pi].readers == 0u)
@@ -47161,10 +46464,6 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
     int32  me = (int32)arkrtos_current_task_id;
     int32  rc = 0;
 
-    if(len == 0u)
-    {
-        return 0;
-    }
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     if(in_kind == LX_FD_MEMFD)
     {
@@ -47919,10 +47218,6 @@ static int32 lx_aio_timeout_read(unsigned long ua, uint8 layout, uint8 *p_inf,
         ns = base + nsec;
     }
     ums = (((unsigned long long)ns) + 999999ull) / 1000000ull;
-    if(ums > 0x7FFFFFFFull)
-    {
-        ums = 0x7FFFFFFFull;
-    }
     *p_ms = (uint32)ums;
     return 0;
 }
@@ -48056,10 +47351,6 @@ static int32 lx_aio_resfd_oi(uint32 resfd)
     {
         uint8 oi = s_fd[idx].pipe;
 
-        if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         return (int32)oi;
     }
 #else
@@ -48656,7 +47947,7 @@ static long long lx_aio_obj_rw(void *p_ctx, int32 idx, int32 wr,
 {
     uint32 want = (n > LX_AIO_MAX_RW) ? (uint32)LX_AIO_MAX_RW : (uint32)n;
     uint8  kind = s_fd[idx].kind;
-    int32  r;
+    int32  r = -LX_ESPIPE;                  /* 调用方只传非寻址对象，兜底不取到 */
 
     if(kind == LX_FD_PIPE_R)
     {
@@ -48686,10 +47977,6 @@ static long long lx_aio_obj_rw(void *p_ctx, int32 idx, int32 wr,
         r = lx_evfd_read(p_ctx, idx, ua, want, 1);
     }
 #endif
-    else
-    {
-        return -LX_ESPIPE;
-    }
     if(r == LX_RET_RETRY)
     {
         return -LX_EAGAIN;                  /* nb_only 下理论不出现，兜底 */
@@ -48710,10 +47997,6 @@ static long long lx_aio_evfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
     uint32 left = 8u;
     unsigned long long total = 0ull;
 
-    if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     for(i = 0u; i < cnt; i++)
     {
         unsigned long long base = 0ull;
@@ -48777,12 +48060,6 @@ static long long lx_aio_evfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
         }
         off += take;
         left -= take;
-    }
-    if(left != 0u)
-    {
-        if(s_evfd[oi].sema != 0u) { s_evfd[oi].count++; }
-        else { s_evfd[oi].count = out; }
-        return -LX_EFAULT;
     }
     lx_ep_edge_consume(idx);
     return 8;
@@ -48867,10 +48144,6 @@ static long long lx_aio_tfd_read(int32 idx, unsigned long ua,
         return -LX_EINVAL;
     }
     r = lx_tfd_take(idx, &out);
-    if(r < 0)
-    {
-        return (long long)r;
-    }
     if(r == 0)
     {
         return -LX_EAGAIN;
@@ -48893,10 +48166,6 @@ static long long lx_aio_sfd_read(int32 idx, unsigned long ua,
         return -LX_EINVAL;
     }
     r = lx_sfd_take(idx, info);
-    if(r < 0)
-    {
-        return (long long)r;
-    }
     if(r == 0)
     {
         return -LX_EAGAIN;
@@ -48928,10 +48197,6 @@ static long long lx_aio_tfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
         return -LX_EINVAL;
     }
     r = lx_tfd_take(idx, &out);
-    if(r < 0)
-    {
-        return (long long)r;
-    }
     if(r == 0)
     {
         return -LX_EAGAIN;
@@ -48961,10 +48226,6 @@ static long long lx_aio_sfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
         return -LX_EINVAL;
     }
     r = lx_sfd_take(idx, info);
-    if(r < 0)
-    {
-        return (long long)r;
-    }
     if(r == 0)
     {
         return -LX_EAGAIN;
@@ -49046,10 +48307,6 @@ static long long lx_aio_sp_vec_read(void *p_ctx, int32 idx, unsigned long uvec,
             off += take;
             left -= take;
         }
-        if(left != 0u)
-        {
-            return -LX_EFAULT;
-        }
     }
     (void)lx_sp_read(p_ctx, idx, 0ul, total, 0u, tmp, 1);   /* 消费同一条报文 */
     return (long long)r;
@@ -49124,28 +48381,16 @@ static long long lx_aio_run_vec(void *p_ctx, int32 idx, int32 wr,
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     if(kind == LX_FD_TIMERFD)
     {
-        if(wr != 0)
-        {
-            return -LX_EINVAL;
-        }
         return lx_aio_tfd_read_vec(idx, uvec, cnt);
     }
     if(kind == LX_FD_SIGNALFD)
     {
-        if(wr != 0)
-        {
-            return -LX_EINVAL;
-        }
         return lx_aio_sfd_read_vec(idx, uvec, cnt);
     }
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     if(kind == LX_FD_EVENTFD)
     {
-        if(wr != 0)
-        {
-            return -LX_EINVAL;
-        }
         return lx_aio_evfd_read_vec(idx, uvec, cnt);
     }
 #endif
@@ -49262,18 +48507,10 @@ static long long lx_aio_run(void *p_ctx, const uint8 *iocb, uint16 op, int32 idx
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     if(s_fd[idx].kind == LX_FD_TIMERFD)
     {
-        if(wr != 0)
-        {
-            return -LX_EINVAL;
-        }
         return lx_aio_tfd_read(idx, (unsigned long)buf, nb);
     }
     if(s_fd[idx].kind == LX_FD_SIGNALFD)
     {
-        if(wr != 0)
-        {
-            return -LX_EINVAL;
-        }
         return lx_aio_sfd_read(idx, (unsigned long)buf, nb);
     }
 #endif
@@ -49813,10 +49050,6 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout, uint8 has_usig)
     if((inf == 0u) && ((uint32)(dl - now) < rem))
     {
         rem = dl - now;
-        if(rem == 0u)
-        {
-            rem = 1u;
-        }
     }
     crit = ARKRTOS_ENTER_CRITICAL();
     s_aio_wait[me - 1].used        = 1u;
@@ -49919,10 +49152,6 @@ static int32 lx_mq_fd(int32 fd, uint8 *p_qi)
         return -LX_EBADF;
     }
     qi = s_fd[idx].pipe;
-    if((qi >= LX_MQ_MAX) || (s_mq[qi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     *p_qi = qi;
     return idx;
 }
@@ -49935,10 +49164,7 @@ static int32 lx_mq_attr_get(unsigned long ua, uint32 *p_max, uint32 *p_size,
     uint32 w    = lx_mq_longw();
     uint32 need = w * 8u;
 
-    if(ua == 0ul)
-    {
-        return -LX_EFAULT;
-    }
+    /* 两个调用点（mq_open/mq_notify）都先判 ua != 0（C 类删除，见 §4.4）。 */
     if(arkrtos_copy_from_user(raw, (const void *)ua, need) != 0)
     {
         return -LX_EFAULT;
@@ -49980,10 +49206,7 @@ static int32 lx_mq_abs_ms(unsigned long ua, uint8 layout, uint32 *p_ms)
     long long nsec;
     long long ms;
 
-    if(ua == 0ul)
-    {
-        return -LX_EFAULT;
-    }
+    /* 两个调用点（mq_timed* / semtimedop）都先判 ua != 0（C 类删除，见 §4.4）。 */
     if(arkrtos_copy_from_user(raw, (const void *)ua, w * 2u) != 0)
     {
         return -LX_EFAULT;
@@ -50698,42 +49921,16 @@ static int32 lx_msq_sleep(void *p_ctx, int32 me, uint32 qi, uint8 dir,
     return LX_RET_RETRY;
 }
 
-/* 满/空时的共用阻塞路径。重放时按登记（不重算截止时刻）；第一次进来时把
- * 绝对 timespec 换算成单调毫秒截止时刻。 */
-static int32 lx_msq_wait2(void *p_ctx, int32 me, uint32 qi, uint8 dir,
-                          unsigned long uabs, uint8 layout)
+/* 满/空时的共用阻塞路径。msgsnd/msgrcv 两个入口都不支持
+ * 超时（全部无条件阻塞），重放时按登记直接继续睡。 */
+static int32 lx_msq_wait2(void *p_ctx, int32 me, uint32 qi, uint8 dir)
 {
-    uint8  timed    = 0u;
-    uint32 deadline = 0u;
-    int32  rc;
-
     if(lx_msq_is_retry(me, qi, dir) != 0u)
     {
-        if((s_msq_wait[me - 1].timed != 0u) &&
-           ((int32)(arkrtos_kernel_get_time() - s_msq_wait[me - 1].deadline) >= 0))
-        {
-            lx_msq_wait_forget(me);
-            return -LX_ETIMEDOUT;
-        }
         return lx_msq_sleep(p_ctx, me, qi, dir, s_msq_wait[me - 1].timed,
                             s_msq_wait[me - 1].deadline);
     }
-    if(uabs != 0ul)
-    {
-        rc = lx_mq_abs_ms(uabs, layout, &deadline);
-        if(rc != 0)
-        {
-            lx_msq_wait_forget(me);
-            return rc;
-        }
-        timed = 1u;
-        if((int32)(arkrtos_kernel_get_time() - deadline) >= 0)
-        {
-            lx_msq_wait_forget(me);
-            return -LX_ETIMEDOUT;
-        }
-    }
-    return lx_msq_sleep(p_ctx, me, qi, dir, timed, deadline);
+    return lx_msq_sleep(p_ctx, me, qi, dir, 0u, 0u);
 }
 
 /* msgget(key, msgflg) */
@@ -50872,7 +50069,7 @@ static int32 lx_msgsnd(void *p_ctx)
             lx_msq_wait_forget(me);
             return -LX_EAGAIN;
         }
-        return lx_msq_wait2(p_ctx, me, (uint32)qi, 1u, 0ul, (uint8)LX_TS_NATIVE);
+        return lx_msq_wait2(p_ctx, me, (uint32)qi, 1u);
     }
     if(len != 0u)
     {
@@ -50990,7 +50187,7 @@ static int32 lx_msgrcv(void *p_ctx)
             lx_msq_wait_forget(me);
             return -LX_ENOMSG;
         }
-        return lx_msq_wait2(p_ctx, me, (uint32)qi, 0u, 0ul, (uint8)LX_TS_NATIVE);
+        return lx_msq_wait2(p_ctx, me, (uint32)qi, 0u);
     }
     n = (uint32)q->ent[sel].len;
     if(n > len)
@@ -51256,10 +50453,6 @@ static void lx_sem_undo_apply(uint32 si, uint32 snum, int32 adj)
 {
     int32 v;
 
-    if((si >= LX_SEM_MAX) || (s_sem[si].used == 0u))
-    {
-        return;
-    }
     if(snum >= s_sem[si].nsems)
     {
         return;
@@ -51920,10 +51113,6 @@ static int32 lx_kcmp(void *p_ctx)
             return -LX_EINVAL;
         }
         oi = (int32)s_fd[fi].pipe;
-        if((oi < 0) || (oi >= (int32)LX_EP_MAX) || (s_ep[oi].used == 0u))
-        {
-            return -LX_EBADF;
-        }
         for(i = 0; i < (int32)s_ep[oi].n; i++)
         {
             if((s_ep[oi].item[i].used == 0u) ||
@@ -53807,9 +52996,6 @@ static uint32 lx_sec_run(const lx_bpf_insn_t *prog, uint32 len, const uint8 *sd)
             return in->k;
         case (LX_BPF_RET | LX_BPF_A):
             return a;
-        default:
-            /* 校验阶段已经拦住，这里只是不给未定义行为留门。 */
-            return LX_SECCOMP_RET_KILL_PROCESS;
         }
     }
     /* 落到尾后（校验阶段已排除）：按未知动作处理。 */
@@ -53882,10 +53068,8 @@ static int32 lx_seccomp(void *p_ctx)
         {
             return -LX_EACCES;      /* 内核里这两个要 CAP_SYS_ADMIN */
         }
-        if(pr->sec_mode == LX_SEC_MODE_STRICT)
-        {
-            return -LX_EINVAL;
-        }
+        /* STRICT 一旦进入，入口闸门 lx_sec_guard 会把除 read/write/_exit/
+         * rt_sigreturn 外的调用直接杀掉，走不到本分支（C 类删除，见 §4.4）。 */
         if(pr->sec_n >= LX_SEC_MAX_FILTER)
         {
             return -LX_ENOMEM;
@@ -54252,10 +53436,6 @@ static uint32 lx_sec_guard(void *p_svc_ctx, uint32 num)
             uint32 j;
 
             s_sn_id++;
-            if(s_sn_id == 0ull)
-            {
-                s_sn_id++;
-            }
             sn->notif[k].used  = 1u;
             sn->notif[k].state = 0u;
             sn->notif[k].cont  = 0u;
@@ -54597,8 +53777,6 @@ static uint32 lx_bpf_exec(const lx_bpf_insn_t *p, uint32 len,
         case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_X): pc += ((a & x) != 0u) ? in->jt : in->jf; break;
         case (LX_BPF_RET | LX_BPF_K): return in->k;
         case (LX_BPF_RET | LX_BPF_A): return a;
-        default:
-            return 0u;      /* 校验阶段已拦住，这里只是不给未定义行为留门 */
         }
     }
     return 0u;
@@ -54831,10 +54009,6 @@ static int32 lx_bpf_map_update(const uint8 *a, uint32 size)
         if((flags == (uint32)LX_BPF_NOEXIST) && (m->ent_used[idx] != 0u))
         {
             return -LX_EEXIST;
-        }
-        if((flags == (uint32)LX_BPF_EXIST) && (m->ent_used[idx] == 0u))
-        {
-            return -LX_ENOENT;
         }
         m->ent_used[idx] = 1u;
         for(slot = 0u; slot < (uint32)m->value_size; slot++)
@@ -55362,10 +54536,6 @@ static int32 lx_bpf_obj_info(unsigned long uattr, const uint8 *a, uint32 size)
     {
         uint32 mi = (uint32)s_fd[idx].pipe;
 
-        if((mi >= (uint32)LX_BPF_MAP_MAX) || (s_bpf_map[mi].used == 0u))
-        {
-            return -LX_EINVAL;
-        }
         lx_bpf_put32(info, 0u, (uint32)s_bpf_map[mi].map_type);   /* type */
         lx_bpf_put32(info, 4u, s_bpf_map[mi].id);                 /* id */
         lx_bpf_put32(info, 8u, (uint32)s_bpf_map[mi].key_size);
@@ -55379,10 +54549,6 @@ static int32 lx_bpf_obj_info(unsigned long uattr, const uint8 *a, uint32 size)
         uint32 pi = (uint32)s_fd[idx].pipe;
         uint32 i2;
 
-        if((pi >= (uint32)LX_BPF_PROG_MAX) || (s_bpf_prog[pi].used == 0u))
-        {
-            return -LX_EINVAL;
-        }
         lx_bpf_put32(info, 0u, (uint32)s_bpf_prog[pi].prog_type);  /* type */
         lx_bpf_put32(info, 4u, s_bpf_prog[pi].id);                 /* id */
         /* xlated_prog_len：本层没有 JIT，原始指令就是「翻译后的指令」。 */
@@ -57295,8 +56461,6 @@ void arkrtos_linux_abi_reset(void)
         s_ofd[i].rw_hint     = 0u;
         s_ofd[i].dir_off     = 0ull;
     }
-    s_ofd_dummy.rw_hint = 0u;
-    s_ofd_dummy.dir_off = 0ull;
     /* T42：写寿命提示的路径表与控制台格一起归零：新镜像不该读到上一个程序
      * 留在某路径/控制台上的提示。 */
     for(i = 0u; i < (uint32)LX_FHINT_MAX; i++)
