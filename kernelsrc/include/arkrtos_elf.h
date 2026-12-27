@@ -36,6 +36,83 @@ extern "C" {
 
 #if (ARKRTOS_USE_ELF == 1)
 
+/* ---- 用户资源按窗口几何自动伸缩（T127） --------------------------------
+ * 这几项以前写死成 32 KB / 16 KB：窗口多大都用同一份。真发行版程序一跑
+ * 就露底——栈只有 32 KB（Linux 按地址空间给到 MB 级）、动态档主程序被压死
+ * 在 1 MB 以内。这里按 Linux 的口径从窗口大小推：
+ *   - 用户栈  = 窗口/16，4 KB 对齐，夹在 [32 KB, 8 MB]（Linux _STK_LIM）
+ *   - argv 区 = 栈/4，4 KB 对齐，夹在 [16 KB, 2 MB]（Linux ARG_MAX 口径）
+ * 板级或命令行显式给值（#ifndef 覆盖口）仍然优先。
+ * 4 MB 窗口 -> 栈 256 KB / argv 64 KB；12 MB -> 768 KB / 192 KB；
+ * 1 MB -> 64 KB / 16 KB；512 KB 档夹到 32 KB / 16 KB；256 MB 档夹到
+ * 8 MB / 2 MB。这里是编译期公式，不是运行期 realloc。
+ * 下面四个布局宏是窗口切分的**单一来源**：elf.c 的 elf_window_layout()、
+ * linux_abi.c 的堆顶与 rlimit 都读它们，不再各写一份算式。 */
+#if defined(ARKRTOS_ELF_WINDOW_SIZE)
+#ifndef ARKRTOS_ELF_STACK_SIZE
+#define ARKRTOS_ELF__ADAPT_STACK \
+    ((((unsigned long)(ARKRTOS_ELF_WINDOW_SIZE)) / 16ul) & ~4095ul)
+#define ARKRTOS_ELF_STACK_SIZE \
+    ((ARKRTOS_ELF__ADAPT_STACK < 32768ul) ? 32768ul : \
+     ((ARKRTOS_ELF__ADAPT_STACK > 8388608ul) ? 8388608ul : ARKRTOS_ELF__ADAPT_STACK))
+#endif
+#ifndef ARKRTOS_ELF_ARGV_SIZE
+#define ARKRTOS_ELF__ADAPT_ARGV \
+    ((((unsigned long)(ARKRTOS_ELF_STACK_SIZE)) / 4ul) & ~4095ul)
+#define ARKRTOS_ELF_ARGV_SIZE \
+    ((ARKRTOS_ELF__ADAPT_ARGV < 16384ul) ? 16384ul : \
+     ((ARKRTOS_ELF__ADAPT_ARGV > 2097152ul) ? 2097152ul : ARKRTOS_ELF__ADAPT_ARGV))
+#endif
+#else
+/* 缺窗口大小：退回旧默认，让 elf.c 的 #error 给出清晰诊断。 */
+#ifndef ARKRTOS_ELF_STACK_SIZE
+#define ARKRTOS_ELF_STACK_SIZE      (32u * 1024u)
+#endif
+#ifndef ARKRTOS_ELF_ARGV_SIZE
+#define ARKRTOS_ELF_ARGV_SIZE       (16u * 1024u)
+#endif
+#endif /* defined(ARKRTOS_ELF_WINDOW_SIZE) */
+
+/* upcall 区（SEC-G08 隔离执行）：内核向每个 App 窗口借的一小块，用来放
+ * 「让这个 App 的 shell 回调以 PLV3 在它自己的空间里跑」所需的那段桩和
+ * 桩用的栈。它不是 App 的用户资源，不随窗口伸缩，保持固定。
+ * 置 0 就是回退开关：可执行区重新直接顶到用户栈底（旧布局），隔离执行
+ * 随之前提不成立——见 docs/SEC-G08-隔离执行-设计.md §7。
+ * 默认值与护栏放在共享头：linux_abi.c 展开布局宏时也要看到同一个值，
+ * 而它不经过 elf.c。 */
+#ifndef ARKRTOS_ELF_UPCALL_SIZE
+#define ARKRTOS_ELF_UPCALL_SIZE     (8u * 1024u)
+#endif
+#ifndef ARKRTOS_ELF_UPCALL_STACK
+#define ARKRTOS_ELF_UPCALL_STACK    (4u * 1024u)
+#endif
+#if (ARKRTOS_ELF_UPCALL_SIZE != 0u)
+#if (((ARKRTOS_ELF_UPCALL_SIZE) % 4096u) != 0u) || \
+    (((ARKRTOS_ELF_UPCALL_STACK) % 4096u) != 0u) || \
+    ((ARKRTOS_ELF_UPCALL_STACK) >= (ARKRTOS_ELF_UPCALL_SIZE))
+#error "ARKRTOS_ELF_UPCALL_SIZE / _STACK 必须是 4 KB 的整数倍，且栈小于整块"
+#endif
+#endif
+
+#if defined(ARKRTOS_ELF_WINDOW_BASE) && defined(ARKRTOS_ELF_WINDOW_SIZE)
+/* 窗口自顶向下：argv/auxv 区 → 用户栈 → upcall 区 → 可执行区（主程序、
+ * 解释器、堆/库都在可执行区顶以下）。四段一个都不能为空，判据在
+ * elf_window_layout() 里。宏里用 unsigned long 强转，兼容 32 位宿主。 */
+#define ARKRTOS_ELF_WIN_TOP \
+    ((unsigned long)(ARKRTOS_ELF_WINDOW_BASE) + (unsigned long)(ARKRTOS_ELF_WINDOW_SIZE))
+#define ARKRTOS_ELF_ARGV_START \
+    ((ARKRTOS_ELF_WIN_TOP - (unsigned long)(ARKRTOS_ELF_ARGV_SIZE)) & ~0xFUL)
+#define ARKRTOS_ELF_STACK_BOTTOM \
+    (ARKRTOS_ELF_ARGV_START - (unsigned long)(ARKRTOS_ELF_STACK_SIZE))
+#if (ARKRTOS_ELF_UPCALL_SIZE == 0u)
+#define ARKRTOS_ELF_EXEC_TOP \
+    (ARKRTOS_ELF_STACK_BOTTOM)
+#else
+#define ARKRTOS_ELF_EXEC_TOP \
+    ((ARKRTOS_ELF_STACK_BOTTOM - (unsigned long)(ARKRTOS_ELF_UPCALL_SIZE)) & ~0xFFFUL)
+#endif
+#endif /* ARKRTOS_ELF_WINDOW_BASE / ARKRTOS_ELF_WINDOW_SIZE */
+
 /* 返回码：0 成功，负值失败。名字经 arkrtos_elf_error_name() 换成人话。 */
 #define ARKRTOS_ELF_OK              (0)
 #define ARKRTOS_ELF_ERR_PARAM       (-1)    /* 空路径 / 空 argv 元素 / argc 越界 */
@@ -249,6 +326,14 @@ int32 arkrtos_elf_last_space(void);
 const char *arkrtos_elf_error_name(int32 rc);
 
 /**
+ * @brief 最近一次成功装载后，镜像在用户窗口里的末尾（8 KB 对齐）；0 = 还没装载过
+ * @details 静态档 = 主程序 PT_LOAD 末尾；动态档 = 主程序与解释器两者的较大末尾
+ *          （8 KB 对齐与 LA64 映射对粒度、lx_image_end 同口径）。Linux ABI 的动态
+ *          档堆基点从这里往上接（T127：不再写死 INTERP_BASE + INTERP_SIZE）。
+ */
+unsigned long arkrtos_elf_image_end(void);
+
+/**
  * @brief 任务退出时把退出码当场落进装载台账
  * @param task_id 退出的任务号（从 1 开始）
  * @param code    该任务上报的退出码
@@ -280,6 +365,7 @@ void arkrtos_elf_note_task_exit(int32 task_id, int32 code);
 #define arkrtos_elf_info_space(space, out)      ((int32)(-1))
 #define arkrtos_elf_result_info(space, t, s, out) ((int32)(-1))
 #define arkrtos_elf_error_name(rc)              ("elf support not compiled in")
+#define arkrtos_elf_image_end()                ((unsigned long)0ul)
 #define arkrtos_elf_note_task_exit(id, code)    do { (void)(id); (void)(code); } while(0)
 
 #endif /* ARKRTOS_USE_ELF */

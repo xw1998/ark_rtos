@@ -1098,6 +1098,15 @@ static void ck_u(unsigned long got, unsigned long want, const char *what)
 #define U_BASE  ((unsigned long)ARKRTOS_ELF_WINDOW_BASE)
 #define U_SIZE  ((uint32)ARKRTOS_ELF_WINDOW_SIZE)
 
+/* T127：窗口切分的独立算式（故意不抄 arkrtos_elf.h 的布局宏——两边一起错
+ * 就测不出来）。本档窗口 4 MB（0x400000）：
+ *   栈        = 窗口/16 = 262144（256 KB）
+ *   argv 区   = 栈/4    = 窗口/64 = 65536（64 KB）
+ *   可执行区顶 = 窗口顶 - 栈 - argv - upcall(8 KB) = U_BASE + 0x3AE000 */
+#define U_STACK     ((unsigned long)U_SIZE / 16ul)
+#define U_ARGV      ((unsigned long)U_SIZE / 64ul)
+#define U_EXEC_TOP  (U_BASE + (unsigned long)U_SIZE - U_STACK - U_ARGV - 8192ul)
+
 static uint8 g_user[U_SIZE];
 
 static unsigned long u_ptr(uint32 off)
@@ -4814,8 +4823,11 @@ static void t_compat_t1(t_ctx *c)
     ck_u((unsigned long)t_rl_max(T_DATA_OFF), 8u, "NOFILE.rlim_max 同值");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_STACK, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(STACK) 成功");
-    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 32u * 1024u,
-         "STACK.rlim_cur = ELF 装载器给的栈");
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), U_STACK,
+         "T127 STACK.rlim_cur = 窗口/16（4 MB 窗口 256 KB）");
+    ck_u(U_STACK, 262144ul, "T127 独立算式：4 MB 窗口栈 = 262144");
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 262144ul,
+         "T127 STACK.rlim_cur = 262144（数值冻结）");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_AS, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(AS) 成功");
     ck_u((unsigned long)t_rl_cur(T_DATA_OFF),
@@ -4823,6 +4835,11 @@ static void t_compat_t1(t_ctx *c)
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_DATA, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(DATA) 成功");
     ck((unsigned long long)t_rl_cur(T_DATA_OFF) > 0ull, "DATA.rlim_cur > 0");
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF),
+         U_EXEC_TOP - (U_BASE + (unsigned long)U_SIZE / 2ul),
+         "T127 DATA.rlim_cur = 可执行区顶 - 堆基点（独立算式）");
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 0x1AE000ul,
+         "T127 DATA.rlim_cur = 0x1AE000（4 MB 窗口数值冻结）");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_CORE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(CORE) 成功");
     ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 0u,
@@ -5750,7 +5767,7 @@ static void t_compat_t2c(t_ctx *c)
 static void t_mem(t_ctx *c)
 {
     unsigned long base = U_BASE + ((unsigned long)U_SIZE / 2UL);
-    unsigned long limit = U_BASE + (unsigned long)U_SIZE - (128UL * 1024UL);
+    unsigned long limit = U_EXEC_TOP;
     uint32 m0;
 
     fresh(c);
@@ -5868,6 +5885,32 @@ static void t_mem(t_ctx *c)
     ck_u(c->ret, base, "reset 后第一个 mmap 从窗口半程起（惰性初始化堆起点）");
     (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
     ck_u(c->ret, base + 0x1000UL, "mmap 自己把堆游标推到映射之后");
+
+    /* T127：窗口切分自动伸缩（4 MB 窗口的数值冻结 + 实现宏与独立算式对齐）。
+     * 可执行区顶 U_BASE + 0x3AE000：brk 顶格接受、再挪一步不动；mmap 恰好
+     * 在可执行区顶收边，收边后再要一页回 -ENOMEM。 */
+    ck_u(ARKRTOS_ELF_EXEC_TOP, U_EXEC_TOP, "T127 实现布局宏 EXEC_TOP = 独立算式");
+    ck_u(U_EXEC_TOP, U_BASE + 0x3AE000ul, "T127 4 MB 窗口 EXEC_TOP = U_BASE + 0x3AE000");
+    ck_u((unsigned long)(ARKRTOS_ELF_STACK_SIZE), 262144ul, "T127 STACK_SIZE = 262144");
+    ck_u((unsigned long)(ARKRTOS_ELF_ARGV_SIZE), U_ARGV, "T127 ARGV_SIZE = 窗口/64（独立算式）");
+    ck_u((unsigned long)(ARKRTOS_ELF_ARGV_SIZE), 65536ul, "T127 4 MB 窗口 ARGV_SIZE = 65536");
+    fresh(c);
+    (void)call(c, T_NR_BRK, U_EXEC_TOP, 0UL, 0UL, 0UL);
+    ck_u(c->ret, U_EXEC_TOP, "T127 brk(EXEC_TOP) 顶格接受");
+    (void)call(c, T_NR_BRK, U_EXEC_TOP + 0x1000UL, 0UL, 0UL, 0UL);
+    ck_u(c->ret, U_EXEC_TOP, "T127 brk(EXEC_TOP+0x1000) 不动游标");
+    fresh(c);
+    (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+    {
+        unsigned long cur = (c->ret + 4095UL) & ~4095UL;
+
+        (void)call(c, T_NR_MMAP, 0UL, (unsigned long)(U_EXEC_TOP - cur), 0UL,
+                   (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+        ck_u(c->ret, cur, "T127 mmap 恰好在 EXEC_TOP 收边（返回当前游标）");
+        (void)call(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL,
+                   (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+        ck_ret(c, -T_ENOMEM, "T127 收边后再要一页回 -ENOMEM");
+    }
 }
 
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
@@ -5878,7 +5921,7 @@ static void t_mem(t_ctx *c)
 static void t_mapfixed(t_ctx *c)
 {
     unsigned long base  = U_BASE + ((unsigned long)U_SIZE / 2UL);
-    unsigned long limit = U_BASE + ((unsigned long)U_SIZE - (128UL * 1024UL));
+    unsigned long limit = U_EXEC_TOP;
 
     fresh(c);
     g_discard_calls = 0u;
@@ -6240,8 +6283,7 @@ static void t_filemap_edge(t_ctx *c)
         (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
         cur = (c->ret + 4095UL) & ~4095UL;
         (void)call6(c, T_NR_MMAP, 0UL,
-                    (unsigned long)(U_BASE + (unsigned long)U_SIZE -
-                                    (128UL * 1024UL) - cur) + 0x1000UL,
+                    (unsigned long)(U_EXEC_TOP - cur) + 0x1000UL,
                     (unsigned long)T_PROT_READ,
                     (unsigned long)T_MAP_PRIVATE, (unsigned long)fda, 0UL);
         ck_ret(c, -T_ENOMEM, "映射长度越过堆窗口回 -ENOMEM");
@@ -21026,7 +21068,11 @@ static void t_t6(t_ctx *c)
     /* ================================================================ K
      * mremap：拷旧区跨窗口末尾 → -EFAULT。 */
     fresh(c);
-    (void)call(c, T_NR_MREMAP, U_BASE + 0x3D0000UL, 0x30080UL, 0x40000UL,
+    /* T127：堆顶收到可执行区顶（窗口顶扣掉栈/argv/upcall），旧区起点要在
+     * 堆内，所以从可执行区顶往下取一页，长度跨过窗口末尾。 */
+    (void)call(c, T_NR_MREMAP, U_EXEC_TOP - 0x1000UL,
+               ((unsigned long)(U_BASE + U_SIZE) - (U_EXEC_TOP - 0x1000UL)) + 0x1000UL,
+               ((unsigned long)(U_BASE + U_SIZE) - (U_EXEC_TOP - 0x1000UL)) + 0x2000UL,
                T_MREMAP_MAYMOVE);
     ck_ret(c, -T_EFAULT, "mremap 拷旧区跨窗 → -EFAULT");
 #endif
@@ -66108,14 +66154,15 @@ static void t_t82_body(t_ctx *c)
     (void)t82_map_at(c, base + 1UL, fd, 4096UL, (unsigned long)T_PROT_READ,
                      (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
     ck_ret(c, -T_EINVAL, "T82 判据8f: MAP_FIXED 未页对齐 -> -EINVAL");
-    (void)t82_map_at(c, base + 0x1E0000UL, fd, 4096UL,
+    /* T127：堆顶 = 可执行区顶（窗口顶扣掉栈/argv/upcall）。 */
+    (void)t82_map_at(c, U_EXEC_TOP, fd, 4096UL,
                      (unsigned long)T_PROT_READ,
                      (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
-    ck_ret(c, -T_EINVAL, "T82 判据8f: MAP_FIXED 落在窗口顶之外 -> -EINVAL");
-    (void)t82_map_at(c, base + 0x1DF000UL, fd, 4096UL,
+    ck_ret(c, -T_EINVAL, "T82 判据8f: MAP_FIXED 落在堆顶之外 -> -EINVAL");
+    (void)t82_map_at(c, U_EXEC_TOP - 0x1000UL, fd, 4096UL,
                      (unsigned long)T_PROT_READ,
                      (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
-    ck_u(c->ret, base + 0x1DF000UL,
+    ck_u(c->ret, U_EXEC_TOP - 0x1000UL,
          "T82 判据8f: MAP_FIXED 钉在窗口顶前最后一页成功");
     (void)t82_map(c, fd, 64UL, (unsigned long)T_PROT_READ,
                   (unsigned long)T_MAP_PRIVATE, 0UL);

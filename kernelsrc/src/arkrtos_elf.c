@@ -57,35 +57,11 @@
 #error "ARKRTOS_USE_ELF=1 需要 ARKRTOS_USE_PRIV=1：ELF 程序必须以非特权任务起跑，否则隔离为空"
 #endif
 
-/* 栈与参数区从窗口顶端往下切。两者都可由板级覆盖，因为窗口大小是板级事实。 */
-#ifndef ARKRTOS_ELF_STACK_SIZE
-#define ARKRTOS_ELF_STACK_SIZE      (32u * 1024u)
-#endif
-#ifndef ARKRTOS_ELF_ARGV_SIZE
-#define ARKRTOS_ELF_ARGV_SIZE       (16u * 1024u)
-#endif
+/* 栈 / argv 区 / upcall 区的默认值与窗口切分布局宏都在共享头
+ * arkrtos_elf.h（T127：栈与 argv 按窗口几何自动伸缩，单一来源）。这里只留
+ * 装载器自己的调度参数。 */
 #ifndef ARKRTOS_ELF_TASK_PRIORITY
 #define ARKRTOS_ELF_TASK_PRIORITY   (12u)
-#endif
-
-/* upcall 区（SEC-G08 隔离执行）：内核向每个 App 窗口借的一小块，用来放
- * 「让这个 App 的 shell 回调以 PLV3 在它自己的空间里跑」所需的那段桩和
- * 桩用的栈。它不是 App 的段，App 拿不到任何句柄；装载时清零。
- *
- * 置 0 就是回退开关：可执行区重新直接顶到用户栈底（旧布局），隔离执行
- * 随之前提不成立——见 docs/SEC-G08-隔离执行-设计.md §7。 */
-#ifndef ARKRTOS_ELF_UPCALL_SIZE
-#define ARKRTOS_ELF_UPCALL_SIZE     (8u * 1024u)
-#endif
-#ifndef ARKRTOS_ELF_UPCALL_STACK
-#define ARKRTOS_ELF_UPCALL_STACK    (4u * 1024u)
-#endif
-#if (ARKRTOS_ELF_UPCALL_SIZE != 0u)
-#if (((ARKRTOS_ELF_UPCALL_SIZE) % 4096u) != 0u) || \
-    (((ARKRTOS_ELF_UPCALL_STACK) % 4096u) != 0u) || \
-    ((ARKRTOS_ELF_UPCALL_STACK) >= (ARKRTOS_ELF_UPCALL_SIZE))
-#error "ARKRTOS_ELF_UPCALL_SIZE / _STACK 必须是 4 KB 的整数倍，且栈小于整块"
-#endif
 #endif
 
 #define ARKRTOS_ELF_MAX_ARGS        (16u)
@@ -376,6 +352,9 @@ static uint32 s_elf_gen[ELF_INST_MAX];              /* 该空间记录的实例�
 #endif
 static arkrtos_elf_info_t s_elf_info[ELF_INST_MAX]; /* 该空间最后一次装载的读数 */
 static int32 s_elf_last = -1;                       /* 最近一次装载落在哪个空间 */
+/* T127：最近一次成功装载后镜像在窗口里的末尾（8 KB 对齐；0 = 还没装载过）。
+ * 动态档取主程序与解释器两者的较大末尾，Linux ABI 的动态档堆基点从它接上。 */
+static unsigned long s_elf_image_end = 0ul;
 
 /* ------------------------------------------------------------ 实例台账 */
 
@@ -1985,17 +1964,11 @@ static int32 elf_window_layout(unsigned long win_base, unsigned long *p_win_top,
                                unsigned long *p_stack_bottom,
                                unsigned long *p_upcall_base)
 {
-    unsigned long win_top = win_base + (uint32)ARKRTOS_ELF_WINDOW_SIZE;
-    unsigned long argv_start =
-        (win_top - (uint32)ARKRTOS_ELF_ARGV_SIZE) & ~0xFUL;
-    unsigned long stack_bottom = argv_start - (uint32)ARKRTOS_ELF_STACK_SIZE;
-#if (ARKRTOS_ELF_UPCALL_SIZE == 0u)
-    /* 回退档：没有 upcall 区，可执行区直接顶到用户栈底（旧布局）。 */
-    unsigned long upcall_base = stack_bottom;
-#else
-    unsigned long upcall_base =
-        (stack_bottom - (uint32)ARKRTOS_ELF_UPCALL_SIZE) & ~0xFFFUL;
-#endif
+    /* T127：切分算式只在共享头里写一份（布局宏），这里不再手写一份。 */
+    unsigned long win_top = ARKRTOS_ELF_WIN_TOP;
+    unsigned long argv_start = ARKRTOS_ELF_ARGV_START;
+    unsigned long stack_bottom = ARKRTOS_ELF_STACK_BOTTOM;
+    unsigned long upcall_base = ARKRTOS_ELF_EXEC_TOP;   /* UPCALL=0 时 = stack_bottom */
 
     if((stack_bottom <= win_base) ||
        (argv_start <= stack_bottom) ||
@@ -2300,8 +2273,13 @@ static int32 elf_load_dynamic(elf_load_state_t *st, const char *interp_path)
     uint32 tls_placed = 0u;
     int32 rc;
 
-    unsigned long interp_lo = (unsigned long)ARKRTOS_ELF_INTERP_BASE;
-    unsigned long interp_hi = interp_lo + (uint32)ARKRTOS_ELF_INTERP_SIZE;
+    /* T127：解释器分区不再写死「基址起 1 MiB」。先量主程序，解释器起点取
+     * 「实测主程序末尾 8 KB 对齐」与板级 INTERP_BASE 的较大者（板级值只剩
+     * 「最低落点」的语义），上界是可执行区顶（扣掉 upcall/栈/argv 之后）。
+     * 小主程序（末尾 <= INTERP_BASE）时起点仍等于 INTERP_BASE，与旧几何
+     * 逐字节一致；大主程序（如 sqlite3 2.34 MB）把解释器自然顶到它后面。 */
+    unsigned long interp_lo;
+    unsigned long interp_hi = st->exec_top;
     elf_image_t interp;
     char ipath[ARKRTOS_ELF_INTERP_PATH_MAX + 128u];
 
@@ -2329,8 +2307,18 @@ static int32 elf_load_dynamic(elf_load_state_t *st, const char *interp_path)
     {
         return rc;
     }
+    interp_lo = ((st->img.hi + 0x1FFFul) & ~0x1FFFul);
+    if(interp_lo < (unsigned long)ARKRTOS_ELF_INTERP_BASE)
+    {
+        interp_lo = (unsigned long)ARKRTOS_ELF_INTERP_BASE;
+    }
+    if(interp_lo >= st->exec_top)
+    {
+        /* 主程序已经顶到（或越过）可执行区顶：解释器没有落脚处。 */
+        return ARKRTOS_ELF_ERR_LAYOUT;
+    }
     /* 主程序不许越进解释器区：越过去就是把两个镜像叠在一起。 */
-    rc = elf_check_range(&st->img, st->win_base, interp_lo);
+    rc = elf_check_range(&st->img, st->win_base, st->exec_top);
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;
@@ -2358,6 +2346,11 @@ static int32 elf_load_dynamic(elf_load_state_t *st, const char *interp_path)
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;
+    }
+    {
+        unsigned long image_end = (st->img.hi > interp.hi) ? st->img.hi : interp.hi;
+
+        s_elf_image_end = (image_end + 0x1FFFul) & ~0x1FFFul;
     }
 
     /* auxv：Linux 传给 ld.so 的那一套。AT_PHDR 必须真的存在。 */
@@ -2427,6 +2420,8 @@ static int32 elf_load_static(elf_load_state_t *st)
     {
         return rc;
     }
+    /* T127：静态档镜像末尾 = 主程序 PT_LOAD 末尾（8 KB 对齐）。 */
+    s_elf_image_end = (st->img.hi + 0x1FFFul) & ~0x1FFFul;
 #if (ARKRTOS_USE_ELF_TLS == 1)
     /* 只有装载器真的往窗口里铺过 TLS 字节，那个地址才是「这个任务的
      * TLS 块」。全程被镜像覆盖时它是别人的数据（真实 glibc 的 .tbss
@@ -3363,6 +3358,13 @@ int32 arkrtos_elf_space_count(void)
 int32 arkrtos_elf_last_space(void)
 {
     return s_elf_last;
+}
+
+/* T127：最近一次成功装载后镜像在窗口里的末尾（8 KB 对齐；0 = 还没装载过）。
+ * Linux ABI 的动态档堆基点读它，不写死于 INTERP_BASE + INTERP_SIZE。 */
+unsigned long arkrtos_elf_image_end(void)
+{
+    return s_elf_image_end;
 }
 
 int32 arkrtos_elf_info_space(uint32 space, arkrtos_elf_info_t *p_out)

@@ -5842,16 +5842,22 @@ static unsigned long lx_image_end(void)
 static unsigned long lx_heap_base(void)
 {
 #if (ARKRTOS_USE_DYNLOAD == 1)
-    /* 动态档：窗口背面留给解释器，堆从解释器区之上开始，不与它重叠。 */
+    /* T127：动态档堆基点接在装载器实测的镜像末尾之后（主程序与解释器的
+     * 较大末尾，8 KB 对齐），不再写死 INTERP_BASE + INTERP_SIZE。还没装载
+     * 过（宿主桩）或读数越过可执行区顶时回退旧值。 */
+    unsigned long v = arkrtos_elf_image_end();
+
+    if((v != 0ul) && (v < ARKRTOS_ELF_EXEC_TOP))
+    {
+        return v;
+    }
     return (unsigned long)ARKRTOS_ELF_INTERP_BASE +
            (unsigned long)ARKRTOS_ELF_INTERP_SIZE;
 #else
     unsigned long mid = (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
                         ((unsigned long)ARKRTOS_ELF_WINDOW_SIZE / 2u);
     unsigned long img = lx_image_end();
-    unsigned long limit = (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
-                          ((unsigned long)ARKRTOS_ELF_WINDOW_SIZE -
-                           (128u * 1024u));
+    unsigned long limit = ARKRTOS_ELF_EXEC_TOP;
 
     /* 镜像越过中点时让到镜像后面（见 lx_image_end 的注释）。 */
     if((img > mid) && (img < limit))
@@ -5864,10 +5870,16 @@ static unsigned long lx_heap_base(void)
 
 static unsigned long lx_heap_end(void)
 {
-    /* 窗口顶端是装载器切的栈与参数区（默认 32K + 16K），这里再留 128K，
-     * 不与之重叠。 */
+#if defined(ARKRTOS_ELF_EXEC_TOP)
+    /* T127：堆顶就是可执行区顶（窗口顶扣掉 argv 区、用户栈与 upcall 区），
+     * 与装载器的 elf_window_layout() 同一个来源，不写死「窗口减 128 KB」。 */
+    return ARKRTOS_ELF_EXEC_TOP;
+#else
+    /* 不带 ELF 的 Linux ABI 构建（USE_ELF=0，Linux ABI 不装用户镜像）：
+     * 保持改动前的旧口径。 */
     return (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
            ((unsigned long)ARKRTOS_ELF_WINDOW_SIZE - (128u * 1024u));
+#endif
 }
 
 static unsigned long lx_align_up(unsigned long v)
@@ -20702,9 +20714,10 @@ static unsigned long long lx_st_get64(const uint8 *p, uint32 off)
     return lo | (hi << 32);
 }
 
-/* ELF 装载器给 Linux 程序的栈默认 32 KB，与 arkrtos_elf.c 里那份默认值同口径。
- * 本翻译层可能在不带 ELF 的构建里也编进来（如 ARM EABI 档），那时那份宏不可见，
- * 所以在此处再守一份。 */
+/* T127：ELF 档的栈大小由共享头 arkrtos_elf.h 按窗口几何自动展开
+ * （窗口/16，夹在 32 KB..8 MB），本翻译层与装载器看到的是同一个宏值。
+ * 本翻译层可能在不带 ELF 的构建里也编进来（如 ARM EABI 档），那时那份宏
+ * 不可见，所以在此处仍守一份旧默认（32 KB）。 */
 #ifndef ARKRTOS_ELF_STACK_SIZE
 #define ARKRTOS_ELF_STACK_SIZE      (32u * 1024u)
 #endif
@@ -20754,7 +20767,7 @@ static int32 lx_rlimit_get(uint32 res, unsigned long long *p_cur,
         v = (unsigned long long)ARKRTOS_ELF_STACK_SIZE;
         break;
     case LX_RLIMIT_DATA:
-        /* 堆区间就是这一档真实能用的数据区（窗口一半到顶端减 128 KB）。 */
+        /* 堆区间就是这一档真实能用的数据区（堆基点到可执行区顶，两档都自动）。 */
         v = (unsigned long long)(lx_heap_end() - lx_heap_base());
         break;
     case LX_RLIMIT_AS:

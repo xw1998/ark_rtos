@@ -202,22 +202,22 @@
  * 内核 .bss 里的一块静态缓冲，不用 heap；地址由链接器决定。代价写清楚：
  * 模块跑 PLV0，等于放弃 PLV3 隔离。
  *
- * 动态链接（PT_INTERP）的解释器区：4 MB 窗口按下面的界线分——
- *   主程序  [APP_BASE + 0x000000, APP_BASE + 0x100000)  1 MB
- *   解释器  [APP_BASE + 0x100000, APP_BASE + 0x200000)  1 MiB
- *   堆/库   [APP_BASE + 0x200000, APP_BASE + 0x3E0000)  1.875 MB（lx_heap_base 起）
- *   栈      [.., APP_BASE + 0x3F4000)
- *   argv/auxv 区 [APP_BASE + 0x3F4000, APP_BASE + 0x400000)
- * 堆/库区从 640 KB 扩到 2.625 MB 是为真实 glibc：ld.so 用 mmap 把
- * libc 的 PT_LOAD 整段（约 1.52 MB）放进这块，还要给 brk/malloc 留余量。
- * 2026-12-06 解释器区 256 KB -> 1 MiB：真 musl 的 libc.so strip 后是
- * 794 208 B（glibc 的 ld.so.1 只有 153 248 B），256 KB 装不下、只回
- * dynamic interpreter missing or unusable（rc=-9），看不出是窗口小。
- * 1 MiB 对 musl 留 24% 余量；不取 2 MiB 是因为堆/库区会掉到 0.875 MB，
- * 装不下 glibc 的 libc.so.6（1 571 208 B）。代价是堆/库从 2.625 MB 缩
- * 到 1.875 MB，glibc 动态档在新区间下复跑过（brk/malloc 仍够）。
- * 解释器区与主程序区不重叠，装载器对两者都做区间判据；这两个宏只在
- * ARKRTOS_USE_DYNLOAD=1 时才被读（关档零变化）。
+ * 动态链接（PT_INTERP）的分区（T127 起不再写死界线，按窗口几何与实测
+ * 主程序大小自动切分；算式只在共享头 arkrtos_elf.h 的布局宏里写一份）：
+ *   窗口自顶向下：argv/auxv 区（= 栈/4，夹 16 KB..2 MB）→ 用户栈
+ *   （= 窗口/16，夹 32 KB..8 MB）→ upcall 区（8 KB）→ 可执行区；
+ *   可执行区顶 = 窗口顶扣掉上面三块；主程序从窗口基址起；
+ *   解释器起点 = max(主程序实测末尾 8 KB 对齐, INTERP_BASE)，
+ *   上界 = 可执行区顶；主程序越过可执行区顶才拒绝（ERR_LAYOUT）。
+ *   动态档堆基点 = 装载器实测镜像末尾（主程序与解释器较大者，8 KB 对齐；
+ *   未装载过回退 INTERP_BASE + INTERP_SIZE），堆顶 = 可执行区顶；
+ *   静态档堆基点仍从窗口中点或镜像末尾起；RLIMIT_STACK/DATA 同源自动。
+ * 4 MB 默认窗口：栈 256 KB、argv 64 KB、可执行区顶 APP_BASE + 0x3AE000；
+ * 12 MB 窗口（-DARKRTOS_QEMU_APP_SIZE=0xC00000u）：栈 768 KB、argv 192 KB、
+ * 可执行区顶 APP_BASE + 0xB0E000。
+ * INTERP_BASE 只作解释器最低落点兜底；INTERP_SIZE 保留作兼容说明，不再
+ * 限制解释器装载上限（上界由可执行区顶决定）。这两个宏仍只在
+ * ARKRTOS_USE_DYNLOAD=1 时才被读（关档零变化），缺任一个仍编译期 #error。
  * ============================================================ */
 #undef  ARKRTOS_USE_ELF
 #define ARKRTOS_USE_ELF              1
