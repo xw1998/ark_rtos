@@ -119,7 +119,7 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
   `diff`/`patch` 走 `openat`/`read`/`write`/`rename`/`stat` 与文件改写；`gzip`/`lz4`/`pigz`
   走大块 `read`/`write`/`mmap`/`fstat`，`pigz` 还可能走线程/`clone3`；`dash` 走 `fork`/`execve`/
   `pipe2`/`dup2` 与重定向；`mawk` 走 `libm` 浮点与 `getline`；`ed` 走 `<` 重定向与文件写入；
-  `m4` 走 `tmpfile`/`mkstemp` 与 `rename`；`cpio` 走 `pipe2` 与 `newc` 归档读写；`dc` 走
+  `m4` 走 `tmpfile`/`mkstemp` 与 `rename`；`cpio` 经 `busybox sh` 管道走 `pipe2` 与 `newc` 归档读写；`dc` 走
   `libc` 数学与 `-e` 表达式；`busybox` 走 applet 分发、`wc`/`sh` 与 `libresolv` 初始化；
   `strace` 走 `-V` 启动路径（实跑 `ptrace` 作为非判据观测项登记）；`units` 走
   `libreadline`/`libtinfo` 初始化与定义文件解析。逐程序实跑后若 `enosys` 非 0，按 §2 判据修
@@ -210,9 +210,9 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
      `VIM - Vi IMproved 9.2`。
 3. **Boot B · 归档/计算/系统/调试/压缩（每程序至少一条正向命令；除注明外每条须退出码 0、
    `enosys=0`、`efault=0`、`handled ≥ 10`）**：
-   - `cpio`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dash -c 'cd /mnt/ram; echo lines.txt |
+   - `cpio`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; echo lines.txt |
      /mnt/ram/cpio -o -H newc > /mnt/ram/x.cpio'` → 退出码 0、输出含 `1 block`；随后
-     `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dash -c 'cd /mnt/ram; /mnt/ram/cpio -it <
+     `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; /mnt/ram/cpio -it <
      /mnt/ram/x.cpio'` → 输出含 `lines.txt`。
    - `dc`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dc -e '6 7 * p'` → 输出 `42`；
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dc -e '2 k 10 4 / p'` → 输出 `2.50`。
