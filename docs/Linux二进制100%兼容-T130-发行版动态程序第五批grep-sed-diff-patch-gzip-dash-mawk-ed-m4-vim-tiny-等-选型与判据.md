@@ -92,15 +92,19 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
 
   合计 **12 627 128 B**（17 个应用 + 14 个库 = 31 个）；签名副本各 +32 B，31 个共 **12 628 120 B**。
 - **boot 分组与容量预算（12 MB 卷沿用 T123，不改板级几何）**：
-  - **Boot A（文本/编辑器/Shell/构建）**：应用 10 个 `grep`/`sed`/`diff`/`patch`/`gzip`/
-    `dash`/`mawk`/`ed`/`m4`/`vim.tiny`（3 810 416 B）+ 库 8 个 `ld`/`libc`/`libm`/`libtinfo`/
-    `libselinux`/`libpcre2-8`/`libacl`/`libncursesw`（4 492 832 B）= 8 303 248 B，签名副本
-    18 个共 **8 303 824 B ≈ 7.92 MiB**。
-  - **Boot B（归档/计算/系统/调试/压缩）**：应用 7 个 `cpio`/`dc`/`busybox`/`strace`/`lz4`/
-    `pigz`/`units`（3 368 424 B）+ 库 10 个 `ld`/`libc`/`libm`/`libtinfo`/`libreadline`/`libz`/
-    `libzopfli`/`liblz4`/`libxxhash`/`libresolv`（4 073 792 B）= 7 442 216 B，签名副本 17 个共
-    **7 442 760 B ≈ 7.10 MiB**；另加 `units` 定义文件 `definitions.units`（379 649 B，来自
-    `units_2.27-1` 的 `/usr/share/units/definitions.units`）与夹具后约 7.46 MiB。
+  - **Boot A（文本/Shell/构建）**：应用 9 个 `grep`/`sed`/`diff`/`patch`/`gzip`/`dash`/
+    `mawk`/`m4`/`vim.tiny`（3 742 576 B）+ 库 8 个 `ld`/`libc`/`libm`/`libtinfo`/
+    `libselinux`/`libpcre2-8`/`libacl`/`libncursesw`（4 492 832 B）= 8 235 408 B，签名副本
+    17 个共 **8 235 952 B ≈ 7.85 MiB**。
+  - **Boot B（编辑器/归档/计算/系统/调试/压缩）**：应用 8 个 `ed`/`cpio`/`dc`/`busybox`/
+    `strace`/`lz4`/`pigz`/`units`（3 436 264 B）+ 库 10 个 `ld`/`libc`/`libm`/`libtinfo`/
+    `libreadline`/`libz`/`libzopfli`/`liblz4`/`libxxhash`/`libresolv`（4 073 792 B）=
+    7 510 056 B，签名副本 18 个共 **7 510 632 B ≈ 7.16 MiB**；另加 `units` 定义文件
+    `definitions.units`（379 649 B，来自 `units_2.27-1` 的 `/usr/share/units/definitions.units`）
+    与夹具后约 7.53 MiB。
+  - （勘误：`ed` 的判据要用 `<` 重定向，ushell 的 `exec` 不解析重定向、Boot A 又没有可代转的
+    shell，故 `ed` 与 `ed.script` 移到 Boot B，经 `busybox sh -c` 执行；Boot A 去掉 `ed` 与
+    `ed.script`，判据数值不变。）
   - 两个 boot 分别上传、分别 re-format 卷（`blk ram0` 每次启动重建）。
 - **动态档几何（沿用 T123/T129，只在构建参数覆盖，不改板级默认）**：`WIN_VA=0x120000000`、
   `ARKRTOS_QEMU_APP_SIZE=0xC00000u`、`ARKRTOS_ELF_INTERP_BASE = (窗口基址 + 0x00280000u)`、
@@ -113,7 +117,11 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
   解压为 `ark la64 vfs ok`）；新增 `pat.diff`（76 B，`lines.txt` 的 `apple`→`apricot` 统一
   补丁）、`m4in.m4`（18 B，`define(`x', `7')x`）、`ed.script`（38 B，`2s/apple/apricot/` +
   `w /mnt/ram/ed.out` + `q`）、`t_gz.txt`（8 B，`gzip-ok`）、`t_lz.txt`（7 B，`lz4-ok`）、
-  `t_pg.txt`（8 B，`pigz-ok`）；`definitions.units`（379 649 B）随 Boot B 上传。
+  `t_pg.txt`（8 B，`pigz-ok`）；`cpiolist`（11 B，`lines.txt` + 换行）；`passwd`（31 B，
+  `root:x:0:0:root:/root:/bin/sh` + 换行）；`definitions.units`（379 649 B）随 Boot B 上传。
+  另：真实 Debian rootfs 必有 `/etc/passwd`，而 `dc` 启动即 `getpwuid(getuid())` 并无条件解引用
+  返回值（VFS 根无 `/etc/passwd` 时回 NULL → 访问 0x20 崩溃）；Boot B 上传后先用 ushell
+  `cp /mnt/ram/passwd /etc/passwd` 把夹具放进 VFS 根 ramfs 的 `/etc`（只补环境，不改判据数值）。
 - **为什么这些程序能暴露新缺口**：`grep` 走 `openat`/`read`/`mmap` 与 `libpcre2-8` 正则；
   `sed`/`vim.tiny` 经 `libselinux`/`libacl` 走 `lgetxattr`/`acl` 探测与 `libtinfo` 终端探测；
   `diff`/`patch` 走 `openat`/`read`/`write`/`rename`/`stat` 与文件改写；`gzip`/`lz4`/`pigz`
@@ -167,12 +175,13 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
    `ARKRTOS_USE_LINUX_SOCKET=1`、`INTERP_ROOT` 指卷根）：串口含
    `[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、`[FS] format rc=0`、
    `[FS] vfs_init rc=0 mount rc=0`；Boot A 上传后 `ls /mnt/ram` 含 `grep`、`sed`、`diff`、
-   `patch`、`gzip`、`dash`、`mawk`、`ed`、`m4`、`vim.tiny`、`libc.so.6`、`libm.so.6`、
+   `patch`、`gzip`、`dash`、`mawk`、`m4`、`vim.tiny`、`libc.so.6`、`libm.so.6`、
    `libtinfo.so.6`、`libselinux.so.1`、`libpcre2-8.so.0`、`libacl.so.1`、`libncursesw.so.6`、
    `lib64`，`ls /mnt/ram/lib64` 含 `ld-linux-loongarch-lp64d.so.1`；Boot B 上传后
-   `ls /mnt/ram` 含 `cpio`、`dc`、`busybox`、`strace`、`lz4`、`pigz`、`units`、`libc.so.6`、
-   `libm.so.6`、`libtinfo.so.6`、`libreadline.so.8`、`libz.so.1`、`libzopfli.so.1`、
-   `liblz4.so.1`、`libxxhash.so.0`、`libresolv.so.2`、`definitions.units`、`lib64`，
+   `ls /mnt/ram` 含 `ed`、`cpio`、`dc`、`busybox`、`strace`、`lz4`、`pigz`、`units`、
+   `libc.so.6`、`libm.so.6`、`libtinfo.so.6`、`libreadline.so.8`、`libz.so.1`、
+   `libzopfli.so.1`、`liblz4.so.1`、`libxxhash.so.0`、`libresolv.so.2`、`definitions.units`、
+   `ed.script`、`cpiolist`、`passwd`、`lib64`，
    `ls /mnt/ram/lib64` 同上；串口各 boot 全部 `PUT-END` 完成且 `fs put: ok` 计数与上传数一致。
 2. **Boot A · 文本/编辑器/Shell（每程序至少一条正向命令；除注明外每条须退出码 0、
    `enosys=0`、`efault=0`、`handled ≥ 10`）**：
@@ -201,19 +210,19 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
    - `mawk`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/mawk '{print NR, $1}'
      /mnt/ram/lines.txt` → 输出 `1 banana` / `2 apple` / `3 cherry`；`exec
      LD_LIBRARY_PATH=/mnt/ram /mnt/ram/mawk 'BEGIN{print 6*7}'` → 输出 `42`。
-   - `ed`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/ed -s /mnt/ram/lines.txt <
-     /mnt/ram/ed.script` → 退出码 0；随后 `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/grep
-     apricot /mnt/ram/ed.out` → 输出 `apricot`。
    - `m4`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/m4 --version` → 输出含 `m4 (GNU M4)
      1.4.21`；`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/m4 /mnt/ram/m4in.m4` → 输出 `7`。
    - `vim.tiny`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/vim.tiny --version` → 输出含
      `VIM - Vi IMproved 9.2`。
 3. **Boot B · 归档/计算/系统/调试/压缩（每程序至少一条正向命令；除注明外每条须退出码 0、
    `enosys=0`、`efault=0`、`handled ≥ 10`）**：
-   - `cpio`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; echo lines.txt |
-     /mnt/ram/cpio -o -H newc > /mnt/ram/x.cpio'` → 退出码 0、输出含 `1 block`；随后
+   - `cpio`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; /mnt/ram/cpio
+     -o -H newc < /mnt/ram/cpiolist > /mnt/ram/x.cpio'` → 退出码 0、输出含 `1 block`；随后
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; /mnt/ram/cpio -it <
-     /mnt/ram/x.cpio'` → 输出含 `lines.txt`。
+     /mnt/ram/x.cpio'` → 输出含 `lines.txt`。（勘误：`echo lines.txt | cpio` 管道要同时 fork
+     两个子进程，板级 `ARKRTOS_PAGING_APPS_MAX=2` 只给 `busybox sh` 之外留 1 个空间，第二个
+     fork 回 `-EAGAIN`；改用清单文件 `< /mnt/ram/cpiolist` 重定向，仍只 fork 一个 `cpio`，
+     判据数值不变、不改板级几何。）
    - `dc`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dc -e '6 7 * p'` → 输出 `42`；
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dc -e '2 k 10 4 / p'` → 输出 `2.50`。
    - `busybox`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox echo hello-ok` → 输出
@@ -231,6 +240,10 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/pigz -k /mnt/ram/t_pg.txt` → 退出码 0（生成
      `t_pg.txt.gz`）；`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/pigz -dc /mnt/ram/t_pg.txt.gz`
      → 输出 `pigz-ok`。
+   - `ed`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c '/mnt/ram/ed -s
+     /mnt/ram/lines.txt < /mnt/ram/ed.script'` → 退出码 0；随后 `exec LD_LIBRARY_PATH=/mnt/ram
+     /mnt/ram/grep apricot /mnt/ram/ed.out` → 输出 `apricot`。（勘误：见 §1.1，`ed` 移到
+     Boot B 经 `busybox sh` 重定向，判据数值不变。）
    - `units`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/units -f /mnt/ram/definitions.units
      -t '1 mile' 'km'` → 输出 `1.609344`。
 4. **反假绿（通用）**：Boot A 10 个程序、Boot B 7 个程序各一条去掉 `LD_LIBRARY_PATH` 的
