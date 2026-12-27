@@ -1910,6 +1910,8 @@ typedef struct
 #define LX_CLOCK_REALTIME           (0u)
 #define LX_CLOCK_MONOTONIC          (1u)
 #define LX_CLOCK_MONOTONIC_RAW      (4u)
+#define LX_CLOCK_REALTIME_COARSE    (5u)    /* T125：与 REALTIME 同读数，tick=1 ms 即粗粒度 */
+#define LX_CLOCK_MONOTONIC_COARSE   (6u)    /* T125：与 MONOTONIC 同读数，tick=1 ms 即粗粒度 */
 
 /* 计数器下标 */
 #define LX_STAT_HANDLED             (0u)
@@ -18548,14 +18550,18 @@ static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
         return -LX_EFAULT;
     }
 
+    /* T125：coarse 两个号与 fine 时钟同源同读数 —— 本机 tick=1 ms，粗粒度
+     * 就是 1 ms，拿不出比 fine 更粗的分辨率；回 -EINVAL 反而会让 lua5.4 /
+     * libreadline 的启动探测把「有 coarse 时钟」当成内核没有这个接口。 */
     if((clk != LX_CLOCK_REALTIME) && (clk != LX_CLOCK_MONOTONIC) &&
-       (clk != LX_CLOCK_MONOTONIC_RAW))
+       (clk != LX_CLOCK_MONOTONIC_RAW) &&
+       (clk != LX_CLOCK_REALTIME_COARSE) && (clk != LX_CLOCK_MONOTONIC_COARSE))
     {
         return -LX_EINVAL;
     }
 
     ms = arkrtos_kernel_get_time();     /* 内核毫秒计数 */
-    if(clk == LX_CLOCK_REALTIME)
+    if((clk == LX_CLOCK_REALTIME) || (clk == LX_CLOCK_REALTIME_COARSE))
     {
         ms += s_wall_epoch_ms;          /* T123：墙钟 = 开机时长 + 纪元偏移 */
     }
@@ -20949,8 +20955,10 @@ static int32 lx_clock_getres(void *p_ctx, uint8 layout)
     uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long ures = ARKRTOS_SVC_ARG(p_ctx, 1u);
 
+    /* T125：coarse 两个号与 fine 时钟同分辨率（本机 tick=1 ms）。 */
     if((clk != LX_CLOCK_REALTIME) && (clk != LX_CLOCK_MONOTONIC) &&
-       (clk != LX_CLOCK_MONOTONIC_RAW))
+       (clk != LX_CLOCK_MONOTONIC_RAW) &&
+       (clk != LX_CLOCK_REALTIME_COARSE) && (clk != LX_CLOCK_MONOTONIC_COARSE))
     {
         return -LX_EINVAL;
     }
@@ -21224,8 +21232,8 @@ static int32 lx_statx(void *p_ctx)
  * 这一批的共同点是「不需要引入当前目录 / 相对路径解析」，因此可以在既有的
  * 「只有绝对路径」边界之内把语义答对：
  *   - fsync/fdatasync：本层没有页缓存，写是同步落到 VFS 的，所以对真文件
- *     回 0 是**事实**而不是敷衍；管道/socket/控制台没有「落盘」，回 -EINVAL
- *     （Linux 对管道同义）。
+ *     与目录（T125）回 0 是**事实**而不是敷衍；管道/socket/控制台没有「落盘」，
+ *     回 -EINVAL（Linux 对管道同义）。
  *   - prctl：只认真的能兑现的四五个 option（comm、dumpable、no_new_privs），
  *     其余 -EINVAL。PR_SET_PDEATHSIG 不在里面：本内核没有「父死发信号」这条
  *     路径，认下来就是一个永远不生效的承诺。
@@ -21240,9 +21248,13 @@ static int32 lx_statx(void *p_ctx)
 #define LX_RUSAGE_BYTES             (144u)  /* 64 位目标：2×timeval(16)+14×long */
 #define LX_RUSAGE_BYTES32           (72u)   /* 32 位目标：2×timeval(8)+14×long */
 
-/* fd 是否指向一个真实文件（含被 dup 到 0/1/2 的别名）。管道 / socket /
- * 控制台一律不算：它们没有「已经落盘」这件事可以说。 */
-static int32 lx_fd_is_file(int32 fd)
+/* fd 是否指向一个「同步落盘」对象：真实文件或目录（含被 dup 到 0/1/2 的
+ * 别名）。目录 fd 也要认：sqlite3 的 unixSync 会对目录 fd 调 fsync /
+ * fdatasync，Linux 在 ext4 等磁盘文件系统上对目录同步成功回 0（只有
+ * tmpfs/ramfs 这类没有写回的才 -EINVAL）；本内核卷是同步写的小文件系统，
+ * 回 0 是事实（T125）。管道 / socket / 控制台一律不算：它们没有「已经落盘」
+ * 这件事可以说。 */
+static int32 lx_fd_is_syncable(int32 fd)
 {
     int32 idx;
 
@@ -21259,7 +21271,8 @@ static int32 lx_fd_is_file(int32 fd)
     {
         return 0;
     }
-    return (s_fd[idx].kind == (uint8)LX_FD_FILE) ? 1 : 0;
+    return ((s_fd[idx].kind == (uint8)LX_FD_FILE) ||
+            (s_fd[idx].kind == (uint8)LX_FD_DIR)) ? 1 : 0;
 }
 
 static int32 lx_fd_exists(int32 fd)
@@ -21272,7 +21285,8 @@ static int32 lx_fd_exists(int32 fd)
 }
 
 /* fsync(82) / fdatasync(83)：同一份实现 —— 本层没有区分「元数据」与「数据」
- * 落盘的层次，两者都只能是「假设 VFS 已经写完」。 */
+ * 落盘的层次，两者都只能是「假设 VFS 已经写完」。同步对象含目录 fd（T125：
+ * sqlite3 的 unixSync 对目录 fd 调 fdatasync，Linux 磁盘文件系统回 0）。 */
 static int32 lx_fsync(void *p_ctx)
 {
     int32 fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -21281,7 +21295,7 @@ static int32 lx_fsync(void *p_ctx)
     {
         return -LX_EBADF;
     }
-    if(lx_fd_is_file(fd) != 0)
+    if(lx_fd_is_syncable(fd) != 0)
     {
         return 0;                   /* 同步写，没有待刷的缓存 */
     }

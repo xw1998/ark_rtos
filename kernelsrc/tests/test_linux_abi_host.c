@@ -85298,6 +85298,127 @@ static void t_t124(t_ctx *c)
     g_vfs_rc = 0;
 }
 
+/* ============================================================ T125
+ * T123 §4.3/§4.5 登记的非判据观测项收口：
+ *   ① 目录 fd 的 fsync/fdatasync 回 0（sqlite3 unixSync 路径）；
+ *   ② CLOCK_REALTIME_COARSE(5)/CLOCK_MONOTONIC_COARSE(6) 与 fine 同读数；
+ *   ③ TCGETS2(0x802c542a)/TIOCGPGRP(0x540f) 对非 tty 控制台 -ENOTTY
+ *     （Linux 一致，不伪造 termios）；④ 已关 fd 的 fcntl(F_GETFD) -EBADF
+ *     （Linux 一致）。⑤ AF_UNIX connect 不存在路径 -ENOENT 由 T84 既有断言覆盖。
+ */
+static void t_t125(t_ctx *c)
+{
+    int32  dfd;
+    int32  fd;
+    uint32 fds[2];
+    long long s0;
+    long long n0;
+
+    /* ---- ① 目录 fd：fsync/fdatasync 回 0 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    u_put_str(T_PATH_OFF, "/dir125");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    dfd = (int32)c->ret;
+    ck(dfd >= 3, "T125: 打开目录拿到 LX_FD_DIR 句柄");
+    (void)call(c, T_NR_FSYNC, (unsigned long)dfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T125: fsync(目录 fd) 回 0（Linux ext4 对目录同义）");
+    (void)call(c, T_NR_FDATASYNC, (unsigned long)dfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T125: fdatasync(目录 fd) 回 0（sqlite3 unixSync 路径）");
+
+    /* 反假绿：管道 / 控制台 / 坏 fd 的判据不回归 */
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T125: 建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_FSYNC, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T125: fsync 管道读端仍 -EINVAL（Linux 对管道同义）");
+    (void)call(c, T_NR_FDATASYNC, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T125: fdatasync 管道写端仍 -EINVAL");
+    (void)call(c, T_NR_FSYNC, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T125: fsync 控制台仍 -EINVAL");
+    (void)call(c, T_NR_FSYNC, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T125: fsync 坏 fd 仍 -EBADF");
+
+    /* ---- ② coarse clockid(5/6)：与 fine 时钟同读数（tick=1 ms） ---- */
+    fresh(c);
+    g_ms = 2500123u;
+    (void)call(c, T_NR_CLOCK_GETTIME, (unsigned long)T_CLOCK_MONOTONIC,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: CLOCK_MONOTONIC 基线成功");
+    s0 = t_lnat_get(T_DATA_OFF);
+    n0 = t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG);
+    ck_u((unsigned long)s0, 2500u, "T125: 基线秒 = 毫秒/1000");
+    ck_u((unsigned long)n0, 123000000u, "T125: 基线纳秒 = 余数 × 1e6");
+    (void)call(c, T_NR_CLOCK_GETTIME, 6UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: CLOCK_MONOTONIC_COARSE(6) 成功");
+    ck(t_lnat_get(T_DATA_OFF) == s0 &&
+       t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG) == n0,
+       "T125: MONOTONIC_COARSE 与 MONOTONIC 同读数（tick=1 ms）");
+
+    (void)call(c, T_NR_CLOCK_GETTIME, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: CLOCK_REALTIME 基线成功");
+    s0 = t_lnat_get(T_DATA_OFF);
+    n0 = t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG);
+    (void)call(c, T_NR_CLOCK_GETTIME, 5UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: CLOCK_REALTIME_COARSE(5) 成功");
+    ck(t_lnat_get(T_DATA_OFF) == s0 &&
+       t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG) == n0,
+       "T125: REALTIME_COARSE 与 REALTIME 同读数");
+
+    (void)call(c, T_NR_CLOCK_GETTIME64, 5UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: clock_gettime64(5) 成功");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 0u) ==
+       (unsigned long long)(2500123u / 1000u),
+       "T125: clock_gettime64 coarse sec = 毫秒/1000（8 字节落点）");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 8u) == 123000000ull,
+       "T125: clock_gettime64 coarse nsec = 余数 × 1e6");
+    (void)call(c, T_NR_CLOCK_GETTIME64, 6UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: clock_gettime64(6) 成功");
+
+    (void)call(c, T_NR_CLOCK_GETRES, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T125: getres(REALTIME_COARSE) 空指针 = 只问「有没有」");
+    (void)call(c, T_NR_CLOCK_GETRES, 5UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: clock_getres(REALTIME_COARSE) 成功");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG), 1000000u,
+         "T125: getres REALTIME_COARSE 纳秒 = 1 ms（tick）");
+    (void)call(c, T_NR_CLOCK_GETRES, 6UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: clock_getres(MONOTONIC_COARSE) 成功");
+    ck_u((unsigned long)t_lnat_get(T_DATA_OFF + (uint32)T_LXLONG), 1000000u,
+         "T125: getres MONOTONIC_COARSE 纳秒 = 1 ms");
+    (void)call(c, T_NR_CLOCK_GETRES64, 5UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T125: clock_getres64(5) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 1000000u,
+         "T125: getres64 coarse 纳秒按 8 字节铺");
+
+    /* ---- ③ TCGETS2 / TIOCGPGRP 对非 tty 控制台 -ENOTTY ---- */
+    fresh(c);
+    (void)call(c, T_NR_IOCTL, 0UL, (unsigned long)0x802c542au,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOTTY, "T125: ioctl TCGETS2(0x802c542a) 回 -ENOTTY");
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)0x540fu,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOTTY, "T125: ioctl TIOCGPGRP(0x540f) 回 -ENOTTY");
+
+    /* ---- ④ 已关 fd 的 fcntl(F_GETFD) 回 -EBADF（Linux 一致） ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    ck(fd >= 3, "T125: 打开 /a.txt 拿到 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T125: 关掉该 fd");
+    (void)fcntl_call(c, (unsigned long)fd, T_F_GETFD, 0UL);
+    ck_ret(c, -T_EBADF, "T125: 已关 fd 的 fcntl(F_GETFD) 回 -EBADF（T123 观测）");
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -85479,6 +85600,7 @@ int main(void)
     t_t116(&c);
     t_t117(&c);
     t_t124(&c);
+    t_t125(&c);
     t_t106(&c);
     t_t106_cov(&c);
     t_t107(&c);
