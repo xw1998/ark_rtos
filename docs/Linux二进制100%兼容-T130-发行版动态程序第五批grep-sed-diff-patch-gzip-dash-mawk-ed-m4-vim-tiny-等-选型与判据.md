@@ -117,7 +117,7 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
   解压为 `ark la64 vfs ok`）；新增 `pat.diff`（76 B，`lines.txt` 的 `apple`→`apricot` 统一
   补丁）、`m4in.m4`（18 B，`define(`x', `7')x`）、`ed.script`（38 B，`2s/apple/apricot/` +
   `w /mnt/ram/ed.out` + `q`）、`t_gz.txt`（8 B，`gzip-ok`）、`t_lz.txt`（7 B，`lz4-ok`）、
-  `t_pg.txt`（8 B，`pigz-ok`）；`cpiolist`（11 B，`lines.txt` + 换行）；`passwd`（31 B，
+  `t_pg.txt`（8 B，`pigz-ok`）；`cpiolist`（10 B，`lines.txt` + 换行）；`passwd`（30 B，
   `root:x:0:0:root:/root:/bin/sh` + 换行）；`definitions.units`（379 649 B）随 Boot B 上传。
   另：真实 Debian rootfs 必有 `/etc/passwd`，而 `dc` 启动即 `getpwuid(getuid())` 并无条件解引用
   返回值（VFS 根无 `/etc/passwd` 时回 NULL → 访问 0x20 崩溃）；Boot B 上传后先用 ushell
