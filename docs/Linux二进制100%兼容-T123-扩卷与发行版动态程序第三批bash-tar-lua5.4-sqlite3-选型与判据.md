@@ -352,14 +352,14 @@ littlefs 卷从 4 MB 扩到 **12 MB**、内核 RAM 从 8 MB 扩到 **16 MB**（�
     set_tid_address set_robust_list rseq prlimit64 getrandom ioctl×3 rt_sigaction×3 (+39)`。
 - **负返回（正常探测失败，不是缺口）**：1 bash --version `faccessat -2`、`openat -2`、`ioctl(0x802c542a) -25 ×2`；
   2 bash t.sh `statx -2`、`openat -2 ×2`、`ioctl(0x540f) -25 ×2`、`ioctl(0x802c542a) -25 ×2`、
-  `fcntl fd=7 cmd=1 -9`（`F_GETLK`）；3 bash t7.sh 多一条 `connect -2`（AF_UNIX 探测）与 `fcntl -9`；
+  `fcntl fd=7 cmd=1 -9`（`F_GETFD`，T125 订正标签：原误标 `F_GETLK`）；3 bash t7.sh 多一条 `connect -2`（AF_UNIX 探测）与 `fcntl -9`；
   4 tar -cf `connect -2 ×3`、`statx -2 ×2`、`openat -2 ×3`；5 tar -tf `faccessat -2 ×3`、`ioctl -25 ×1`；
   6 tar -xOf `faccessat -2 ×3`；7/8 lua5.4 `faccessat -2`、`clock_gettime(5) -22`（`CLOCK_REALTIME_COARSE`）、
   `ioctl -25`；9 sqlite3 建表 `statx -2`、`nr 83 (fdatasync) -22 ×2`（fd=5）、`ioctl -25`；10 sqlite3 查询
   `statx -2`、`openat -2`、`ioctl -25`；4 条反假绿都是 `openat -2 ×5` + `statx -2 ×4`。
 - **四处如实登记（不在本批判据内，不改实现）**：① `fdatasync`（nr 83）回 `-EINVAL`（`sqlite3` 写库路径，
   容错继续）；② `clock_gettime(CLOCK_REALTIME_COARSE=5)` 回 `-EINVAL`（`lua5.4`/`libreadline` 探测，容错继续）；
-  ③ `ioctl(0x540f TIOCGWINSZ / 0x802c542a TCGETS) -ENOTTY` 与 `fcntl(fd, F_GETLK=1) -EBADF`、`connect` AF_UNIX
+  ③ `ioctl(0x540f TIOCGPGRP / 0x802c542a TCGETS2) -ENOTTY` 与 `fcntl(fd, F_GETFD=1) -EBADF`（T125 订正标签：原误标 `TIOCGWINSZ`/`TCGETS`/`F_GETLK`）、`connect` AF_UNIX
   `-ENOENT`（终端/锁/套接字探测）；④ `sqlite3` 打印 `-- warning: cannot find home directory; cannot read
   ~/.sqliterc`（本内核没有 `$HOME` 目录，容错继续）。
 - **过程读数**：Boot A 一次串口会话即通过，无重跑；12 MB 卷上上传约 9.4 MB 逐块 `fs put` 约 6–7 分钟
@@ -458,7 +458,7 @@ littlefs 卷从 4 MB 扩到 **12 MB**、内核 RAM 从 8 MB 扩到 **16 MB**（�
 - **未达成项 / 边界**：① 只 QEMU L2 证据，不声称真机；② `arkrtos_net_call` 的请求块仍是 32 位字
   （`ARKRTOS_USE_WIDE_SVC_ARGS=0`），AF_INET 收发 / 地址类子命令的用户指针 > 4 GB 会被截断（本层自己的
   `copy_from_user` 路径是 64 位），已登记 `docs/已知限制.md` 的 LA64 32 位地址模型行；③ 非判据观测
-  （`fdatasync -EINVAL`、`CLOCK_REALTIME_COARSE -EINVAL`、`ioctl -ENOTTY`、`fcntl F_GETLK -EBADF`、
+  （`fdatasync -EINVAL`、`CLOCK_REALTIME_COARSE -EINVAL`、`ioctl -ENOTTY`、`fcntl F_GETFD -EBADF`、
   AF_UNIX `connect -ENOENT`、sqlite3 的 home 警告）只登记不改实现；④ 墙钟口径改为「开机时长 + 纪元偏移
   （初值 0）」，不是真实时间，`settimeofday`/`clock_settime` 仍 `-EPERM`；⑤ 全量 `ci_gate` 已于 `377d2c2` 干净树复跑：**142 passed / 1 failed / 0 skipped**（唯一红 `smp-sym`
   为 8 路并发 flake，同 HEAD 单跑 22 s 通过、同 HEAD 只重测该项并合并其余
