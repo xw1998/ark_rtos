@@ -56,4 +56,100 @@
 - 读数（临时目录，不提交）：HEAD 只读副本动态档构建（`EXIT`、warning 条数、镜像大小）、样本 sha256 核对表、Boot A 逐命令读数表（输出/退出码/`[lxstat]` 计数与直方图/负返回环）、HEAD 镜像与对照镜像的负返回环前后对照表、文档检查结论。
 - 回填：本判据 §4（构建、样本核对、Boot A 读数、生效观测 A/B 前后对照、对照 boot 读数、不变面与提交链）；`docs/已知限制.md`/`.en.md`；`docs/欠账盘点.md`（§八）；`docs/Linux二进制100%兼容-口径与路线图.md` 1 行；T125 文档 §4.6 回指一行。
 
-## 4. 验证读数（待回填）
+## 4. 验证读数（2026-12-27 回填，不改 §2 判据数值）
+
+### 4.1 构建（§2.1，HEAD 只读副本与对照副本）
+
+- **HEAD 只读副本**（`git archive HEAD`，HEAD = 冻结提交 `39e77b4`）：`make -f example/qemu_loongarch64/Makefile -j8 WIN_VA=0x120000000` + §1.1 的 7 个 `-D` 与探针头 `-include`（探针头放临时目录、新文件名），`EXIT=0`、构建日志 `warning:` **0 条**、镜像 `ark_qemu_la64.elf` **5 812 456 B**。
+- **对照副本**（同 HEAD，仅回退 T125 两处实现：`lx_clock_gettime`/`lx_clock_getres` 白名单去掉 5/6、`lx_fd_is_syncable` 只认 `LX_FD_FILE`，`kernelsrc/src/arkrtos_linux_abi.c` 三处，diff 核实过）：同一构建命令，`EXIT=0`、0 warning、镜像 **5 811 824 B**（比 HEAD 小 632 B）。
+- **几何自证**（两镜像各自短 boot）：均含 `[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、`[FS] format rc=0`、`[FS] vfs_init rc=0`、`[FS] PASS` ✅。
+
+### 4.2 样本核对（§2.2）
+
+- 上传前对 13 个签名副本 + 4 个夹具（`t.sh`/`t7.sh`/`t.lua`/`lines.txt`）逐文件核 sha256，17/17 与 T123 §4.2 表一致（`sha256sum -c` 全部 OK）✅。
+- HEAD 镜像 Boot A 末尾 `ls /mnt/ram` **36 entries**（含 `bash`、`tar`、`lua5.4`、`sqlite3`、9 个依赖库 `libc.so.6`/`libm.so.6`/`libtinfo.so.6`/`libreadline.so.8`/`libz.so.1`/`libacl.so.1`/`libselinux.so.1`/`libpcre2-8.so.0`/`lib64`（<dir>），另 `x.tar` 10240、`t.db` 8192 与 4 个夹具）；`ls /mnt/ram/lib64` **1 entry** `ld-linux-loongarch-lp64d.so.1 201312` ✅。
+
+### 4.3 HEAD 镜像 Boot A 读数（§2.3–§2.5）
+
+单次 QEMU 会话，命令行与 `--boot 15 --quiet --wait 10`、3 条 `--pre`、17 条 `--put`、14 条 exec + 14 条 `lxstat` + 末尾 2 条 `ls` 均与 T123 Boot A 相同；驱动 `DRIVER-EXIT=0`、`rc=0`，一次通过无重跑。
+
+| # | 命令（`exec LD_LIBRARY_PATH=/mnt/ram …`） | 输出 | 退出码 | `[lxstat]`（handled / other / mprotect） |
+|---|---|---|---|---|
+| 1 | `bash --version` | `GNU bash, version 5.3.15(1)-release (loongarch64-unknown-linux-gnu)` | 0 | 40 / 4 / 6 |
+| 2 | `bash /mnt/ram/t.sh` | `bash-ok` / `42` / `item1` / `item2` / `item3` | 0 | 91 / 13 / 6 |
+| 3 | `bash /mnt/ram/t7.sh` | 无输出 | 7 | 84 / 12 / 6 |
+| 4 | `tar -cf /mnt/ram/x.tar -C /mnt/ram lines.txt` | 无输出（生成 `x.tar` 10240 B） | 0 | 89 / 12 / 10 |
+| 5 | `tar -tf /mnt/ram/x.tar` | `lines.txt` | 0 | 75 / 4 / 10 |
+| 6 | `tar -xOf /mnt/ram/x.tar lines.txt` | `banana` / `apple` / `cherry` | 0 | 75 / 3 / 10 |
+| 7 | `lua5.4 -v` | `Lua 5.4.9  Copyright (C) 1994-2026 Lua.org, PUC-Rio` | 0 | **62** / **2** / 10 |
+| 8 | `lua5.4 /mnt/ram/t.lua` | `lua-ok\t42` | 0 | **69** / **2** / 10 |
+| 9 | `sqlite3 /mnt/ram/t.db "create table t(a); insert into t values(42); select a from t;"` | `-- warning: cannot find home directory; cannot read ~/.sqliterc` + `42` | 0 | **174** / **25** / 12 |
+| 10 | `sqlite3 /mnt/ram/t.db "select a*2 from t;"` | 同 warning + `84` | 0 | **144** / **21** / 12 |
+| 11 | 无 `LD_LIBRARY_PATH` → `bash --version` | `libtinfo.so.6: cannot open shared object file` | 127 | 3 / 10 / 0 |
+| 12 | 无 `LD_LIBRARY_PATH` → `tar -tf` | `libacl.so.1: cannot open shared object file` | 127 | 3 / 10 / 0 |
+| 13 | 无 `LD_LIBRARY_PATH` → `lua5.4 -v` | `libreadline.so.8: cannot open shared object file` | 127 | 3 / 10 / 0 |
+| 14 | 无 `LD_LIBRARY_PATH` → `sqlite3 … select 1;` | `libm.so.6: cannot open shared object file` | 127 | 3 / 10 / 0 |
+
+- **§2.3 正向输出与反假绿**：10 条正向命令输出与退出码逐条与 T123 §4.3 表一致（含 0/0/7、`lines.txt`、`banana`/`apple`/`cherry`、`Lua 5.4.9`、`lua-ok 42`、`42`/`84`）；10 条正向命令 `[lxstat]` 全部 `enosys=0 efault=0`；4 条去 `LD_LIBRARY_PATH` 全部 127 且首缺库依次 `libtinfo.so.6`/`libacl.so.1`/`libreadline.so.8`/`libm.so.6`，与 T123 相同 ✅。
+- **§2.4 生效观测 A（coarse clockid）**：`lua5.4 -v` 与 `lua5.4 t.lua` 的 `other` 均为 **2**（T123 为 4）；负返回环分别为 `last 2 of 2`：`nr 48 faccessat ret -2` 与 `nr 29 ioctl ret -25 arg 00000001 802c542a`，**环中无 `nr 113 clock_gettime ret -22 arg 00000005`**；直方图仍含 `113:clock_gettime x2` ✅（调用仍发生、不再失败）。
+- **§2.5 生效观测 B（目录 fd fsync/fdatasync）**：`sqlite3` 建表命令 `other=25`（< 28），负返回环 `last 8 of 25` 为 7 条 `nr 291 ? ret -2 arg ffffff9c …` + 末条 `nr 29 ioctl ret -25 arg 00000001 802c542a 20bf9c98`，**环中无 `nr 83 ? ret -22 arg 00000005`**；直方图与 T123 原始日志逐项相同（`brk×4 faccessat×3 openat×14 read×5 statx×35 mmap×19 munmap×9 mprotect×12 close×12 set_tid_address set_robust_list rseq prlimit64 getrandom ioctl×3 rt_sigaction×3 (+75)`）。`sqlite3` 查询命令 `other=21`（≤ 22），环 `last 8 of 21` 为 6 条 `nr 291 ? ret -2` + 1 条 `nr 56 openat ret -2` + 末条 `nr 29 ioctl ret -25`，**环中无 `nr 83`**；两条 `enosys=0 efault=0` ✅。
+- **说明**：`lxstat` 只记负返回，见 §1.2 第 4 条；「`fdatasync` 回 0」「`clock_gettime(5)` 回 0」是由「不再计入负返回 + `other` 减少 + 调用直方图仍在」推断，与 T125 的 `t_t125` 宿主断言互为证据。
+
+### 4.4 生效观测前后对照（T123 原始日志 vs HEAD 镜像本次 Boot A）
+
+
+| 观测点 | T123 原始日志（2026-12-26，无 T125 改动） | 本次 HEAD（`39e77b4`，T125 已合入） |
+|---|---|---|
+| `lua5.4 -v` handled / other | 60 / 4 | 62 / 2 |
+| `lua5.4 -v` 负返回环 | `last 4 of 4`，含 `nr 113 clock_gettime ret -22 arg 00000005` ×2、`faccessat -2`、`ioctl -25` | `last 2 of 2`，只剩 `faccessat -2`、`ioctl -25`，无 nr 113 -22 |
+| `lua5.4 t.lua` handled / other | 67 / 4 | 69 / 2 |
+| `lua5.4 t.lua` 负返回环 | 同上（含 nr 113 -22 ×2） | `last 2 of 2`，无 nr 113 -22 |
+| lua 直方图 `clock_gettime` | `x2`（两次均 -EINVAL） | `x2`（两次均成功） |
+| `sqlite3` 建表 handled / other | 171 / 28 | 174 / 25 |
+| `sqlite3` 建表 负返回环（8 槽） | 含 `nr 83 ? ret -22 arg 00000005` ×2、`nr 291 ? ret -2` ×5、`nr 29 ioctl -25` ×1 | 无 nr 83 -22；7 条 `nr 291 ? ret -2` + 1 条 `nr 29 ioctl -25` |
+| `sqlite3` 查询 handled / other | 143 / 22 | 144 / 21 |
+| 其余 6 条正向命令 handled | 40 / 91 / 84 / 89 / 75 / 75 | 40 / 91 / 84 / 89 / 75 / 75（逐条相同） |
+| 4 条反假绿 handled / other | 3 / 10 ×4 | 3 / 10 ×4 |
+
+- **总数不变量**：`handled + other`（+ `enosys`/`efault` 均为 0）两条命令组与 T123 完全相同——`lua5.4 -v` 64、`t.lua` 71、`sqlite3` 建表 199、查询 165；`other` 下降量 2 / 2 / 3 / 1 即由 `-EINVAL` 转成功的调用数（lua 2 条 `clock_gettime(5)`；sqlite3 建表 2 条在环内 + 1 条在环外、查询 1 条在环外，均为 `fdatasync(83)`）。
+- **直方图口径**：T123 §4.3 文字摘要把 `sqlite3` 建表的直方图写成「openat×12 statx×40」（与同节 #10 查询的直方图串了）；T123 **原始日志**的建表直方图是 `openat×14 statx×35 … (+75)`，与本次 HEAD 逐项一致。此处以原始日志为准登记，不改 T123 §2 判据数值。
+
+
+### 4.5 对照镜像 Boot A 读数（§2.6，反假绿归因）
+
+对照镜像（只回退 T125 两处实现）跑与 Boot A 完全相同的命令序列，`DRIVER-EXIT=0`、`rc=0`，一次通过。
+
+| # | 命令 | 输出 / 退出码 | 对照 `[lxstat]`（handled / other / mprotect） | 与 T123 原始日志 |
+|---|---|---|---|---|
+| 1 | `bash --version` | 同 T123 / 0 | 40 / 4 / 6 | 一致 |
+| 2 | `bash t.sh` | 同 T123 / 0 | 91 / 13 / 6 | 一致 |
+| 3 | `bash t7.sh` | 无输出 / 7 | 84 / 12 / 6 | 一致 |
+| 4 | `tar -cf` | 同 T123 / 0 | 89 / 12 / 10 | 一致 |
+| 5 | `tar -tf` | `lines.txt` / 0 | 75 / 4 / 10 | 一致 |
+| 6 | `tar -xOf` | `banana`/`apple`/`cherry` / 0 | 75 / 3 / 10 | 一致 |
+| 7 | `lua5.4 -v` | `Lua 5.4.9` / 0 | **60 / 4** / 10 | 一致 |
+| 8 | `lua5.4 t.lua` | `lua-ok 42` / 0 | **67 / 4** / 10 | 一致 |
+| 9 | `sqlite3` 建表 | warning + `42` / 0 | **171 / 28** / 12 | 一致 |
+| 10 | `sqlite3` 查询 | warning + `84` / 0 | **143 / 22** / 12 | 一致 |
+| 11–14 | 无 `LD_LIBRARY_PATH` ×4 | 均 127，首缺库依次 `libtinfo.so.6`/`libacl.so.1`/`libreadline.so.8`/`libm.so.6` | 3 / 10 / 0 | 一致 |
+
+- **重现 T123 形态**：`lua5.4 -v` 负返回环 `last 4 of 4` 含 `nr 113 clock_gettime ret -22 arg 00000005` ×2（另 `faccessat -2`、`ioctl -25`），`lua5.4 t.lua` 同；`sqlite3` 建表 `other=28`、环 `last 8 of 28` 含 `nr 83 ? ret -22 arg 00000005` ×2（另 `nr 291 ? ret -2` ×5、`nr 29 ioctl -25` ×1）；`sqlite3` 查询 `other=22`、环无 `nr 83`。对照镜像 14 条 `[lxstat]` 计数与直方图与 T123 原始日志**逐项完全相同（含 `handled`）**，10 条正向命令输出/退出码、4 条反假绿 127 均同 T123 ✅。
+- **对照镜像 Boot A 末尾** `ls /mnt/ram` 36 entries、`ls /mnt/ram/lib64` 1 项（同 §4.2）✅。
+- **归因结论**：同一 HEAD 代码、同一构建口径、同一命令行、同一样本，仅把 T125 两处实现回退，`clock_gettime(5)` 的 2×2 条与目录 fd `fdatasync(83)` 的 3+1 条 `-EINVAL` 就原样重现；HEAD 与对照镜像的全部差异只在 `lua5.4` 两条与 `sqlite3` 两条的 `handled`/`other`（`handled` 同量上升、`other` 同量下降，总数不变），其余 10 条命令 14 项读数逐项相同 → HEAD 的差异来自 T125 两处改动，不是环境或样本漂移。对照镜像只在临时目录保留，不入库、不提交。
+
+### 4.6 偏离登记（§2 判据 4、5 文字里的 `handled` 口径）
+
+- §2 判据 4、5 写「`handled` 与 `enosys=0 efault=0` 同 T123（60 / 67）」「`handled`/`enosys=0 efault=0` 同 T123（171）」「`handled=143`」。实跑 HEAD 为 **62 / 69 / 174 / 144**，不是 60 / 67 / 171 / 143。
+- **口径原因**：`lxstat` 的 `handled` 是 `LX_STAT_HANDLED`，只在 `lx_finish` 里 rc ≥ 0（成功返回）时自增；`other` 计负返回（rc < 0）条数；`enosys`/`efault` 单独计数（本次全 0）。总调用数 = `handled + other + enosys + efault`。所以 T125 把「原本 `-EINVAL`」的调用改成功，必然使 `other` 下降、`handled` 同量上升，**总数不变**。T123 文档 §4.3 的「handled」列因此是「成功返回数」而非「总调用数」，§2 判据 4、5 的括注把它当成了总数沿用（判据原文不改数值，在此登记）。
+- **核对**：`handled + other` 与 T123 完全相同——`lua5.4 -v` 64、`t.lua` 71、`sqlite3` 建表 199、查询 165；对照镜像（§4.5）的 `handled` 逐条等于 T123（60 / 67 / 171 / 143）也证明 `handled` 是成功返回数。判据 4、5 的核心（`other` 精确 2 / < 28 / ≤ 22，环中无 `clock_gettime(5) -22` 与 `nr 83 -22`，直方图 `clock_gettime x2` 仍在，`enosys=0 efault=0`）**全部达成**；其余 6 条正向命令与 4 条反假绿的 `handled`/`other` 与 T123 逐条相同。
+
+### 4.7 不变面与文档检查（§2.7、§2.8）
+
+- 生产代码与测试零改动：`kernelsrc/`、`example/`、`tools/` 相对 `39e77b4` 无 diff；本次仓库改动仅文档（本判据 §4、`docs/已知限制.md`/`.en.md`、`docs/欠账盘点.md` §八、`docs/Linux二进制100%兼容-口径与路线图.md` 1 行、T125 文档 §4.6 回指一行）；`docs/README.md`/`docs/README.en.md` 索引行在冻结提交已加，核对无缺行。
+- 工作区 214 项历史未跟踪残留原样保留、未入提交；临时目录（只读副本、对照副本、日志、脚本）全保留，新文件一律新命名，未覆盖 T123 日志。
+- 文档检查：`ci_gate.check_encoding_eol()` 与 `ci_gate.check_doc_index()` 通过（见 §4.8 提交链）。
+- 未跑全量 `ci_gate`（未获本轮许可）；未改 `tools/`、门禁、基线、档位。
+
+### 4.8 提交链（§2.9）
+
+- 冻结 `39e77b4`（本判据 + `docs/README.md`/`docs/README.en.md` 索引行）→ 回填（本判据 §4 + `docs/已知限制.md`/`.en.md` 新增 T126 行并更新 T125 行边界 + `docs/欠账盘点.md` §八 `arkrtos_linux_abi` 行 + `docs/Linux二进制100%兼容-口径与路线图.md` 1 行 + T125 文档 §4.6 回指一行）→ `push origin master`；均逐文件 `git add`，未 `git add .`/`-A`。
