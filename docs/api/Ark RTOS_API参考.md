@@ -50,7 +50,7 @@
 - [kernelsrc/include/arkrtos_devid.h](#kernelsrcincludearkrtos_devidh)（9 项）
 - [kernelsrc/include/arkrtos_dt.h](#kernelsrcincludearkrtos_dth)（11 项）
 - [kernelsrc/include/arkrtos_ed25519.h](#kernelsrcincludearkrtos_ed25519h)（1 项）
-- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（17 项）
+- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（18 项）
 - [kernelsrc/include/arkrtos_export.h](#kernelsrcincludearkrtos_exporth)（3 项）
 - [kernelsrc/include/arkrtos_fdt.h](#kernelsrcincludearkrtos_fdth)（22 项）
 - [kernelsrc/include/arkrtos_fdt_console.h](#kernelsrcincludearkrtos_fdt_consoleh)（4 项）
@@ -5268,6 +5268,17 @@ const char *arkrtos_elf_error_name(int32 rc);
 ```
 
 **返回码的短名（只用于打印，不参与判定）**
+
+### `unsigned long arkrtos_elf_image_end(void);`
+
+```c
+unsigned long arkrtos_elf_image_end(void);
+```
+
+**最近一次成功装载后，镜像在用户窗口里的末尾（8 KB 对齐）；0 = 还没装载过**
+静态档 = 主程序 PT_LOAD 末尾；动态档 = 主程序与解释器两者的较大末尾
+（8 KB 对齐与 LA64 映射对粒度、lx_image_end 同口径）。Linux ABI 的动态
+档堆基点从这里往上接（T127：不再写死 INTERP_BASE + INTERP_SIZE）。
 
 ### `void arkrtos_elf_note_task_exit(int32 task_id, int32 code);`
 

@@ -90,7 +90,7 @@
 
 ## 4. 验证读数（回填）
 
-提交链：判据冻结 `e1692af`（本判据 §2 + `docs/README.md`/`docs/README.en.md` 索引行，已推）→ 实现 `ed8198f`（6 files changed 242 insertions 94 deletions，已推）→ 本回填提交（§4 + 已知限制/欠账盘点/路线图）。以下读数均来自冻结判据之后的 `ed8198f` 只读副本与临时目录产物（不提交）。
+提交链：判据冻结 `e1692af`（本判据 §2 + `docs/README.md`/`docs/README.en.md` 索引行，已推）→ 实现 `ed8198f`（6 files changed 242 insertions 94 deletions，已推）→ 本回填提交（§4 + 已知限制/欠账盘点/路线图，`04b5c9e`）→ API 文档重生成（`docs/api/Ark RTOS_API参考.md` 同步新增的 `arkrtos_elf_image_end` 声明，生成器当前输出）。以下读数均来自冻结判据之后的 `ed8198f` 只读副本与临时目录产物（不提交）。
 
 ### 4.1 宏展开数值（判据 1，预处理器实际展开）
 
