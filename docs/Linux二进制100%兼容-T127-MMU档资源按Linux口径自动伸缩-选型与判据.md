@@ -115,7 +115,7 @@
 
 ### 4.3 宿主档读数（判据 3、4）
 
-- 三档 `elf`/`elfup0`/`elfoff`：`ELF-HOST OK 226 checks, 0 failed`、`ELF-HOST OK 218 checks, 0 failed`、`ELF-HOST OFF OK 0 failed`；`test_elf_host.c` 零改动（其独立布局 helper 与 `-D` 显式覆盖仍优先）。
+- 三档 `elf`/`elfup0`/`elfoff`：`ELF-HOST OK 226 checks, 0 failed`、`ELF-HOST OK 218 checks, 0 failed`、`ELF-HOST OFF OK 0 failed`；实现阶段 `test_elf_host.c` 零改动（其独立布局 helper 与 `-D` 显式覆盖仍优先）。全量门禁复跑后为覆盖新导出 `arkrtos_elf_image_end()` 在两档各补 2 条断言（见 §4.7），补后 `ELF-HOST OK 228 checks, 0 failed` / `ELF-HOST OK 220 checks, 0 failed`，`-Wall -Wextra` 零告警。
 - 13 档 `linuxabi*` 全部 `0 failed`：`linuxabi` 14621、`linuxabifork` 17264、`linuxabi64` 14851、`linuxabioff` 0（空档）、`linuxabifutex` 15821、`linuxabifilemap` 15079、`linuxabiselect` 18233、`linuxabisocket` 24045、`linuxabi64sock` 23562、`linuxabisched` 14744、`linuxabiarm` 14739、`linuxabiarmfilemap` 15197、`linuxabisigio` 14846（均 checks，`0 failed`）。
 - 全部 16 档以 `-std=gnu11 -O0 -Wall -Wextra` 逐档编译运行：**0 warning、0 failed**。新增 T127 断言含 `RLIMIT_STACK=262144`、`RLIMIT_DATA=0x1AE000`（4 MB 窗口）、`EXEC_TOP=U_BASE+0x3AE000`、`brk`/`mmap` 收边、`ARGV=65536`。
 - 测试适配（写死旧几何的两处按新布局改为相对 `U_EXEC_TOP`，语义不变）：`t_t6` 的 mremap 跨窗起止改到 `U_EXEC_TOP-0x1000` 并跨窗尾；`t_t82_body` 判据 8f 的 MAP_FIXED 钉页改到 `U_EXEC_TOP-0x1000`、堆外判据改到 `U_EXEC_TOP`。改动前这两条按旧堆顶 `base+0x1E0000` 写死，T127 后首跑 `FAIL mremap ... got -22 want -14` 与 `T82 判据8f ... got -22 want 0x23df000`，改断言后 16 档全过。
@@ -148,5 +148,16 @@ lxstat: handled=168 enosys=0 efault=0 other=16 mprotect=6
 ### 4.6 残留边界与结论
 
 - 板级几何（窗口 4 MB 默认、帧池、空间数）仍编译期；自适应只作用于窗口内切分与装载期实测（`interp_lo`、堆基点）。`ET_EXEC` 解释器在主程序 hi > `INTERP_BASE` 时仍返回 `ERR_INTERP`（真发行版 ld.so 与 musl libc 为 `ET_DYN`）；`MAX_ARGS/MAX_ENVS` 等接口上限本批不动。
-- 未跑全量 `ci_gate`/覆盖率并集（未获许可）；只跑受影响宿主档 + QEMU 动态档 Boot A/最小 boot + 静态默认档短 boot + `dynlink_gate` 静态 4 项 + `genboard --check`。以上全部通过（偏离均在上文登记）。
+- 实现阶段未跑全量 `ci_gate`/覆盖率并集（未获许可）；先跑受影响宿主档 + QEMU 动态档 Boot A/最小 boot + 静态默认档短 boot + `dynlink_gate` 静态 4 项 + `genboard --check`，全部通过（偏离均在上文登记）。用户许可全量后复跑读数与覆盖率补测见 §4.7。
+
+### 4.7 全量门禁复跑与覆盖率补测（2026-12-27，用户「全量跑一下」许可后）
+
+- 口径：HEAD `04b5c9e` + 本项测试断言改动前的工作树；进程树外由 WMI `Win32_Process.Create` 拉起 Git Bash（树内 64 位 gcc `0xC0000135` 为既有环境限制，不属回归），`source /d/Aitools/env.sh`，`PATH` 前置便携 Git `mingw64/bin` 与 `ucrt64/bin`，`PYTHONUTF8=1`，`TMP/TEMP/TMPDIR=D:\Aitools\tmp\gate_tmp`，直接调 `python`（不套 `env -u` 以免丢 `TMP`）。`tools/ci_gate.py` 全部 140 项检查经可断点续跑的包装脚本（每项独立 spawn 子进程、共用 `build/` 的检查走同一条互斥泳道、逐项结果落盘）以 `--jobs 8 --timeout 2400` 跑完，墙钟约 22.4 min。
+- 首轮读数：**138 passed / 2 failed / 0 skipped（local profile）**：
+  - `coverage-host` FAIL：`arkrtos_elf` 并集 97.57%（562/576）< 基线 97.91%。逐行定位：T127 新增的导出函数 `arkrtos_elf_image_end()` 的两行（`3365` 函数头 / `3367` `return s_elf_image_end;`）在 `elf`/`elfup0` 两档无人调用（动态档路径宿主不编入，`linux_abi.c` 的动态档堆基点调用落不到），未覆盖行 12→14、分母 572→576；其余 12 行与 T104 终态清单逐行一致。基线不降、不改判据：在 `kernelsrc/tests/test_elf_host.c` 补 2 条断言（`test_initial_reads`：还没成功装载过时 `image_end == 0`；`test_load_and_stack`：静态档 `image_end` = 主程序 PT_LOAD 末尾 `(win_base + 0x1000 + 24 + 0x1FFF) & ~0x1FFF`，即 8 KB 向上对齐）。
+  - `imx6ul-linux` FAIL：`QEMU-A7-LINUX-GATE FAIL (reading)`（串口输出行交错断行，如 `0\n[W] clobber round=8`），与 T127 前的 2026-12-20 全量门禁（140 passed / 3 failed 中的同名项）同一现象；T127 只改 `qemu_loongarch64` 板级头与 `arkrtos_elf`/`arkrtos_linux_abi` 的 MMU 动态/ELF 档，不涉及该板；补测后单独复跑（61.0 s）仍复现同形态，属既有非本批回归；不改其判据、不声称通过。
+- 补测后复跑两非通过项：`coverage-host` → **PASS**（213.2 s）；`linuxabi` 并集 99.49%（基线 97.60%）不变；`imx6ul-linux` 仍 FAIL（同上）。
+- 覆盖率补测读数（`elf`/`elfup0` 两档，`-Wall -Wextra` 零告警）：`ELF-HOST OK 228 checks, 0 failed`、`ELF-HOST OK 220 checks, 0 failed`；`arkrtos_elf` 并集 **97.9167%（564/576）≥ 基线 97.91%**，未覆盖行回到既有 12 行（593/656/992/997/1048/1071/1398/1601/1626/1979/2620/3475），T127 新增可执行行 0 行未覆盖。
+- 其余 138 项全绿，含 `api-doc`（本轮已由生成器重生成并提交，stale 已消）、`warn-clean`（191.6 s）、`fork`（374.7 s）、`ldrv`（116.3 s）、`linux-abi-host`（60.4 s）、`linux-abi`、`la64-build`、`elf`、`arkvm`（93.0 s）、`crypto`、`net-virtio`、`dynlink`、`realbin`、`musl-dyn`（141.5 s）、`icount-stack`（93.7 s）、`cpp`、`la32-mcu`、`mps2-m4`、`imx6ul-kernel`（184.7 s）、`bus-line`、`doc-index`、`format`、`encoding` 等。
+- 汇总（含补测）：**139 passed / 1 failed（仅既有 `imx6ul-linux`）/ 0 skipped**。
 

@@ -632,6 +632,7 @@ static void test_initial_reads(void)
     ck_rc(arkrtos_elf_running_in(0), 0, "上电后空间 0 是空的");
     ck_rc(arkrtos_elf_running_in(1), 0, "台账长度之外的空间恒为 0");
     ck_rc(arkrtos_elf_space_count(), 1, "不分页档只有 1 个空间");
+    ck_u(arkrtos_elf_image_end(), 0ul, "还没成功装载过时 image_end 是 0");
     ck_rc(arkrtos_elf_info(&info), ARKRTOS_ELF_ERR_PARAM,
           "没有成功装载时 info 明确报错");
     ck_rc(arkrtos_elf_info_space(0u, &info), ARKRTOS_ELF_ERR_PARAM,
@@ -1003,6 +1004,12 @@ static void test_load_and_stack(void)
     ck_u(info.stack_size, (unsigned long)ARKRTOS_ELF_STACK_SIZE,
          "分给任务的栈是 ARKRTOS_ELF_STACK_SIZE");
     ck(info.task > 0, "info.task 是注册出来的任务号");
+
+    /* T127：静态档镜像末尾 = 主程序 PT_LOAD 末尾（vaddr+memsz）8 KB 向上对齐；
+     * Linux ABI 的动态档堆基点就从这里往上接。 */
+    ck_u(arkrtos_elf_image_end(),
+         (win_base() + 0x1000ul + 24ul + 0x1FFFul) & ~0x1FFFul,
+         "静态档 image_end = 主程序末尾 8 KB 向上对齐");
 
     /* 退出码台账按「谁是组长」认人：同一个活实例上报一个别的任务号，
      * 必须扫过去（同组其它线程退出不带码），既不能记账也不能把读数搅乱。 */
