@@ -246,7 +246,7 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
      Boot B 经 `busybox sh` 重定向，判据数值不变。）
    - `units`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/units -f /mnt/ram/definitions.units
      -t '1 mile' 'km'` → 输出 `1.609344`。
-4. **反假绿（通用）**：Boot A 10 个程序、Boot B 7 个程序各一条去掉 `LD_LIBRARY_PATH` 的
+4. **反假绿（通用）**：Boot A 9 个程序、Boot B 8 个程序各一条去掉 `LD_LIBRARY_PATH` 的
    `exec /mnt/ram/<prog> ...` 必须 `exit code 127`（按实测登记先缺哪个库），不得静默成功、
    不得挂死；不删/放宽既有断言；不新增桩或伪造端口返回；不改 `tools/coverage_gate.py`、
    `tools/coverage_baseline.json`、不改档位集合；临时副本/探针脚本/日志不入主工作区或提交。
