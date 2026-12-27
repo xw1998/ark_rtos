@@ -122,11 +122,6 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
   另：真实 Debian rootfs 必有 `/etc/passwd`，而 `dc` 启动即 `getpwuid(getuid())` 并无条件解引用
   返回值（VFS 根无 `/etc/passwd` 时回 NULL → 访问 0x20 崩溃）；Boot B 上传后先用 ushell
   `cp /mnt/ram/passwd /etc/passwd` 把夹具放进 VFS 根 ramfs 的 `/etc`（只补环境，不改判据数值）。
-  再：GNU `ed` 启动即用 glibc `tmpfile()` 建临时缓冲文件（先试 `/tmp` 上的 `O_TMPFILE`，不支持再
-  回退 `/tmp/ed-XXXXXX`）；VFS 根基线只有 `/etc`/`/mnt`，没有 `/tmp`，首轮 Boot B 实跑 `ed`
-  `openat("/tmp", O_TMPFILE…)` 回 `-EISDIR`、回退建临时文件回 `-ENOENT`，打印
-  `No such file or directory` / `Input/output error` 后 exit 1。故 Boot B 起机后在
-  `cp /mnt/ram/passwd /etc/passwd` 旁再用 ushell `mkdir /tmp` 建该目录（只补环境，判据数值不变）。
 - **为什么这些程序能暴露新缺口**：`grep` 走 `openat`/`read`/`mmap` 与 `libpcre2-8` 正则；
   `sed`/`vim.tiny` 经 `libselinux`/`libacl` 走 `lgetxattr`/`acl` 探测与 `libtinfo` 终端探测；
   `diff`/`patch` 走 `openat`/`read`/`write`/`rename`/`stat` 与文件改写；`gzip`/`lz4`/`pigz`
