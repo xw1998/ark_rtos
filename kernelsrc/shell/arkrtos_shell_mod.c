@@ -124,7 +124,10 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
 
 int cmd_exec(int argc, char *argv[])
 {
-    char *envp[SHELL_EXEC_MAX_ENVS];
+    /* One shell task, one exec at a time: keep the 16-entry envp
+     * table out of the shell task's stack (it sits on top of the
+     * whole ELF loader + VFS chain). */
+    static char *envp[SHELL_EXEC_MAX_ENVS];
     int32 envn = 0;
     int32 i = 1;
 

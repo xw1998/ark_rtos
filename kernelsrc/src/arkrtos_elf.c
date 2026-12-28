@@ -816,7 +816,10 @@ static void elf_reset_space(uint32 space, unsigned long win_base,
 static int32 elf_verify_signature(const char *path)
 {
     uint8  tag[ARKRTOS_SIGN_LEN];
-    uint8  buf[512];
+    /* 128-byte chunks instead of 512: the verifier is inlined into
+     * elf_load, so this buffer is part of the loader frame on the
+     * shell task's 8 KB stack.  Same bytes hashed, more read calls. */
+    uint8  buf[128];
     uint32 size = 0u;
     uint32 body;
     uint32 off = 0u;

@@ -76,6 +76,20 @@ static uint32 s_cap_len[2];
 static int    s_cap_overflow;
 #endif
 
+/* The shell is a singleton: one ark_shell_t, one shell task, and no
+ * entry path re-enters the evaluator (command handlers may print and
+ * block, never call ark_shell_eval_line()).  These scratch arrays used to
+ * be locals (~1.2 KB of frame on each level of the exec chain); they live
+ * in file scope so the shell task's 8 KB stack keeps its margin for the
+ * ELF loader and VFS call chain underneath. */
+static eval_tok_t s_eval_toks[ARK_EVAL_MAX_TOKENS];
+#if ARKRTOS_SHELL_REDIRECT
+static int           s_run_pipes[ARK_EVAL_MAX_TOKENS];
+static unsigned char s_run_skip[ARK_EVAL_MAX_TOKENS];
+#endif
+static char *s_stage_argv[ARK_SHELL_MAX_ARGS];
+static char *s_stage_xargv[ARK_SHELL_MAX_ARGS];
+
 int ark_shell_capture_active(void)
 {
 #if ARKRTOS_SHELL_REDIRECT
@@ -488,8 +502,8 @@ static int glob_can(const char *s, unsigned char quoted)
 static int run_stage(ark_shell_t *shell, eval_tok_t *toks, int a, int b,
                      const unsigned char *skip)
 {
-    char *argv[ARK_SHELL_MAX_ARGS];
-    char *xargv[ARK_SHELL_MAX_ARGS];
+    char **argv = s_stage_argv;
+    char **xargv = s_stage_xargv;
     int   argc = 0;
     int   xargc;
     int   i;
@@ -746,7 +760,7 @@ static int run_command(ark_shell_t *shell, eval_tok_t *toks, int a, int b)
     int i;
 
 #if ARKRTOS_SHELL_REDIRECT
-    int           pipes[ARK_EVAL_MAX_TOKENS];
+    int         *pipes = s_run_pipes;
     int           npipes = 0;
     int           in_idx = -1;
     int           out_idx = -1;
@@ -758,7 +772,7 @@ static int run_command(ark_shell_t *shell, eval_tok_t *toks, int a, int b)
     int           rc = 0;
     uint32        in_len = 0u;
     uint32        prev_len = 0u;
-    unsigned char skip[ARK_EVAL_MAX_TOKENS];
+    unsigned char *skip = s_run_skip;
 
     for (i = 0; i < ARK_EVAL_MAX_TOKENS; i++) {
         skip[i] = 0u;
@@ -876,7 +890,7 @@ static int run_command(ark_shell_t *shell, eval_tok_t *toks, int a, int b)
  * ============================================================ */
 int ark_shell_eval_line(ark_shell_t *shell, char *line)
 {
-    eval_tok_t toks[ARK_EVAL_MAX_TOKENS];
+    eval_tok_t *toks = s_eval_toks;
     int        n;
     int        i;
     int        cmd_start = 0;
