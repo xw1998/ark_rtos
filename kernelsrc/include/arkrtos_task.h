@@ -473,17 +473,26 @@ void   arkrtos_kernel_tick_ticks(uint32 n);
  *         0 表示不可恢复（内核/中断上下文故障），板级层应停机等待调试器。 */
 unsigned long arkrtos_cpu_fault_handler(uint32 fault_type);
 unsigned long arkrtos_hardfault_handler(void);
-#if (ARKRTOS_USE_PAGING_MPROTECT == 1)
+#if (ARKRTOS_USE_PAGING_MPROTECT == 1) || ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_ELF == 1))
 /**
 * @brief 摘掉当前任务并切走，不重启（U-22：mprotect 违规写的处置）
 * @param fault_type 故障类型（只用于记录）
 * @return 可恢复的任务栈指针（非 0 时由板级层 resume_task 完成切换）；0 = 无可切换任务
 * @note 与 arkrtos_cpu_fault_handler 的唯一差别是**不重启**：重启会回到同一条
 *       违规指令上，形成无限重启。fork 出来的子任务被摘掉后，父进程 wait4 照常
-*       收尸（收尾里调了 arkrtos_linux_abi_on_task_exit）。只有
-*       ARKRTOS_USE_PAGING_MPROTECT=1 时才存在这个符号。
+*       收尸（收尾里调了 arkrtos_linux_abi_on_task_exit）。
+*       ARKRTOS_USE_PAGING_MPROTECT=1 或 (PAGING=1 && ELF=1) 时存在这个符号
+*       （后者是 T131：动态 ELF 用户任务故障同样要终止而不是重启）。
 */
 unsigned long arkrtos_cpu_fault_kill(uint32 fault_type);
+/**
+* @brief 同 arkrtos_cpu_fault_kill，但按调用方给的信号号记账（T131）
+* @param fault_type 故障类型（只用于记录）
+* @param sig 信号号（11=SIGSEGV、4=SIGILL、5=SIGTRAP）
+* @note 退出码落成「被信号终止」：exit_code = sig、exit_by_signal = 1，
+*       fork 父进程的 wait4 因此报 WIFSIGNALED(sig)。
+*/
+unsigned long arkrtos_cpu_fault_kill_sig(uint32 fault_type, int32 sig);
 #endif
 
 #ifdef __cplusplus

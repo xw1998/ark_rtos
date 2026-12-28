@@ -7062,9 +7062,40 @@ static void la_fatal_dump(la_frame_word *frame)
 *          帧在这里已经是内核态产物（可能是重建后的新帧），不再回到
 *          出错的那条指令。
 */
-static void la_fault_recover(void)
+static int32 la_fault_sig_from_ecode(uint32 ecode)
 {
-    unsigned long next = arkrtos_cpu_fault_handler(ARKRTOS_FAULT_MEMFAULT);
+    /* Linux 语义（T131）：特权指令 → SIGILL(4)；断点 → SIGTRAP(5)；
+     * 其余（PPI/PIL/PIS/PIF/PME/ADEF/ALE/BCE…）→ SIGSEGV(11)。 */
+    if(ecode == LA_ESTAT_ECODE_IPE)
+    {
+        return 4;
+    }
+    if(ecode == 0xCu)
+    {
+        return 5;
+    }
+    return 11;
+}
+
+static void la_fault_recover(uint32 ecode)
+{
+    unsigned long next;
+    int32 tid = arkrtos_current_task_id;
+
+#if ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_ELF == 1))
+    /* 用户态（ELF 装载）任务：按 Linux 默认动作终止并记信号号，
+     * 不重建栈帧重启（T131：重启会在已重定位的内存上重跑 ld.so 入口）。 */
+    if((tid > 0) && (arkrtos_task_table[tid - 1].is_priv == 0u))
+    {
+        next = arkrtos_cpu_fault_kill_sig(ARKRTOS_FAULT_MEMFAULT,
+                                          la_fault_sig_from_ecode(ecode));
+    }
+    else
+#endif
+    {
+        (void)tid;
+        next = arkrtos_cpu_fault_handler(ARKRTOS_FAULT_MEMFAULT);
+    }
 
     if(next != 0u)
     {
@@ -7147,7 +7178,7 @@ void la_app_fault_c(la_frame_word *frame, uint32 ecode)
         arkrtos_board_puts("\n");
     }
 
-    la_fault_recover();
+    la_fault_recover(ecode);
 }
 
 /* 宽 VA 诊断：puthex 只吃 uint32，地址超过 32 位时补一行全宽读数。

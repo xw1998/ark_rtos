@@ -5427,9 +5427,18 @@ static uint32    s_fail_next;
 static uint32    s_fail_count;
 #endif
 
-/* 堆游标（brk / mmap 共用）。窗口是整块静态映射，所以这里的"分配"只是
- * 在窗口内划出一段不重叠的地址，不建立任何新映射。 */
+/* 堆游标。窗口是整块静态映射，所以这里的"分配"只是在窗口内划出一段
+ * 不重叠的地址，不建立任何新映射。
+ * T131：brk 与 mmap 分开记账（原来共用 s_heap_cur，glibc 的 malloc 先用
+ * brk 长主堆、再 mmap 大块、释放大块时把 brk 缩回并把共用游标写回低地址，
+ * 下一次 mmap 就落进还活着的 brk arena 里 —— 实测 free(): invalid size）。
+ *   s_heap_cur     ：mmap 的分配游标（向上生长）
+ *   s_brk_cur      ：brk 的当前 break（只在 brk 调用时改）
+ *   s_mmap_barrier ：brk 初始化之后最低的一次 mmap 起址（0 = 还没有），
+ *                    brk 往上长过它就按 Linux 的约定返回当前 break */
 static unsigned long s_heap_cur;
+static unsigned long s_brk_cur;
+static unsigned long s_mmap_barrier;
 
 /* ARM EABI 的 `mmap2`(192) 把 offset 以 4 KB 页为单位传（旧 `mmap`(90)
  * 传的是 struct，本层不认）。这个标志只在 MMAP2_PG 那个分支里短暂置位，
@@ -5895,6 +5904,59 @@ static unsigned long lx_align_up(unsigned long v)
     unsigned long mask = 4095u;
 
     return (v + mask) & ~mask;
+}
+
+/* T131：brk / mmap 两个游标的三个动作。
+ *   lx_brk_init  ：第一次 brk 时把 break 落到「此刻 mmap 游标之后」—— ld.so
+ *                  映进来的 libc 等段在 brk 之前，主堆必须排在它们后面；
+ *                  同时把屏障清掉（之前那些 mmap 都在 break 之下，不算数）。
+ *   lx_mmap_start：mmap 的起址 = max(自己的游标, 当前 break)，绝不落进还
+ *                  活着的 brk arena。
+ *   lx_mmap_note ：成功映射之后记屏障（取最小），brk 不许长过它。 */
+static void lx_brk_init(unsigned long base)
+{
+    if(s_brk_cur == 0u)
+    {
+        s_brk_cur = lx_align_up((s_heap_cur == 0u) ? base : s_heap_cur);
+        s_mmap_barrier = 0u;
+    }
+}
+
+static unsigned long lx_mmap_start(unsigned long base)
+{
+    unsigned long s;
+
+    if(s_heap_cur == 0u)
+    {
+        s_heap_cur = base;
+    }
+    s = lx_align_up(s_heap_cur);
+    if(s_brk_cur != 0u)
+    {
+        unsigned long b = lx_align_up(s_brk_cur);
+
+        if(b > s)
+        {
+            s = b;
+        }
+    }
+    return s;
+}
+
+static void lx_mmap_note(unsigned long start)
+{
+    if((s_brk_cur != 0u) &&
+       ((s_mmap_barrier == 0u) || (start < s_mmap_barrier)))
+    {
+        s_mmap_barrier = start;
+    }
+}
+
+/* 堆里已经划出去的最高地址（0 = 还没划过）：sysinfo 的 used 与 T76 的
+ * uffd 范围检查读它。 */
+static unsigned long lx_heap_hi(void)
+{
+    return (s_brk_cur > s_heap_cur) ? s_brk_cur : s_heap_cur;
 }
 
 /* LA64 端口上共享页的物理粒度是 8 KB 一对（见
@@ -21045,9 +21107,9 @@ static int32 lx_sysinfo(void *p_ctx)
     {
         return -LX_EFAULT;
     }
-    if(s_heap_cur != 0u)
+    if(lx_heap_hi() != 0ul)
     {
-        used = (unsigned long long)(s_heap_cur - lx_heap_base());
+        used = (unsigned long long)(lx_heap_hi() - lx_heap_base());
     }
     freeb = (used < total) ? (total - used) : 0ull;
 
@@ -24587,25 +24649,29 @@ static int32 lx_brk(void *p_ctx)
     unsigned long base  = lx_heap_base();
     unsigned long limit = lx_heap_end();
 
-    if(s_heap_cur == 0u)
-    {
-        s_heap_cur = base;
-    }
+    lx_brk_init(base);
 
     if(want == 0u)
     {
-        lx_ret_ptr(p_ctx, s_heap_cur);
+        lx_ret_ptr(p_ctx, s_brk_cur);
         return LX_RET_PTR_DONE;
     }
     if((want < base) || (want > limit))
     {
         /* Linux 的约定：失败时返回当前 break，不返回负值。 */
-        lx_ret_ptr(p_ctx, s_heap_cur);
+        lx_ret_ptr(p_ctx, s_brk_cur);
+        return LX_RET_PTR_DONE;
+    }
+    if((s_mmap_barrier != 0u) && (want > s_mmap_barrier))
+    {
+        /* 长过已经 mmap 出去的那段就是踩别人的内存：不踩，原样返回当前
+         * break（Linux 的 brk 放不下时也是这个回答）。 */
+        lx_ret_ptr(p_ctx, s_brk_cur);
         return LX_RET_PTR_DONE;
     }
 
-    s_heap_cur = want;
-    lx_ret_ptr(p_ctx, s_heap_cur);
+    s_brk_cur = want;
+    lx_ret_ptr(p_ctx, s_brk_cur);
     return LX_RET_PTR_DONE;
 }
 
@@ -24841,10 +24907,6 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
         }
     }
     size = s_fd[idx].size;
-    if(s_heap_cur == 0u)
-    {
-        s_heap_cur = base;
-    }
     if((flags & LX_MAP_FIXED) != 0u)
     {
         unsigned long want = (unsigned long)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -24871,10 +24933,11 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
         {
             s_heap_cur = end;
         }
+        lx_mmap_note(start);
     }
     else
     {
-        start = lx_align_up(s_heap_cur);
+        start = lx_mmap_start(base);
         if(start == 0u)
         {
             return -LX_ENOMEM;
@@ -24890,6 +24953,7 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
             return -LX_ENOMEM;
         }
         s_heap_cur = end;
+        lx_mmap_note(start);
     }
 
     /* 文件内容：EOF 之前按 LX_IO_CHUNK 分块拷进映射区，EOF 之后清零。
@@ -25053,10 +25117,6 @@ static int32 lx_mmap_memfd(void *p_ctx, int32 idx, uint32 len, uint32 prot, uint
             return -LX_ENOMEM;
         }
     }
-    if(s_heap_cur == 0u)
-    {
-        s_heap_cur = base;
-    }
     if((flags & LX_MAP_FIXED) != 0u)
     {
         unsigned long want = (unsigned long)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -25079,10 +25139,11 @@ static int32 lx_mmap_memfd(void *p_ctx, int32 idx, uint32 len, uint32 prot, uint
         {
             s_heap_cur = end;
         }
+        lx_mmap_note(start);
     }
     else
     {
-        start = lx_align_up(s_heap_cur);
+        start = lx_mmap_start(base);
         if(start == 0u)
         {
             return -LX_ENOMEM;
@@ -25098,6 +25159,7 @@ static int32 lx_mmap_memfd(void *p_ctx, int32 idx, uint32 len, uint32 prot, uint
             return -LX_ENOMEM;
         }
         s_heap_cur = end;
+        lx_mmap_note(start);
     }
     /* 先冲共享映射窗口的未收字节：私有快照/共享初始内容看到的是最新对象。 */
     rc = lx_memfd_maps_flush(oi);
@@ -25389,6 +25451,7 @@ static int32 lx_mmap(void *p_ctx)
         {
             s_heap_cur = end;
         }
+        lx_mmap_note(want);
         lx_ret_ptr(p_ctx, want);
         return LX_RET_PTR_DONE;
     }
@@ -25415,12 +25478,7 @@ static int32 lx_mmap(void *p_ctx)
     }
 #endif
 
-    if(s_heap_cur == 0u)
-    {
-        s_heap_cur = base;
-    }
-
-    start = lx_align_up(s_heap_cur);
+    start = lx_mmap_start(base);
     if(start == 0u)
     {
         return -LX_ENOMEM;
@@ -25472,6 +25530,7 @@ static int32 lx_mmap(void *p_ctx)
 #else
     s_heap_cur = end;
 #endif
+    lx_mmap_note(start);
     lx_ret_ptr(p_ctx, start);
     return LX_RET_PTR_DONE;
 }
@@ -34199,11 +34258,7 @@ static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
     }
     else
     {
-        if(s_heap_cur == 0u)
-        {
-            s_heap_cur = base;
-        }
-        start = lx_align_up(s_heap_cur);
+        start = lx_mmap_start(base);
         if((start == 0u) || (start > limit) ||
            (len > (limit - start)) ||
            ((start + (unsigned long)len) < start))
@@ -34240,6 +34295,7 @@ static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
     {
         s_heap_cur = end;
     }
+    lx_mmap_note(start);
     s_secmem[oi].map_va  = start;
     s_secmem[oi].map_len = len;
     lx_ret_ptr(p_ctx, start);
@@ -40679,13 +40735,9 @@ static int32 lx_uring_mmap_ring(void *p_ctx, int32 idx, uint32 len, uint32 off)
     {
         return -LX_EINVAL;
     }
-    if(s_heap_cur == 0u)
-    {
-        s_heap_cur = base;
-    }
     /* start 与 limit 都是 4K 对齐的：len 一旦越过 limit-start 就在这里如实
      * 回 -ENOMEM，后面 end 也就不可能再越过 limit（不再设重复守卫）。 */
-    start = lx_align_up(s_heap_cur);
+    start = lx_mmap_start(base);
     if((start == 0ul) || (start > limit) || (len > (limit - start)))
     {
         return -LX_ENOMEM;
@@ -40737,6 +40789,7 @@ static int32 lx_uring_mmap_ring(void *p_ctx, int32 idx, uint32 len, uint32 off)
         s_uring[oi].sqe_len = len;
     }
     s_heap_cur = end;
+    lx_mmap_note(start);
     lx_ret_ptr(p_ctx, start);
     return LX_RET_PTR_DONE;
 }
@@ -42445,12 +42498,13 @@ static int32 lx_mremap(void *p_ctx)
     {
         return -LX_ENOMEM;      /* 原地扩不了，又不许搬 */
     }
-    start = lx_align_up((s_heap_cur == 0u) ? base : s_heap_cur);
+    start = lx_mmap_start(base);
     if((start == 0ul) || (start > limit) || (new_size > (limit - start)))
     {
         return -LX_ENOMEM;
     }
     s_heap_cur = lx_align_up(start + new_size);
+    lx_mmap_note(start);
     while(done < (uint32)old_size)
     {
         uint32 n = (uint32)old_size - done;
@@ -43294,6 +43348,8 @@ static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
 
     /* 新镜像的 brk/mmap 从窗口内那块堆的起点重新开始；旧游标属于旧镜像。 */
     s_heap_cur = 0ul;
+    s_brk_cur = 0ul;
+    s_mmap_barrier = 0ul;
 #if (ARKRTOS_USE_DYNLOAD != 1)
     s_img_end = 0ul;
     s_img_end_done = 0u;
@@ -45840,8 +45896,8 @@ static int32 lx_uffd_ioctl(int32 idx, uint32 cmd, unsigned long arg)
             {
                 return -LX_EINVAL;
             }
-            if((s_heap_cur == 0u) || (start < (lx_u64)lx_heap_base()) ||
-               ((start + len) > (lx_u64)s_heap_cur))
+            if((lx_heap_hi() == 0ul) || (start < (lx_u64)lx_heap_base()) ||
+               ((start + len) > (lx_u64)lx_heap_hi()))
             {
                 return -LX_EINVAL;
             }
@@ -52457,14 +52513,11 @@ static int32 lx_shmat(void *p_ctx)
         {
             s_heap_cur = va + (unsigned long)len;
         }
+        lx_mmap_note(va);
     }
     else
     {
-        if(s_heap_cur == 0u)
-        {
-            s_heap_cur = base;
-        }
-        va = lx_pair_up(s_heap_cur);
+        va = lx_pair_up(lx_mmap_start(base));
         if(va == 0ul)
         {
             return -LX_ENOMEM;
@@ -52480,6 +52533,7 @@ static int32 lx_shmat(void *p_ctx)
             return -LX_ENOMEM;
         }
         s_heap_cur = va + (unsigned long)len;
+        lx_mmap_note(va);
     }
     s_shm_att[qi][a].used  = 1u;
     s_shm_att[qi][a].space = space;
@@ -55430,13 +55484,15 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = (int32)arkrtos_current_task_id;
 #endif
         break;
-#if (ARKRTOS_USE_LINUX_THREAD == 1)
     case LX_SYS_GETTID:
-        /* 本线程自己的号。关闭线程档时不认这个号（仍回 -ENOSYS）—— 没有线程
-         * 的世界里 gettid == getpid，多认一个号只会让默认镜像的行为变样。 */
+        /* T131：线程档关着也回自己的任务号（= getpid）。glibc 的 abort() /
+         * raise() / pthread_kill(self) 最后都走 tgkill(getpid(), gettid(),
+         * sig)：gettid 回 -ENOSYS 时 tgkill 收到 (pid, -1)，被 lx_tgkill 以
+         * -ESRCH 拒掉，SIGABRT 永远不 pending，abort 只能落到 break 0 ——
+         * 表现是任何 abort() 都变成 BRK 异常而不是信号终止。没有线程的
+         * 世界里 gettid == getpid == 当前任务号（Linux 单线程进程也如此）。 */
         rc = (int32)arkrtos_current_task_id;
         break;
-#endif
     case LX_SYS_GETUID:
     case LX_SYS_GETEUID:
         rc = 0;         /* 没有用户模型：唯一身份是 0，不编造 uid */
@@ -56957,6 +57013,8 @@ void arkrtos_linux_abi_reset(void)
 #endif
 
     s_heap_cur = 0u;
+    s_brk_cur = 0u;
+    s_mmap_barrier = 0u;
 #if (ARKRTOS_USE_DYNLOAD != 1)
     s_img_end = 0ul;
     s_img_end_done = 0u;

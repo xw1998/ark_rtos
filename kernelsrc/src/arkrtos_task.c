@@ -2942,6 +2942,16 @@ unsigned long arkrtos_cpu_fault_handler(uint32 fault_type)
         int32 tid  = arkrtos_current_task_id;
         int32 next;
 
+        #if ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_ELF == 1))
+        /* T131：用户态（ELF 装载，is_priv == 0）任务按 Linux 语义终止，
+         * 不重建栈帧重启 —— 重启会把 ld.so 入口重跑在已重定位的内存上，
+         * 指针变成垃圾，接着把内核拖进 refill fatal。内核任务仍走原路径。 */
+        if(arkrtos_task_table[tid - 1].is_priv == 0u)
+        {
+            return arkrtos_cpu_fault_kill_sig(fault_type, 11);
+        }
+        #endif
+
         arkrtos_fault_record(fault_type, tid);
 
         #if (ARKRTOS_USE_FAULT_RECOVER == 1)
@@ -2987,18 +2997,20 @@ unsigned long arkrtos_cpu_fault_handler(uint32 fault_type)
     return 0u;
 }
 
-#if (ARKRTOS_USE_PAGING_MPROTECT == 1)
+#if (ARKRTOS_USE_PAGING_MPROTECT == 1) || ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_ELF == 1))
 /**
-* @brief 把「当前任务」直接摘掉并切走，不重启（U-22 的违规写路径）
+* @brief 把「当前任务」直接摘掉并切走，不重启，按信号 sig 记账（T131）
 * @param fault_type 故障类型（只用于记录）
+* @param sig 终止该任务的信号号（Linux 语义：11=SIGSEGV、4=SIGILL、5=SIGTRAP）
 * @return 可恢复的任务栈指针（非 0 时由板级层 resume_task 完成切换）；
 *         0 表示没有可切换的任务，板级层应停机
 * @details 与 arkrtos_cpu_fault_handler() 的差别只有一条，但这条决定一切：
-*          **不调 arkrtos_task_recover_mark()**。mprotect 的违规写若按「重启
-*          该任务」处理，重启后第一条指令还是那次写，于是无限重启；按 Linux
-*          的默认动作（SIGSEGV = 终止）摘掉才对。fork 出来的子任务被摘掉后，
-*          父进程的 wait4 会照常收尸（arkrtos_linux_abi_on_task_exit 就在
-*          这里调），所以「子进程越界写被杀死、父进程看得见」是可断言的。
+*          **不调 arkrtos_task_recover_mark()**。故障若按「重启该任务」处理，
+*          重启后第一条指令还是那次故障，于是无限重启（T131 实测：动态 ELF
+*          程序在 ld.so 入口上重跑，指针变成垃圾，最后把内核拖进 refill
+*          fatal）；按 Linux 的默认动作（SIGSEGV/SIGILL/SIGTRAP = 终止）摘掉
+*          才对。fork 出来的子任务被摘掉后，父进程的 wait4 会照常收尸
+*          （arkrtos_linux_abi_on_task_exit 就在这里调）。
 *
 *          收尾顺序与 arkrtos_task_kill_internal() 里那段一样，只是把
 *          「自己切走」换成「返回下一个任务的栈指针」：本函数是在异常里调用的，
@@ -3008,7 +3020,7 @@ unsigned long arkrtos_cpu_fault_handler(uint32 fault_type)
 *          arkrtos_cpu_fault_handler() 的禁用分支同一取舍 —— 故障路径里不做
 *          文件 I/O，句柄由 arkrtos_vfs_app_open() 在下次打开时回收。
 */
-unsigned long arkrtos_cpu_fault_kill(uint32 fault_type)
+unsigned long arkrtos_cpu_fault_kill_sig(uint32 fault_type, int32 sig)
 {
     if(arkrtos_current_task_id <= 0)
     {
@@ -3034,11 +3046,11 @@ unsigned long arkrtos_cpu_fault_kill(uint32 fault_type)
         /* 这不是 exit(code)，是「被信号终止」：Linux 下写只读页收到的是
          * SIGSEGV，父进程 wait4 拿到的是 WIFSIGNALED 而不是 WIFEXITED。
          * 记成普通退出码会让 11 看起来像程序自己 exit(11)。 */
-        arkrtos_task_table[tid - 1].exit_code      = 11;   /* SIGSEGV */
+        arkrtos_task_table[tid - 1].exit_code      = sig;
         arkrtos_task_table[tid - 1].exit_by_signal = 1u;
         arkrtos_task_table[tid - 1].exit_code_set  = 1u;
         /* 故障摘任务同样要当场落账，理由同 arkrtos_thread_exit_code_internal()。 */
-        arkrtos_elf_note_task_exit(tid, 11);
+        arkrtos_elf_note_task_exit(tid, sig);
         #endif
         arkrtos_linux_abi_on_task_exit(tid);
 
@@ -3051,7 +3063,17 @@ unsigned long arkrtos_cpu_fault_kill(uint32 fault_type)
         return (unsigned long)arkrtos_sched_activate(next, 0u);
     }
 }
-#endif /* ARKRTOS_USE_PAGING_MPROTECT == 1 */
+
+/**
+* @brief 摘掉当前任务并切走，不重启（U-22：mprotect 违规写的处置；信号固定 SIGSEGV）
+* @param fault_type 故障类型（只用于记录）
+* @return 可恢复的任务栈指针（非 0 时由板级层 resume_task 完成切换）；0 = 无可切换任务
+*/
+unsigned long arkrtos_cpu_fault_kill(uint32 fault_type)
+{
+    return arkrtos_cpu_fault_kill_sig(fault_type, 11);
+}
+#endif /* ARKRTOS_USE_PAGING_MPROTECT == 1 || (PAGING && ELF) */
 
 unsigned long arkrtos_hardfault_handler(void)
 {

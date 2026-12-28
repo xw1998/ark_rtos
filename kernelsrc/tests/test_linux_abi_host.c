@@ -5903,7 +5903,15 @@ static void t_mem(t_ctx *c)
 
         ck_u(got, aligned, "mmap 返回对齐后的地址");
         (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
-        ck_u(c->ret, aligned + 0x1000UL, "mmap 推进了堆游标");
+        ck_u(c->ret, base + 0x1000UL, "brk(0) 读到当前 break（mmap 不再推进 break）");
+        /* T131 新语义：brk 不许长过已经 mmap 出去的那段（长过就是踩别人的内存）；
+         * 被拒时按 Linux 的约定返回当前 break。 */
+        (void)call(c, T_NR_BRK, base + 0x2000UL, 0UL, 0UL, 0UL);
+        ck_u(c->ret, base + 0x1000UL, "brk 长过已 mmap 段时被拒（返回当前 break）");
+        /* 反向：mmap 起址取 max(mmap 游标, break)，不落进还活着的 brk arena。 */
+        (void)call(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL,
+                   (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+        ck_u(c->ret, base + 0x2000UL, "mmap 起址取 max(游标, break)（不落进 brk arena）");
     }
 
     /* 越界：从当前游标到窗口顶放不下。长度按窗口几何算，不写死 1 MB ——
@@ -5933,7 +5941,7 @@ static void t_mem(t_ctx *c)
     (void)call(c, T_NR_MUNMAP, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
     ck_ret(c, 0, "munmap 接受但不还地址");
     (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
-    ck_u(c->ret, base + 0x2000UL, "munmap 不改变堆游标");
+    ck_u(c->ret, base + 0x1000UL, "munmap 不改变堆游标（brk 停在原 break）");
 
     /* 堆游标的惰性起点有两个入口：brk 先到（上面走过）与 mmap 先到。
      * 后者必须自己把游标落到窗口半程 —— 从 0 开始会让第一批映射全落在
@@ -16173,10 +16181,12 @@ static void t_arm_nr(t_ctx *c)
     (void)raw_call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 7, "ARM gettid(224)");
 #else
-    /* 无线程档时 gettid 仍是 -ENOSYS（号认识，但这一档没有「线程」这件事）。
-     * 这一条把「号表认得」与「这一档实现了」两件事分开钉住。 */
+    /* T131 起无线程档也回当前任务号（= getpid）：glibc 的 abort()/raise()/
+     * pthread_kill(self) 走 tgkill(getpid(), gettid(), sig)，gettid 回 -ENOSYS
+     * 会让 tgkill 收到 (pid, -1) 被拒，SIGABRT 永远不 pending。旧断言是
+     * 「无线程档时如实 -ENOSYS」，随实现改正（已在 T131 判据 §4 登记）。 */
     (void)raw_call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "ARM gettid(224) 无线程档时如实 -ENOSYS");
+    ck_ret(c, 7, "ARM gettid(224) 无线程档也回当前任务号");
 #endif
     (void)raw_call(c, A_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM getuid(24)");
@@ -16359,7 +16369,7 @@ static void t_arm_nr(t_ctx *c)
                   0xFFFFFFFFUL, 0UL);
     ck_u(c->ret, base, "ARM mmap2(192) 匿名映射从窗口半程起");
     (void)raw_call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
-    ck_u(c->ret, base + 0x1000UL, "ARM mmap2 推进了堆游标");
+    ck_u(c->ret, base, "ARM mmap2 不推进 break（brk(0) 仍为初始 break）");
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     /* 文件映射档：非匿名请求真的会走到文件映射那条路，坏 fd 就该是 -EBADF，
