@@ -274,4 +274,99 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待读数后填写）
+### 4.1 实现改动（本批无实现改动）
+
+本批**无生产代码/测试改动**——实跑暴露的缺口全部落在已冻结断言/板级边界冲突或新登记缺口上（见 4.7），按 §2.5 如实登记「仅样本/判据/回填」。判据冻结后的勘误链（只改判据/环境，不改 §2 判据数值）：
+
+- 勘误① `c49853b`：cpio 两条判据命令的 shell 改用 Boot B 已含的 `busybox sh`（Boot B 不含 `dash`）；
+- 勘误② `bc2c613`：`ed` 移到 Boot B 经 `busybox sh` 重定向；cpio 打包改清单文件重定向（`ARKRTOS_PAGING_APPS_MAX=2` 下管道第二个 fork 回 `-EAGAIN`）；Boot B 补 `/etc/passwd` 夹具（`dc` 启动 `getpwuid()` 解引用）；补正 `b22ea31`/`ac41c08`（`cpiolist` 10 B、`passwd` 30 B；反假绿条数 Boot A 9 / Boot B 8）；
+- 勘误③ `4636c67`：Boot B 起机 `mkdir /tmp`（`ed` 的 `tmpfile()` 需要 `/tmp`）；撤回 `d34c194`：VFS 根命名空间本来就含 `/tmp`（`vfs:449`），ed 失败根因不是缺 `/tmp`；
+- 勘误④ `c81d03b`：cpio 两条命令改短写法（`cd /mnt/ram` 后相对路径 105 B / 87 B；原 130 B 超 `ARK_SHELL_LINE_SIZE=128` 被串口行缓冲 `console: line too long, discarded` 丢弃）。
+
+### 4.2 提交链
+
+- 判据冻结 `f54006c` → 勘误① `c49853b` → 勘误② `bc2c613` → 补正 `b22ea31`/`ac41c08` → 勘误③ `4636c67` → 撤回 `d34c194` → 勘误④ `c81d03b` → 回填（本提交）。本批无实现提交。
+
+### 4.3 构建与几何自证
+
+- 动态档镜像沿用本批构建（12-27 23:30 构建，0 warning），ELF 6 251 448 B；本批未改生产代码，构建未变。
+- 几何自证（同参数短 boot）：`[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、`[FS] format rc=0`、`[FS] vfs_init rc=0` + `vfs:547 volume ram0 mounted at /mnt/ram`、`[FS] PASS`。
+- 上传：Boot A `PUT-BEGIN`/`PUT-END` 23 对、Boot B 26 对；串口只留存最后一次 `fs put: ok`（Boot A `8 bytes in /t_gz.txt`、Boot B `30 bytes in /passwd`），逐条 `fs put: ok` 计数无法从留存串口核对（如实登记）。
+- `ls /mnt/ram`：Boot A 44 entries，含 §2 判据 1 的 `grep`/`sed`/`diff`/`patch`/`gzip`/`dash`/`mawk`/`m4`/`vim.tiny` 与 `libc`/`libm`/`libtinfo`/`libselinux`/`libpcre2-8`/`libacl`/`libncursesw` 及 `lib64`；Boot B 50 entries，含 `ed`/`cpio`/`dc`/`busybox`/`strace`/`lz4`/`pigz`/`units`、`libc`/`libm`/`libtinfo`/`libreadline`/`libz`/`libzopfli`/`liblz4`/`libxxhash`/`libresolv`、`definitions.units`/`ed.script`/`cpiolist`/`passwd` 及 `lib64`（Boot B 不含 `grep`，见 4.7 ⑦）；两 boot `ls /mnt/ram/lib64` 均含 `ld-linux-loongarch-lp64d.so.1`。
+
+### 4.4 Boot A 读数（文本/编辑器/Shell，19 条正向 + 9 条反假绿）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出核对 |
+|---|---|---|---|---|
+| `grep -n apple /mnt/ram/lines.txt` | 0 | 60 | 0 / 0 | `2:apple` |
+| `grep -E '^(banana|cherry)$' /mnt/ram/lines.txt` | 0 | 61 | 0 / 0 | `banana`、`cherry` |
+| `grep -c . /mnt/ram/lines.txt` | 0 | 60 | 0 / 0 | `3` |
+| `sed -n 2p /mnt/ram/lines.txt` | 0 | 68 | 0 / 0 | `apple` |
+| `sed 's/apple/apricot/' /mnt/ram/lines.txt` | 0 | 68 | 0 / 0 | `banana` / `apricot` / `cherry`（无 `apple`） |
+| `diff /mnt/ram/lines.txt /mnt/ram/lines.txt` | 0 | 46 | 0 / 0 | 无输出 |
+| `diff /mnt/ram/lines.txt /mnt/ram/lines2.txt` | 1 | 55 | 0 / 0 | `2c2`、`< apple`、`---`、`> APPLE` |
+| `patch -o /mnt/ram/patched.txt /mnt/ram/lines.txt /mnt/ram/pat.diff` | 0 | 72 | 0 / 0 | `patching file /mnt/ram/patched.txt (read from /mnt/ram/lines.txt)` |
+| `grep apricot /mnt/ram/patched.txt` | 0 | 60 | 0 / 0 | `apricot` |
+| `gzip -dc /mnt/ram/hello.txt.gz` | 0 | 32 | 0 / 0 | `ark la64 vfs ok` |
+| `gzip -k /mnt/ram/t_gz.txt` | 2（未达成） | 51 | 0 / 1 | `gzip: ... file timestamp out of range` / `Bad address` / `Function not implemented`；负返回 `utimensat(88) ret -14`、`fchmod(52) ret -38`；`t_gz.txt.gz` 已写出 37 B |
+| `gzip -dc /mnt/ram/t_gz.txt.gz` | 0 | 32 | 0 / 0 | `gzip-ok` |
+| `dash -c 'echo hi; echo $((6*7))'` | 0 | 41 | 0 / 0 | `hi`、`42` |
+| `dash -c 'exit 3'` | 3 | 39 | 0 / 0 | 退出码 3 符合判据 |
+| `mawk '{print NR, $1}' /mnt/ram/lines.txt` | 0 | 47 | 0 / 0 | `1 banana` / `2 apple` / `3 cherry` |
+| `mawk 'BEGIN{print 6*7}'` | 0 | 40 | 0 / 0 | `42` |
+| `m4 --version` | 0 | 54 | 0 / 0 | `m4 (GNU M4) 1.4.21` |
+| `m4 /mnt/ram/m4in.m4` | 0 | 62 | 0 / 0 | `7` |
+| `vim.tiny --version` | 0 | 88 | 0 / 0 | `VIM - Vi IMproved 9.2` |
+
+- **反假绿（9 条，去 `LD_LIBRARY_PATH`）**：全部 `exit code 127`、`handled=3 enosys=0 efault=0 other=10 mprotect=0`；首缺库：grep `libpcre2-8.so.0`、sed `libacl.so.1`、diff/patch/gzip/dash/m4 `libc.so.6`、mawk/vim.tiny `libm.so.6`。
+- **结果汇总**：正向 19 条中 18 条符合、1 条未达成（`gzip -k`）；全部命令 `enosys=0`（`gzip -k` 的 `efault=1` 来自 `utimensat` NULL path）。9 个程序中 8 个全过、gzip 2/3。
+
+### 4.5 Boot B 读数（归档/计算/系统/调试/压缩，17 条正向 + 8 条反假绿 + 2 条诊断 + 1 条观测）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出核对 |
+|---|---|---|---|---|
+| `busybox sh -c 'cd /mnt/ram; ./cpio -o -H newc < cpiolist > x.cpio'` | 1（未达成） | 58 | 0 / 0 | `sh: line 0: fcntl(1,F_DUPFD,10): Too many open files in system`；负返回 `faccessat ret -2`、`fcntl(25) ret -23 arg 00000001 00000406 0000000a` |
+| `busybox sh -c 'cd /mnt/ram; ./cpio -it < x.cpio'` | 127（未达成） | 58 | 0 / 0 | `sh: line 0: ./cpio: not found`；负返回 `faccessat ret -2`、`execve(221) ret -2 arg 204d36c0 204d36f8 204d4708` |
+| `dc -e '6 7 * p'` | 0 | 39 | 0 / 0 | `42` |
+| `dc -e '2 k 10 4 / p'` | 0 | 39 | 0 / 0 | `2.50` |
+| `busybox echo hello-ok` | 0 | 37 | 0 / 0 | `hello-ok` |
+| `busybox wc -l /mnt/ram/lines.txt` | 0 | 43 | 0 / 0 | `3 /mnt/ram/lines.txt` |
+| `busybox sh -c 'echo bb$((1+2))'` | 0 | 47 | 0 / 0 | `bb3` |
+| `strace -V` | 0 | 28 | 0 / 0 | `strace -- version 7.3` |
+| `lz4 --version` | 0 | 50 | 0 / 0 | `*** lz4 v1.11.1 64-bit multithread, by Yann Collet ***` |
+| `lz4 -k /mnt/ram/t_lz.txt` | 0 | 82 | 0 / 0 | `Compressed 7 bytes into 26 bytes`（生成 `t_lz.txt.lz4` 26 B） |
+| `lz4 -dc /mnt/ram/t_lz.txt.lz4` | 22（未达成） | 72 | 0 / 0 | `Error 22 : threadpool creation error`；负返回 `clock_gettime(113) ret -22`、`rt_sigaction(134) ret -22`、`madvise(233) ret -22`、`clone3(435) ret -22` |
+| `pigz --version` | 0 | 63 | 0 / 0 | `pigz 2.8` |
+| `pigz -k /mnt/ram/t_pg.txt` | 未退出（30 s 超时，未达成） | 372（超时后 lxstat） | 0 / 0 | `pigz: invalid request (pigz.c:2093:create)`，`[ELF] ... still running after 30000 ms, prompt is back`；`futex x302`；负返回 `rt_sigaction(134) ret -22`、`madvise(233) ret -22`、`clone3(435) ret -22` |
+| `pigz -dc /mnt/ram/t_pg.txt.gz` | 22（未达成） | 75 | 0 / 1 | `pigz: invalid request (pigz.c:2584:create)` / `pigz: abort: internal threads error`；负返回 `unlinkat(35) ret -14`（`t_pg.txt.gz` 0 B，未生成） |
+| `busybox sh -c '/mnt/ram/ed -s /mnt/ram/lines.txt < /mnt/ram/ed.script'` | 1（未达成） | 138 | 0 / 0 | `No such file or directory` / `?` / `Input/output error` / `?`；`ed.out` 0 B；负返回 `openat(56) ret -21 arg ffffff9c 2044a118 00410082`、`write(64) ret -2 arg 00000003 204a3bb0 00000011`、`read(63) ret -5 arg 00000003 204a3bb0 00002000` |
+| `grep apricot /mnt/ram/ed.out` | 未执行（装载失败） | 138（沿用上一条计数，未新发 syscall） | 0 / 0 | `/mnt/ram/grep: cannot read file (rc=-2)`（Boot B 未上传 grep，见 4.7 ⑦） |
+| `units -f /mnt/ram/definitions.units -t '1 mile' 'km'` | 0 | 184 | 0 / 0 | `1.609344`（`currency/crypto/metal_prices/cpi/elements.units` 缺失与 `USCPI` 等未定义只告警） |
+
+- **反假绿（8 条，去 `LD_LIBRARY_PATH`）**：全部 `exit code 127`、`handled` 15–36、`enosys=0 efault=0 other=10 mprotect=0`；首缺库：cpio/dc/strace/ed `libc.so.6`、busybox `libresolv.so.2`、lz4 `libxxhash.so.0`、pigz `libz.so.1`、units `libreadline.so.8`。
+- **诊断（非判据）**：`busybox sh -c 'echo diag > /mnt/ram/diag1.txt'` exit 0（handled=53，生成 5 B `diag1.txt`）；`busybox sh -c 'cat < /mnt/ram/cpiolist'` exit 127（handled=56，`sh: line 0: cat: not found`）。
+- **非判据观测**：`strace -e write /mnt/ram/dc -e '1 1 + p'` 执行后内核打印 `[LA64U] prepare: target ERA bad (0 or not 4-aligned) era=0x00000000 f=0x20bcf7e0 sp=0x00000000 cur=18 spc=1 bad=1 -> halt` 并停机（见 4.7 ⑧）。
+- **结果汇总**：正向 17 条中 10 条符合（dc 2、busybox 3、strace 1、lz4 `--version`/`-k` 2、pigz `--version` 1、units 1）、7 条未达成（cpio 2、lz4 `-dc`、pigz `-k`/`-dc`、ed、grep ed.out）；8 个程序中 dc/busybox/strace/units 全过，cpio 0/2、lz4 2/3、pigz 1/3、ed 0/1。
+- **缺口根因（均按偏离登记，不改冻结断言、不改板级几何、本批不改实现）**：
+  ① **`gzip -k` exit 2**：负返回 `utimensat(88) ret -14 arg 00000004 00000000 20bcf7e0`（path=NULL，宿主冻结断言 `test_linux_abi_host.c:14107` 要求回 `-EFAULT`）与 `fchmod(52) ret -38`（littlefs 无 chmod，T129 已登记）；压缩数据已写出（`t_gz.txt.gz` 37 B），后续 `gzip -dc` 正常。
+  ② **`cpio -o` exit 1**：`sh: line 0: fcntl(1,F_DUPFD,10): Too many open files in system`；负返回 `fcntl(25) ret -23 arg 00000001 00000406 0000000a`（cmd 1030=`F_DUPFD_CLOEXEC`，arg=10）。busybox sh 的 `savefd` 为 `<`/`>` 各取一个 ≥10 的 fd；本内核 `LX_MAX_FD=8`（`kernelsrc/src/arkrtos_linux_abi.c:1120`），`lx_fd_dup_least` 只检查 fd 10；扩表会破宿主冻结断言 `test_linux_abi_host.c:4343`（`F_DUPFD(b,11)` 回 `-EINVAL`）→ 不改。
+  ③ **`cpio -it` exit 127**：`sh: line 0: ./cpio: not found`；负返回 `execve(221) ret -2 arg 204d36c0 204d36f8 204d4708`。根因：`lx_execve()` 把用户给的相对路径直接交给 `arkrtos_elf_exec_replace()`，没有像 `lx_execveat()` 那样先调 `lx_dirfd_check()`→`lx_path_resolve()` 按 cwd 归一（`cd /mnt/ram` 对 `execve("./cpio")` 不起作用）→ 新登记缺口，本批不改实现。
+  ④ **`lz4 -dc` exit 22**：`Error 22 : threadpool creation error`；负返回 `clone3(435) ret -22`（`CLONE_THREAD`，`ARKRTOS_USE_LINUX_THREAD` 默认 0 且需 SMP=1，同 T129 zstd）、`mmap ret -12 arg 00000000 00401000 00000003`。`--version`/`-k` 正常（`-k` 有 `clock_gettime(2) ret -22`，lz4 容忍）。
+  ⑤ **`pigz -k` 未退出（30 s 超时）、`pigz -dc` exit 22**：`pigz: invalid request (pigz.c:2093:create)`（`-k`）/ `pigz: invalid request (pigz.c:2584:create)` + `pigz: abort: internal threads error`（`-dc`）；负返回 `rt_sigaction(134) ret -22 arg 00000021`、`madvise(233) ret -22 arg ... 00000066`、`clone3(435) ret -22`、`unlinkat(35) ret -14`；`-k` 超时后 `lxstat` 见 `futex x302`（主线程卡在 futex）。上一轮（旧 cpio 命令版本）同命令 `-k` 回 exit 22——线程建失败后行为有竞态，如实登记为未达成。`--version` 正常。
+  ⑥ **`ed` exit 1**：`No such file or directory` / `?` / `Input/output error` / `?`，`ed.out` 0 B。根因：glibc `tmpfile()` 先 `open("/tmp", O_TMPFILE|O_RDWR|O_EXCL=0x410082)` → `openat(56) ret -21 (EISDIR)`（内核未实现 `O_TMPFILE`），回退建临时文件并 unlink；本内核 fd 按路径解析（`lx_file_write_at`→`arkrtos_vfs_write_at(s_fd[idx].path, ...)`），unlink 后 `write(64) ret -2 (ENOENT)`（17 B）、`read(63) ret -5 (EIO)`（0x2000）。
+  ⑦ **ed 第二条 `grep apricot /mnt/ram/ed.out` 未执行**：`/mnt/ram/grep: cannot read file (rc=-2)`（装载阶段 `ARKRTOS_ELF_ERR_FS`→ENOENT）。原因：§2.1 的 Boot B 上传清单不含 `grep`（`grep` 只在 Boot A），判据 §2.3 的 ed 第二条交叉引用了 Boot A 的程序——判据清单疏漏，如实登记、不改判据数值；且即使 grep 在，`ed.out` 也是 0 B。
+  ⑧ **`strace -e write` 观测项停机**：执行后内核 `[LA64U] prepare: target ERA bad (0 or not 4-aligned) era=0x00000000 f=0x20bcf7e0 sp=0x00000000 cur=18 spc=1 bad=1 -> halt`；未定位（ptrace 路径），不计入判据，留后续。
+  ⑨ **`units` 告警**：`definitions.units` 可选引用 `currency.units`/`crypto.units`/`metal_prices.units`/`cpi.units`/`elements.units` 缺失与 `USCPI` 等函数未定义，只告警，换算输出 `1.609344` exit 0（handled=184，上一轮同命令 183，随定义文件告警路径差异）。
+
+### 4.6 局部检查读数
+
+- 本批无实现改动，按 §2.5 登记「仅样本/判据/回填」：`tools/warn_gate.py`、宿主 `linuxabi`/`linuxabifork`/`linuxabifutex` 档、`tools/kconfig/genboard.py --check` 未重跑（未改生产代码/测试/板级配置）。
+- `ci_gate.check_encoding_eol()`：`ok encoding all own sources decode as utf-8 (1 vendored file(s) still GBK)`、`ok mixed-eol no file mixes CRLF and LF`；`ci_gate.check_doc_index()`：`ok doc-index all 237 docs pages are indexed (zh + en), and every en link resolves`。
+- 未跑全量 `ci_gate` / `coverage_gate.py` 全模块（须用户明确许可）；未改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`。
+
+### 4.7 未达成项与边界
+
+- Boot A：`gzip -k` 未达成（utimensat NULL path -EFAULT + littlefs 无 fchmod）；其余 18 条正向符合、9 条反假绿全 127。
+- Boot B：cpio 两条（`F_DUPFD` 上限 `LX_MAX_FD=8`、`execve` 不做 cwd 相对路径归一）、lz4 `-dc` 与 pigz `-k`/`-dc`（线程/SMP 缺口）、ed（`O_TMPFILE` 未实现 + unlink 后 fd 按路径解析）、ed 第二条 grep（Boot B 未上传 grep）未达成；dc/busybox/strace/units 全过。
+- 只 QEMU LA64 动态档 L2 证据，不声称真机、不声称 100%；`vim.tiny` 只验 `--version`；`strace` 只验 `-V`（`-e write` 观测停机）；`ed` 只验 `<` 脚本重定向与单行替换（未达成）；`units` 只验定义文件解析与一次换算；`busybox` 只验三个 applet（诊断 `cat` 回 not found）；`cpio` 只验 `newc` 单文件打包与列出（均未达成）；`lz4`/`pigz` 只验单文件压缩/解压。
+- 未提交临时探针/签名副本/夹具/日志。
