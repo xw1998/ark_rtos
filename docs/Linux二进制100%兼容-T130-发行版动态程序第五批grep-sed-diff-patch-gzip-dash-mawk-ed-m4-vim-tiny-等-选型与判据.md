@@ -216,13 +216,16 @@ DT_NEEDED 闭包库，分 **两个 boot（Boot A / Boot B）** 放进 T123 扩�
      `VIM - Vi IMproved 9.2`。
 3. **Boot B · 归档/计算/系统/调试/压缩（每程序至少一条正向命令；除注明外每条须退出码 0、
    `enosys=0`、`efault=0`、`handled ≥ 10`）**：
-   - `cpio`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; /mnt/ram/cpio
-     -o -H newc < /mnt/ram/cpiolist > /mnt/ram/x.cpio'` → 退出码 0、输出含 `1 block`；随后
-     `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; /mnt/ram/cpio -it <
-     /mnt/ram/x.cpio'` → 输出含 `lines.txt`。（勘误：`echo lines.txt | cpio` 管道要同时 fork
+   - `cpio`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; ./cpio -o
+     -H newc < cpiolist > x.cpio'` → 退出码 0、输出含 `1 block`；随后
+     `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox sh -c 'cd /mnt/ram; ./cpio -it < x.cpio'`
+     → 输出含 `lines.txt`。（勘误：`echo lines.txt | cpio` 管道要同时 fork
      两个子进程，板级 `ARKRTOS_PAGING_APPS_MAX=2` 只给 `busybox sh` 之外留 1 个空间，第二个
      fork 回 `-EAGAIN`；改用清单文件 `< /mnt/ram/cpiolist` 重定向，仍只 fork 一个 `cpio`，
-     判据数值不变、不改板级几何。）
+     判据数值不变、不改板级几何。勘误④：原写法整条命令 130 B 超过 ushell 串口行缓冲
+     `ARK_SHELL_LINE_SIZE=128`，被 `console: line too long, discarded` 丢弃（Boot B 实跑只见
+     `o: command not found`）；改为先 `cd /mnt/ram` 再走相对路径 `./cpio` / `cpiolist` /
+     `x.cpio`，两条命令 105 B / 87 B，语义与判据数值不变。）
    - `dc`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dc -e '6 7 * p'` → 输出 `42`；
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/dc -e '2 k 10 4 / p'` → 输出 `2.50`。
    - `busybox`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/busybox echo hello-ok` → 输出
