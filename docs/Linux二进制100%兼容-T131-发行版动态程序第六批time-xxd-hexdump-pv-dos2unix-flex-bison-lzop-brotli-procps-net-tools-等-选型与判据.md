@@ -155,10 +155,20 @@
   `br-ok`）、`t_lz.txt`（7 B，`lz4-ok`）、`t_pg.txt`（8 B，`pigz-ok`）、`simple.l`（48 B，最小
   flex 规则）、`calc.y`（15 B，最小 bison 语法）、`standard.flf`（28 335 B，figlet 标准字体，
   来自 `figlet_2.2.5-3.1+b1` 的 `/usr/share/figlet/standard.flf`）。
+- **bison pkgdata（勘误补记，上传到 `/mnt/ram/bpkg/`）**：bison 3.8.2 的骨架与 m4sugar 宏
+  不再编进二进制，须放数据目录：5 个文件来自 `bison_2:3.8.2+dfsg-1+b3` 的 `/usr/share/bison`：
+  `m4sugar/m4sugar.m4`（123 136 B）、`m4sugar/foreach.m4`（14 761 B）、`skeletons/yacc.c`
+  （74 996 B）、`skeletons/c.m4`（34 544 B）、`skeletons/c-like.m4`（2 565 B），共 250 002 B；
+  上传前 `mkdir /mnt/ram/bpkg`、`/mnt/ram/bpkg/m4sugar`、`/mnt/ram/bpkg/skeletons`，目录名用
+  `bpkg` 而不用 `bison`（littlefs 同目录不能既有同名文件又有子目录）。Boot A 实际上传 41 项
+  （27 个签名副本 + 9 个夹具 + 5 个 pkgdata，约 7.78 MiB）；Boot B 实际上传 37 项
+  （29 个签名副本 + 8 个夹具）。
 - **环境事实（已只读核对源码）**：ushell `exec` 支持多个前导 `KEY=VALUE`（`kernelsrc/shell/
   arkrtos_shell_mod.c` 的用法行 `exec KEY=VALUE ... <path> [args...]`），故 `bison` 可经
-  `exec LD_LIBRARY_PATH=/mnt/ram M4=/mnt/ram/m4 /mnt/ram/bison ...` 注入 `M4`；串口行缓冲
-  `ARK_SHELL_LINE_SIZE=128`，§2 所有命令均 ≤ 110 B；`uname` 的 nodename 在未设主机名时默认
+  `exec LD_LIBRARY_PATH=/mnt/ram BISON_PKGDATADIR=/mnt/ram/bpkg M4=/mnt/ram/m4
+  /mnt/ram/bison ...` 注入 `BISON_PKGDATADIR` 与 `M4`；`exec` 一次最多 8 个 token（含
+  `exec` 自身，`ARK_SHELL_MAX_ARGS`），串口行缓冲 `ARK_SHELL_LINE_SIZE=128`，§2 所有命令
+  均 ≤ 125 B 且 ≤ 8 token；`uname` 的 nodename 在未设主机名时默认
   `"arkrtos"`（`kernelsrc/src/arkrtos_linux_abi.c` 的 `s_lx_hostname` 分支），故 `hostname`
   无参输出 `arkrtos`；VFS 根只有 `/tmp`、`/etc`、`/home`、`/mnt`、`/media`（`kernelsrc/src/
   arkrtos_vfs.c`），**没有 `/proc`**，依赖 `/proc` 的 procps 实跑功能（`free`/`ps`/`uptime`/
@@ -231,8 +241,10 @@
 2. **Boot A · 文本/编码/开发/压缩/终端（每程序至少一条正向命令；除注明外每条须退出码 0、
    `enosys=0`、`efault=0`、`handled ≥ 10`）**：
    - `time`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/time --version` → 输出含 `GNU time`；
-     `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/time -f elapsed=%e /mnt/ram/xxd -l 4
-     /mnt/ram/lines.txt` → 输出含 `elapsed=` 与 `6261 6e61`。
+     `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/time -f elapsed=%e /mnt/ram/xxd
+     /mnt/ram/lines.txt` → 输出含 `elapsed=` 与 `6261 6e61`（勘误：原判据带 `-l 4` 使命令
+     达 9 token、超过 ushell `exec` 8 token 上限被拒，去掉后 xxd 默认 16 字节/行，首行
+     `00000000: 6261 6e61 6e61 0a61 7070 6c65 0a63 6865  banana.apple.che` 仍含 `6261 6e61`）。
    - `xxd`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/xxd -l 4 /mnt/ram/lines.txt` → 输出含
      `6261 6e61`；`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/xxd -p /mnt/ram/lines.txt` → 输出含
      `62616e616e610a`。
@@ -259,8 +271,10 @@
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/flex -o /mnt/ram/lex.c /mnt/ram/simple.l` → 退出码 0，
      随后 `ls /mnt/ram` 含 `lex.c`。
    - `bison`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/bison --version` → 输出含
-     `bison (GNU Bison) 3.8.2`；`exec LD_LIBRARY_PATH=/mnt/ram M4=/mnt/ram/m4 /mnt/ram/bison
-     -o /mnt/ram/calc.c /mnt/ram/calc.y` → 退出码 0，随后 `ls /mnt/ram` 含 `calc.c`。
+     `bison (GNU Bison) 3.8.2`；`exec LD_LIBRARY_PATH=/mnt/ram BISON_PKGDATADIR=/mnt/ram/bpkg
+     M4=/mnt/ram/m4 /mnt/ram/bison -o /mnt/ram/calc.c /mnt/ram/calc.y` → 退出码 0，随后
+     `ls /mnt/ram` 含 `calc.c`（勘误：bison 3.8.2 起 pkgdata 目录须经 `BISON_PKGDATADIR`
+     指向，否则找不到 `m4sugar.m4` 与 skeletons；5 个数据文件见 §1.1）。
    - `lzop`：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/lzop -V` → 输出含 `1.04`；
      `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/lzop -k /mnt/ram/t_lzo.txt` → 退出码 0（生成
      `t_lzo.txt.lzo`）；`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/lzop -dc /mnt/ram/t_lzo.txt.lzo`
