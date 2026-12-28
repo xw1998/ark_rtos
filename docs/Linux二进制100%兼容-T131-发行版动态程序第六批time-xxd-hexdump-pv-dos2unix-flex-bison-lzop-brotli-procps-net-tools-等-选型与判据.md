@@ -327,4 +327,118 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（读数后填写）
+### 4.1 实现改动
+
+实跑暴露三个 syscall/内核缺口并修复（提交 `17ef63b`，5 文件：`arkrtos_task.h`、`arkrtos_port.c`（LA64）、`arkrtos_linux_abi.c`、`arkrtos_task.c`、`test_linux_abi_host.c`）：
+
+- **`gettid(178)` 恒可用**：无线程档下原走 ENOSYS 分支，abort/tgkill 路径拿到 -38；改为恒回当前任务号；
+- **brk/mmap 游标分离**：原共用一条堆游标，brk 长过已 mmap 段会被拒、munmap 会回退 break（`brotli` 因此 `free(): invalid size` 堆损坏）；拆成 `s_brk_cur` 与 `s_mmap_barrier`，mmap 起址取 `max(游标, break)`；
+- **动态 ELF 用户任务故障按信号终止**：用户任务（`is_priv == 0`）异常原走「重建栈帧重启」，ld.so 入口在已重定位内存上重跑，把内核拖进 refill fatal；改为按 Linux 语义终止并记信号号，新增 `arkrtos_cpu_fault_kill_sig(fault_type, sig)`，LA 端口按 `ESTAT.ECODE` 映射（IPE→4 SIGILL、BRK→5 SIGTRAP、其余→11 SIGSEGV），`arkrtos_cpu_fault_handler` 对非特权任务默认 11；
+- **宿主断言**：`test_linux_abi_host.c` 改正 3 条（brk/mmap 游标语义）+ 新增 2 条（brk 不得越过已 mmap 段、mmap 起址取 max），条数只增不减。
+
+8 KB 默认档镜像下重跑暴露 shell 装载链打穿 8 KB 栈（`[STK]`），另做降栈改动（提交 `ced0477`，3 文件：`ark_shell_eval.c`、`arkrtos_shell_mod.c`、`arkrtos_elf.c`）：
+
+- `ark_shell_eval.c`：求值/执行数组（`s_eval_toks`、`s_run_pipes`、`s_run_skip`、`s_stage_argv`、`s_stage_xargv`）改文件作用域静态数组，函数改用指针；`-fstack-usage` 单 TU 实测 `ark_shell_eval_line` 448→64 B、`run_command` 752→432 B；
+- `arkrtos_shell_mod.c`：`cmd_exec` 的 `envp[SHELL_EXEC_MAX_ENVS]` 改 `static`（128 B）；
+- `arkrtos_elf.c`：`elf_verify_signature` 的 512 B 缓冲缩为 128 B（`-fstack-usage` 单 TU `elf_load` 1488→1296 B）。
+
+效果（同镜像短探针）：exec 链所在任务（任务 14）栈 fill 峰值 6636→5468 B（8192 的 66%，其中 exec 前 3516 B），修复前偶发 8076 B；3 次连续 `exec` 成功、`[STK]` 不再出现；未改 `ARKRTOS_SHELL_STACK_SIZE`、未改门禁脚本。
+
+判据勘误（提交 `175add4`，只改本判据，不改 §2 判据数值）：`time` 包裹命令去 `-l 4`（exec 后 9 token 超 ushell `exec` 8 token 上限被拒）、`bison` 命令注入 `BISON_PKGDATADIR=/mnt/ram/bpkg`、§1.1 补 bison pkgdata 5 文件与 exec token 上限、上传数改为实际 41/37 项。
+
+### 4.2 提交链
+
+- 判据冻结 `2517669` → 实现 `17ef63b` → 实现（栈）`ced0477` → 判据勘误 `175add4` → 回填（本提交）。
+
+### 4.3 构建与几何自证
+
+- 动态档镜像（含 `ced0477` 三文件栈降改动）重新构建：0 warning、`EXIT=0`，ELF 6 261 800 B。
+- 几何自证（同参数短 boot）：`[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、`[FS] format rc=0`、`[FS] vfs_init rc=0` + `vfs:547 volume ram0 mounted at /mnt/ram`（`mount rc=0 mounts=4`）、`[FS] PASS`。
+- 上传：Boot A `PUT-BEGIN`/`PUT-END` 41 对、Boot B 37 对；串口只留存最后一次 `fs put: ok`（Boot A `2565 bytes in /bpkg/skeletons/c-like.m4`、Boot B `8 bytes in /t_pg.txt`），逐条 `fs put: ok` 计数无法从留存串口核对（如实登记）。
+- `ls /mnt/ram`：Boot A 58 entries，含 §1.1 全部 27 个签名副本（15 程序 + `m4` + 闭包库）、9 个夹具、`bpkg` 目录及 `standard.flf`、`lib64`；Boot B 56 entries，含 18 程序（`mtr-packet` 在内）、闭包库、8 个夹具与 `lib64`；两 boot `ls /mnt/ram/lib64` 均只有 `ld-linux-loongarch-lp64d.so.1`（201312 B）1 entry。
+- 两 boot 串口日志均无 `[STK]` 栈告警（`grep STK` 只命中 `kill -l` 输出里的 `STKFLT` 信号名）。
+
+### 4.4 Boot A 读数（文本/编码/开发/压缩/终端，26 条正向 + 15 条反假绿）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出核对 |
+|---|---|---|---|---|
+| `time --version` | 0 | 27 | 0 / 0 | `time (GNU Time) 1.10` |
+| `time -f elapsed=%e /mnt/ram/xxd /mnt/ram/lines.txt` | 0 | 80 | 0 / 0 | `00000000: 6261 6e61 6e61 0a61 7070 6c65 0a63 6865  banana.apple.che`、`00000010: 7272 790a ... rry.`、`elapsed=0.01` |
+| `xxd -l 4 /mnt/ram/lines.txt` | 0 | 34 | 0 / 0 | `00000000: 6261 6e61  bana` |
+| `xxd -p /mnt/ram/lines.txt` | 0 | 33 | 0 / 0 | `62616e616e610a6170706c650a6368657272790a` |
+| `hexdump -C /mnt/ram/lines.txt` | 0 | 49 | 0 / 0 | `62 61 6e 61 6e 61 ...` 与 `|banana.apple.che|` |
+| `column -t /mnt/ram/cols.txt` | 0 | 61 | 0 / 0 | `a    1` / `bb   22` / `ccc  333` |
+| `rev /mnt/ram/lines.txt` | 0 | 38 | 0 / 0 | `ananab` / `elppa` / `yrrehc` |
+| `look app /mnt/ram/sorted.txt` | 0 | 34 | 0 / 0 | `apple` |
+| `pv --version` | 0 | 38 | 0 / 0 | `pv 1.12.7` |
+| `pv -q /mnt/ram/lines.txt` | 0 | 103 | 0 / 0 | `banana` / `apple` / `cherry` |
+| `dos2unix -n /mnt/ram/crlf.txt /mnt/ram/lf.txt` | 38（未达成） | 47 | 0 / 0 | `dos2unix: Failed to change the permissions of temporary output file /mnt/ram/d2utmpSsWdDu: Function not implemented` / `dos2unix: problems converting file /mnt/ram/crlf.txt to file /mnt/ram/lf.txt`；`lf.txt` 未生成 |
+| `xxd -p /mnt/ram/lf.txt` | 2（连带未达成） | 27 | 0 / 0 | `xxd: /mnt/ram/lf.txt: No such file or directory` |
+| `unix2dos -n /mnt/ram/lines.txt /mnt/ram/dos.txt` | 38（未达成） | 47 | 0 / 0 | 同上，临时输出文件 `/mnt/ram/d2utmpnkSMCG`；`dos.txt` 未生成 |
+| `xxd -l 8 /mnt/ram/dos.txt` | 2（连带未达成） | 27 | 0 / 0 | `xxd: /mnt/ram/dos.txt: No such file or directory` |
+| `figlet -f /mnt/ram/standard.flf hi` | 0 | 38 | 0 / 0 | `_     _` / `| |__ (_)` 等 |
+| `flex --version` | 0 | 39 | 0 / 0 | `flex 2.6.4` |
+| `flex -o /mnt/ram/lex.c /mnt/ram/simple.l` | 1（未达成） | 67 | 0 / 0 | `/mnt/ram/flex: fork failed`；负返回 `clone(220) ret -11`（EAGAIN）、`wait4 ret -10`、`lseek ret -29`；`lex.c` 未生成 |
+| `bison --version` | 0 | 31 | 0 / 0 | `bison (GNU Bison) 3.8.2` |
+| `BISON_PKGDATADIR=/mnt/ram/bpkg M4=/mnt/ram/m4 bison -o /mnt/ram/calc.c /mnt/ram/calc.y` | 1（未达成） | 70 | 0 / 0 | `/mnt/ram/bison: m4 subprocess failed: Invalid argument`；负返回 `clone3(435) ret -22`、`clone(220) ret -22 arg 00004111`（CLONE_VFORK\|CLONE_VM）；`calc.c` 未生成 |
+| `lzop -V` | 0 | 44 | 0 / 0 | `lzop v1.04` |
+| `lzop -k /mnt/ram/t_lzo.txt` | 2（未达成） | 85 | 0 / 0 | `warning: can't copy file time: Function not implemented` / `warning: can't copy file mode: Function not implemented`；`t_lzo.txt.lzo` 已写出 70 B |
+| `lzop -dc /mnt/ram/t_lzo.txt.lzo` | 0 | 68 | 0 / 0 | `lzo-ok` |
+| `brotli --version` | 0 | 72 | 0 / 0 | `brotli 1.2.1` |
+| `brotli -o /mnt/ram/t_br.br /mnt/ram/t_br.txt` | 0 | 92 | 0 / 0 | `setting access bits failed for [/mnt/ram/t_br.br]: Function not implemented`（告警但 exit 0；`t_br.br` 11 B） |
+| `brotli -dc /mnt/ram/t_br.br` | 0 | 87 | 0 / 0 | `br-ok` |
+| `dialog --version` | 0 | 72 | 0 / 0 | `Version: 1.3-20260721` |
+
+- **反假绿（15 条，去 `LD_LIBRARY_PATH`）**：全部 `exit code 127`、`handled=3 enosys=0 efault=0 other=10 mprotect=0`；首缺库：time/xxd/rev/look/dos2unix/unix2dos/figlet/bison `libc.so.6`、hexdump `libtinfo.so.6`、column `libsmartcols.so.1`、pv/flex `libm.so.6`、lzop `liblzo2.so.2`、brotli `libbrotlienc.so.1`、dialog `libdialog.so.15`。
+- **结果汇总**：正向 26 条中 19 条符合、7 条未达成（dos2unix、unix2dos、flex `-o`、bison `-o`、lzop `-k`，及两条连带 `xxd` 读 `lf.txt`/`dos.txt` 不存在）；15 个程序中 10 个全过（time/xxd/hexdump/column/rev/look/pv/figlet/brotli/dialog）、5 个部分或未达成（dos2unix 0/1、unix2dos 0/1、flex 1/2、bison 1/2、lzop 2/3）。A/B 全部 `exec` 命令 `enosys=0 efault=0`、正向 `handled ≥ 10`。
+- **缺口根因（按偏离登记，不改 §2 判据数值）**：
+  ① **dos2unix/unix2dos exit 38**：临时输出文件 chmod 失败（`fchmodat`/`utimensat` 类调用回 `-ENOSYS`，littlefs 无 chmod/utimes，同 T129/T130 已登记边界），程序判失败中止、目标文件未生成，连带两条后续 `xxd` exit 2；
+  ② **flex `-o` exit 1**：`fork failed`，负返回 `clone(220) ret -11`（EAGAIN，`ARKRTOS_PAGING_APPS_MAX=2` 下 fork 超上限），非新 syscall 缺口；
+  ③ **bison `-o` exit 1**：`m4 subprocess failed: Invalid argument`，负返回 `clone3(435) ret -22`、`clone(220) ret -22 arg 00004111`（CLONE_VFORK|CLONE_VM，glibc posix_spawn 路径）——内核 `clone` 不支持 vfork 型 flags，m4 子进程起不来（新登记缺口）；
+  ④ **lzop `-k` exit 2**：`utimensat`/`chmod` 类调用回 `-ENOSYS` 只产生 `can't copy file time/mode` 两条告警，但 lzop 以此退出码 2 结束；压缩数据已写出（`t_lzo.txt.lzo` 70 B）且 `lzop -dc` 正常解压；
+  ⑤ **brotli `-o` 告警**：同 littlefs 权限位无关，`setting access bits failed` 只是告警，exit 0、`t_br.br` 11 B 写出、`-dc` 正常。
+
+### 4.5 Boot B 读数（系统/网络/进程，18 条正向 + 18 条反假绿 + 7 条非判据观测）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出核对 |
+|---|---|---|---|---|
+| `free --version` | 0 | 64 | 0 / 0 | `free from procps-ng 4.0.8` |
+| `ps --version` | 47（未达成） | 83 | 0 / 0 | `Error, do this: mount -t proc proc /proc` |
+| `uptime --version` | 0 | 64 | 0 / 0 | `uptime from procps-ng 4.0.8` |
+| `vmstat --version` | 0 | 64 | 0 / 0 | `vmstat from procps-ng 4.0.8` |
+| `pgrep --version` | 0 | 65 | 0 / 0 | `pgrep from procps-ng 4.0.8` |
+| `watch --version` | 0 | 52 | 0 / 0 | `watch from procps-ng 4.0.8` |
+| `sysctl --version` | 0 | 29 | 0 / 0 | `sysctl from procps-ng 4.0.8` |
+| `kill -l` | 0 | 27 | 0 / 0 | `HUP INT QUIT ... TERM ... KILL USR1 ...`（含 `TERM` 与 `KILL`） |
+| `netstat -V` | 0 | 52 | 0 / 0 | `net-tools 2.10`（含 AF/HW 支持面） |
+| `ifconfig --version` | 0 | 27 | 0 / 0 | `net-tools 2.10` |
+| `route -V` | 0 | 27 | 0 / 0 | `net-tools 2.10` |
+| `arp -V` | 0 | 27 | 0 / 0 | `net-tools 2.10` |
+| `hostname --version` | 0 | 27 | 0 / 0 | `hostname 3.25` |
+| `hostname` | 0 | 28 | 0 / 0 | `arkrtos` |
+| `hdparm -V` | 0 | 27 | 0 / 0 | `hdparm v9.65` |
+| `ethtool --version` | 0 | 50 | 0 / 0 | `ethtool version 7.2` |
+| `traceroute -V` | 0 | 36 | 0 / 0 | `Modern traceroute for Linux, version 2.1.6` |
+| `mtr --version` | 0 | 84 | 0 / 0 | `mtr 0.96` |
+
+- **反假绿（18 条，去 `LD_LIBRARY_PATH`，`mtr-packet` 只此一条）**：全部 `exit code 127`、`handled=3 enosys=0 efault=0 other=10 mprotect=0`；首缺库：free/ps/uptime/vmstat/pgrep `libproc2.so.1`、kill/sysctl/ifconfig/route/arp/hostname/hdparm/mtr-packet `libc.so.6`、watch `libncursesw.so.6`、netstat `libselinux.so.1`、ethtool/traceroute `libm.so.6`、mtr `libjansson.so.4`。
+- **非判据观测（读 `/proc` 实跑，7 条）**：`free` exit 0（handled=79，输出内存表 `Mem: 768 ...`）；`ps` exit 47（handled=83，同 `--version` 报错）；`uptime` exit 0（handled=71，`00:09:44 up 9 min, 0 users, load average: 0.00, 0.00, 0.00`）；`vmstat` exit 1（handled=66，`vmstat: Unable to create vmstat structure`）；`pgrep init` exit 1（handled=70，无输出）；`netstat -r` exit 1（handled=56，`/proc/net/route: No such file or directory` + `INET (IPv4) not configured in this system.`）；`ifconfig -a` exit 1（handled=33，`Warning: cannot open /proc/net/dev (No such file or directory). Limited output.` + `SIOCGIFCONF: Inappropriate ioctl for device`）。VFS 根无 `/proc`（§1.1），本批不改 VFS。
+- **结果汇总**：正向 18 条中 17 条符合、1 条未达成（`ps --version` exit 47：libproc2 初始化读 `/proc` 失败，VFS 根无 `/proc`）；18 个程序中 17 个全过（`mtr-packet` 仅反假绿）、`ps` 未达成。
+
+### 4.6 局部检查读数
+
+- `tools/warn_gate.py`：`WARN-GATE OK`（322 个宿主可编 TU、零告警；含改动 5 个实现/测试 TU）。
+- 宿主测试（gcc）：`linuxabi` 92.44%、`linuxabifork` 94.65%、`linuxabifutex` 95.08%，三档 `measure` 均 OK（0 failed）；受影响档并集 `arkrtos_elf` 97.93%（基线 97.91，`elf`/`elfup0` 97.75%，`elfoff` 为空档）、`shellmod` 100.00%（基线 100.0）、`shellauth` 98.70%（基线 98.7）。
+- `tools/stack_guard_gate.py`：PASS（默认档=0 / LA64 开档有检查 / 关档零符号 / RV32 端口开档编得过 / 守卫与摘除未拆 / Kconfig 与两块板级接线在 / 示例有踩栈底任务 / 控制台栈钩子与放大在 / ② idle 上下文布防在读）。**环境适配如实登记**：本机 UCRT riscv 工具链启动即 `0xC0000135`，RV32 档改经临时 zig cc（clang）包装器编过——只换编译器驱动、未改门禁脚本与判据。
+- `tools/kconfig/genboard.py --board qemu_loongarch64 --check`：`is up to date`。
+- 栈探针（同镜像 8 KB 默认档，临时）：任务 14 栈 fill 峰值 5468 B（8192 的 66%），3 次连续 `exec` 成功、无 `[STK]`（修复前 6636 B、偶发 8076 B）。
+- `ci_gate.check_encoding_eol()`：`ok encoding all own sources decode as utf-8 (1 vendored file(s) still GBK)`、`ok mixed-eol no file mixes CRLF and LF`；`ci_gate.check_doc_index()`：`ok doc-index all 238 docs pages are indexed (zh + en), and every en link resolves`。
+- 未跑全量 `ci_gate` / `coverage_gate.py` 全模块（须用户明确许可）；未改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、未改档位集合。
+
+### 4.7 未达成项与边界
+
+- Boot A：dos2unix/unix2dos exit 38 与两条连带 `xxd` exit 2（littlefs `fchmodat`/`utimensat` -ENOSYS）、flex `-o` exit 1（fork EAGAIN，`ARKRTOS_PAGING_APPS_MAX=2`）、bison `-o` exit 1（`clone3`/`clone(0x4111)` -22，m4 子进程起不来）、lzop `-k` exit 2（-ENOSYS 告警致退出码 2，压缩/解压数据正常）未达成；其余 19 条正向符合、15 条反假绿全 127。
+- Boot B：`ps --version` exit 47（无 `/proc`）未达成；其余 17 条正向符合、18 条反假绿全 127。
+- 边界沿用 §1.2：只 QEMU LA64 动态档 L2 证据，不声称真机、不声称 100%；`dialog`/`watch` 只验 `--version`；`procps`/`net-tools` 实跑读 `/proc` 只作非判据观测项；`mtr-packet` 仅反假绿；`flex`/`bison` 只验生成一个 C 文件（均未达成）；`lzop`/`brotli` 只验单文件压缩/解压；`dos2unix`/`unix2dos` 只验 `-n` 转换一次（未达成）。
+- 上传计数如实登记：Boot A 41 对、Boot B 37 对 `PUT-BEGIN`/`PUT-END`，串口只保留最后一次 `fs put: ok`（`fs put: ok` 计数无法与上传数逐条核对）；`[STK]` 只出现在 `kill -l` 的 `STKFLT` 信号名中，不是栈告警。
+- 未提交临时探针/签名副本/夹具/日志。
