@@ -275,7 +275,29 @@ mount: FAILED (-7: already exists)
 试验件 `example/stm32f427/app_sdk/FS_DEMO/`（**上板验证过**：F427 固定槽 0 覆盖安装后
 跑文件类 POSIX 自检，逐项 `ok`，结尾 `result : pass=32 fail=0`）。
 
-## 未做
+## T133：文件系统能力演进（2026-12-29）
+
+上游 `ark_vfs`（自有项目）三条提交 `0482e38`/`1c35d2c`/`4133cab` 已推 `origin master`，主仓同步副本
+经 `tools/sync_ark_vfs.py` 扩 `COPY_MAP` 后为 16 文件（`VENDOR.md` 记源 commit）：
+
+- **FAT12/16/32（读写）与 ext2（只读）两个 fsdrv**：`fsdrv/fat/ark_vfs_fat.{c,h}`（挂载/BPB 解析、
+  FAT12/16/32 簇链、stat/open/read/write/seek/opendir/readdir/closedir/create/unlink/mkdir/rename/truncate、
+  8.3 名读写与 LFN 可读、`format` 按卷大小选型，不支持 LFN 写与 exFAT）与 `fsdrv/ext2/ark_vfs_ext2.{c,h}`
+  （超级块/块组/inode、直接与一/二/三级间接块、只读）。主仓 Kconfig 新增 `ARKRTOS_USE_VFS_FAT`/
+  `ARKRTOS_USE_VFS_EXT2`（默认 n），qemu_loongarch64 板打开；VFS 新增 FAT/ext2 挂载入口；QEMU 加第二块
+  4 MB RAM 盘 `ram1` 做 FAT16 格式化/挂载 `/mnt/fat`/写 `hi.txt` 读回自证（ext2 只宿主测试）。
+- **`/proc` 重写为层次树**（上游 `ports/arkrtos/ark_vfs_procfs.c`）：保留原 5 个扁平文件，新增
+  `/proc/<pid>/{stat,status,comm,cmdline,maps}`、`/proc/self`、`/proc/stat`、`/proc/loadavg`、
+  `/proc/vmstat`、`/proc/filesystems`、`/proc/mounts`、`/proc/sys/kernel/{osrelease,ostype,version,hostname,pid_max}`、
+  `/proc/net/{dev,route,tcp,udp}`；进程/任务来源经主仓 Linux ABI 层注册的钩子，无钩子时退化为任务表视图；
+  全部只读。QEMU 读数：`/proc/self/stat` 53 字段、`/proc/filesystems` 含 `fat/ext2/lfs`。
+- **littlefs 权限位与 mtime**：上游 `fsdrv/littlefs` 与主仓 `arkrtos_fs` + `arkrtos_vfs_lfs` 桥各自用同一个
+  自定义 attr（magic + mode + mtime 8 字节）持久化，`chmod` 只改权限位、`utimes` 只改 mtime，默认
+  `mtime=0` 与默认权限；**只报告与持久化，不做访问控制**（VFS 层无权限检查）。
+- **`ARK_VFS_MAX_MOUNTS` 默认 4→8**，让 `/`、`/dev`、`/proc` + 数据卷（littlefs 12 MB + FAT 4 MB）同时挂得下。
+
+##未做
+
 
 - App 侧：socket / select **不走这一层**——它经 SVC `0x1E` 打到内核的 socket 服务
   （lwIP 2.1.3，起的是回环网卡），见 [socket与select兼容层.md](socket与select兼容层.md)

@@ -293,7 +293,36 @@ test piece is `example/stm32f427/app_sdk/FS_DEMO/` (**verified on board**: F427 
 overwrite install, file-class POSIX self-check run item by item, each `ok`, ending with
 `result : pass=32 fail=0`).
 
+## T133: file-system capability growth (2026-12-29)
+
+Three commits in the upstream `ark_vfs` repo (our own project) - `0482e38`, `1c35d2c`, `4133cab` - are
+pushed to `origin master`; the synced copy in the main repo now carries 16 files after extending
+`tools/sync_ark_vfs.py` `COPY_MAP` (`VENDOR.md` records the source commit):
+
+- **FAT12/16/32 (read-write) and ext2 (read-only) fsdrv drivers**: `fsdrv/fat/ark_vfs_fat.{c,h}` (mount/BPB
+  parsing, FAT12/16/32 cluster chains, stat/open/read/write/seek/opendir/readdir/closedir/create/unlink/
+  mkdir/rename/truncate, 8.3 names written and LFN readable, `format` picks the type by volume size; no LFN
+  writes and no exFAT) and `fsdrv/ext2/ark_vfs_ext2.{c,h}` (superblock, block groups, inodes, direct and
+  single/double/triple indirect blocks, read-only). The main repo adds Kconfig `ARKRTOS_USE_VFS_FAT` /
+  `ARKRTOS_USE_VFS_EXT2` (default n), enabled on the qemu_loongarch64 board, plus VFS FAT/ext2 mount
+  entry points; QEMU gets a second 4 MB RAM disk `ram1` which formats FAT16, mounts `/mnt/fat`, writes
+  `hi.txt` and reads it back as self-proof (ext2 is host-test only).
+- **`/proc` rewritten as a hierarchical tree** (upstream `ports/arkrtos/ark_vfs_procfs.c`): keeps the five
+  flat files and adds `/proc/<pid>/{stat,status,comm,cmdline,maps}`, `/proc/self`, `/proc/stat`,
+  `/proc/loadavg`, `/proc/vmstat`, `/proc/filesystems`, `/proc/mounts`,
+  `/proc/sys/kernel/{osrelease,ostype,version,hostname,pid_max}`, `/proc/net/{dev,route,tcp,udp}`; the
+  process/task source comes from a hook registered by the Linux ABI layer, falling back to the task-table view
+  when absent; everything is read-only. QEMU readings: `/proc/self/stat` has 53 fields and
+  `/proc/filesystems` lists `fat/ext2/lfs`.
+- **littlefs mode bits and mtime**: upstream `fsdrv/littlefs` and the main repo's `arkrtos_fs` +
+  `arkrtos_vfs_lfs` bridge each persist a custom attr (magic + mode + mtime, 8 bytes); `chmod` changes only
+  the mode bits and `utimes` only mtime, defaults stay `mtime=0` and the default modes; **reporting and
+  persistence only, no access control** (the VFS layer has no permission checks).
+- **`ARK_VFS_MAX_MOUNTS` default 4->8**, so `/`, `/dev`, `/proc` plus the data volumes (littlefs 12 MB +
+  FAT 4 MB) can all be mounted at once.
+
 ## Not done
+
 
 - App side: socket / select **do not go through this layer** — they hit the kernel socket service
   via SVC `0x1E` (lwIP 2.1.3, loopback interface up), see socket与select兼容层.md and

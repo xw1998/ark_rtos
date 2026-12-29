@@ -46,7 +46,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 23 | `dup` | 复制一个 fd 槽（管道/文件/标准流/socket），返最小空号（§8.12） | `dup(writer) is a new fd -> 1 ok` / `read through the copy -> 3 ok` / `dup(999) -> -EBADF = -9` / `exit code 56` |
 | 24 | `dup3` | 复制到指定号（源是 socket 也照抄句柄；目标槽或 `0..2` 别名指向 socket 仍拒）；`fd 0..2` 走别名（不共享槽）；`O_CLOEXEC` **接受并记账**，`old==new` 明确拒（§8.12） | `dup3(writer, 1) returns 1 -> 1 ok` / `dup3(1, 6, O_CLOEXEC) returns 6 -> 6 ok` / `dup3(reader, writer) overwrites -> 4 ok` |
 | 25 | `fcntl` | 六条 cmd：`F_DUPFD` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL` / `F_DUPFD_CLOEXEC`（最后一条就是 `F_DUPFD` 顺带置 `FD_CLOEXEC`）；其余 cmd 一律 `-EINVAL`（§8.13） | `F_GETFD reads FD_CLOEXEC back -> 1 ok` / `F_GETFL(reader) = O_RDONLY\|O_NONBLOCK = 2048 ok` / `F_DUPFD_CLOEXEC(9) -> 9 = 9 ok` |
-| 29 | `ioctl` | 只认四件事：`FIOCLEX`/`FIONCLEX`（与 `fcntl(F_SETFD)` 落同一格）、`FIONBIO`（与 `F_SETFL(O_NONBLOCK)` 落同一格）、`TIOCGWINSZ`（固定 24x80）、`FIONREAD`（管道读端剩余字节，其余回 0）；`TCGETS`/`TCSETS` 一族与其余一律 `-ENOTTY`（**不伪造 termios**） | 宿主：`FIOCLEX` 与 `fcntl(F_GETFD)` 同值、`winsize = 24x80`、`TCGETS -> -ENOTTY` |
+| 29 | `ioctl` | 认五类（T133 加 `SIOCGIF*` 只读网口查询族，见文末 T133 段）：`FIOCLEX`/`FIONCLEX`（与 `fcntl(F_SETFD)` 落同一格）、`FIONBIO`（与 `F_SETFL(O_NONBLOCK)` 落同一格）、`TIOCGWINSZ`（固定 24x80）、`FIONREAD`（管道读端剩余字节，其余回 0）；`TCGETS`/`TCSETS` 一族与其余一律 `-ENOTTY`（**不伪造 termios**） | 宿主：`FIOCLEX` 与 `fcntl(F_GETFD)` 同值、`winsize = 24x80`、`TCGETS -> -ENOTTY` |
 | 34 | `mkdirat` | 落到 `arkrtos_vfs_app_mkdir()`；`mode` 与 `umask` 都记下但不下传（VFS 的 `mkdir` 固定 0755），见 §1.3；相对路径按 cwd（默认 `/`）或目录 fd 解析（T2b） | 宿主：`mkdirat -> 0`、撞名 `-EEXIST`、空路径 `-ENOENT` |
 | 35 | `unlinkat` | `AT_REMOVEDIR` 走 `app_rmdir()`，否则走 `app_unlink()`；VFS 错误码逐个翻成 errno（-7 → `-EEXIST`、-8 → `-ENOTEMPTY`、-9 → `-EROFS`、-10 → `-ENOSPC`、-14 → `-ELOOP`） | 宿主：普通删除 / `AT_REMOVEDIR` / 七种 VFS 错误码映射 |
 | 38 | `renameat` | 两对 `(dirfd, path)`，两个路径都要过 dirfd 前置检查；跨挂载点由 VFS 拒绝 | 宿主：两对路径原样交给 VFS |
@@ -69,7 +69,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
 | 79 | `newfstatat` | 参数 `(dirfd, path, buf, flags)`；`AT_EMPTY_PATH` + 空路径 → stat 这个 fd；相对路径先验 `-EBADF`（坏 dirfd），再按 cwd/目录 fd 解析（T2b）；布局按目标 ABI（LA64 是 128 字节 asm-generic 64 位） | 宿主：LP64 布局逐字段（`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/哨兵@128） |
 | 80 | `fstat` | 文件与目录 fd 现场问一次 VFS（打开后被改长度也能读对）；`0..2` 无别名按字符设备 0666 报；管道/socket 同样按字符设备报（它们是流，编一个 `st_size` 才是假的） | 宿主：文件 `st_size@48`、fd 0 是 `S_IFCHR\|0666` 且 size 0、坏 fd `-EBADF` |
-| 88 | `utimensat` | `(dirfd, path, times, flags)`：`times == NULL` 用当前时刻；`UTIME_NOW` 取当前、`UTIME_OMIT` 只确认路径存在；两份 timespec 都做范围校验（`tv_nsec >= 1e9`、负秒 `-EINVAL`）；空名字 ≡ `futimens`（走 fd 路径）；VFS 只存 mtime，atime 校验后丢弃（§1.5） | 宿主：15 条，含 `times=NULL`/明确时刻/`UTIME_OMIT`/`UTIME_NOW`/nsec 越界/flags 非 0 `-EINVAL`/空指针 `-EFAULT`/空名字走 fd/`-ENOSYS`/`-EROFS` 映射，以及 ARM 348/412 两种 timespec 布局 |
+| 88 | `utimensat` | `(dirfd, path, times, flags)`：`times == NULL` 用当前时刻；`UTIME_NOW` 取当前、`UTIME_OMIT` 只确认路径存在；两份 timespec 都做范围校验（`tv_nsec >= 1e9`、负秒 `-EINVAL`）；空名字或 `path == NULL`（T133）≡ `futimens`（走 fd 路径）；VFS 只存 mtime，atime 校验后丢弃（§1.5） | 宿主：15 条，含 `times=NULL`/明确时刻/`UTIME_OMIT`/`UTIME_NOW`/nsec 越界/flags 非 0 `-EINVAL`/空指针 `-EFAULT`/空名字走 fd/`-ENOSYS`/`-EROFS` 映射，以及 ARM 348/412 两种 timespec 布局 |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | 同上（单线程程序等价） | 同上 |
 | 96 | `set_tid_address` | 记住地址、返本任务 id（不参与 futex；futex 见 §8.4） | `getpid==task id>0 -> 1 ok` 同路径 |
@@ -519,7 +519,7 @@ socket / pselect6 是同一条约定。
 函数时默认动作结束任务（退出码 141），装了就在返回前跑一次 handler（`a0` = 13），
 handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 
-上限：`LX_MAX_FD 8` 个 fd 槽 ⇒ 最多两条管道（4 槽）再加 4 个普通文件；管道或 fd 槽
+上限：`LX_MAX_FD 32`（T133 起；此前 8）个 fd 槽 ⇒ 15 条管道（30 槽）再加 2 个普通文件；管道或 fd 槽
 不够时 `-ENFILE`。用户地址写不进 `fds[2]`（`copy_to_user` 失败）时整条管道回滚并返
 `-EFAULT`——不留半条泄漏的管道。
 
@@ -1469,7 +1469,7 @@ socket 段（38 条）加一条性能回归门（1 条），叠在第七档 194 
    32 位保留旧值，读回来是 `-4294967295` 这种「看起来很深」的假数字；改成
    `unsigned int pack32` 并把地址传进去才是对的。
 3. **netconn 池只有 4 个。** `MEMP_NUM_NETCONN = 4`、`ARKRTOS_NET_MAX_SOCKETS = 4`、
-   `LX_MAX_FD = 8`（fd 3..10）三者同量级，夹具同时开三只 TCP + 一只 UDP 就会把池子占满。
+   `LX_MAX_FD = 8`（fd 3..10；T133 起 32、fd 3..34）三者同量级（netconn 池仍 4），夹具同时开三只 TCP + 一只 UDP 就会把池子占满。
    修法是**夹具用完就关**（真实程序也是这么写的），而不是把池子调大 —— 调大要改默认档
    BSS，破坏「默认档零变化」。同理，shm 段留下的管道 fd 也在这里显式关掉。
 
@@ -2407,7 +2407,7 @@ SET_FLAGS`（`NOTIF_ADDFD` 如实 `-EOPNOTSUPP`）；无监听器时 `RET_USER_N
 **为什么是「扫描 fd 表」而不是「注册表」。** 通知的判据是「这个管道读端现在有没有
 `O_ASYNC` 和主人」，真源就是 fd 槽本身。另建一张注册表就必须在 `close` / `dup` /
 `execve` / 进程退出 / fork 五处同步，漏一处就会给一个已经不存在的 fd 发信号；扫描是
-`LX_MAX_FD × LX_PROC_MAX` = 8 × 16 次整数比较，代价可以忽略，换来的是「不可能不同步」。
+`LX_MAX_FD × LX_PROC_MAX` = 32 × 16 次整数比较（T133 起；此前 8 × 16），代价可以忽略，换来的是「不可能不同步」。
 
 **`dup` 的共享语义（U-29 顺手补的真缺陷）。** Linux 上 `dup` 复制的是 **file
 description**，所以 `F_SETFL` / `F_SETOWN` 改的是那个对象，所有副本立刻看得见。本内核
@@ -3015,5 +3015,7 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
 **T99 `seccomp` 对 Ark 自有 SVC 入口生效、`ptrace` 非父 tracer `wait4`/`waitid` 停点上报。** 自 T99 起，`arkrtos_linux_abi_try()` 在 `arkrtos_port_linux_syscall_num()` 返回 `0xFFFFFFFFu`（Ark 自有 SVC 号）时读取 `ARKRTOS_SVC_NUM(p_svc_ctx)`，自有号非 `0xFFFFFFFFu` 时调用 `lx_sec_guard(p_svc_ctx, own)`：返回 1 则直接交回（ERRNO 滤镜已写 `-errno` 返回值、STRICT/KILL 已按 SIGSYS 杀任务、TRAP/USER_NOTIF 已处理），返回 0 则交回 Ark 号表；`seccomp_data.nr` 为自有 SVC 硬件号（不经 `lx_nr_norm`）、`arch=LX_SECCOMP_AUDIT_ARCH`、`ip=0`（**T101 订正**：`ip` 改为 trap 帧真实用户 PC，见下段）、`args[0..5]` 按既有 lo/hi 布局写，STRICT 只放行 `read`/`write`/`_exit`/`rt_sigreturn` 四个 Linux 号；FORK 档 `lx_sec_proc()` 不惰性分配进程槽，当前任务未绑槽视为无过滤器放行。FORK 档新增 `lx_pt_tracee_stop()`/`lx_pt_tracee_alive()` 遍历 `s_pt[]`（`tracer==me`、`stopped && !reported`、任务存活、pid/pgid 过滤）：`lx_wait4()` 在 `s_child[]` 循环前预扫描非父 tracee 停点并上报 `status=(stop_sig<<8)|0x7f`（写状态成功后才置 `reported`，不受 `WNOHANG`/`WUNTRACED` 限制，`copy_to_user` 失败回 `-EFAULT` 不改 `reported`），`s_child[]` 无命中但仍有存活 tracee 时 `WNOHANG` 回 0、否则走既有阻塞重放通路而不是 `-ECHILD`；`lx_waitid()` 在 `WSTOPPED` 下 `found_slot=0` 哨兵走既有 `siginfo_t` 出参路径（`si_code=CLD_TRAPPED`、`si_status=stop_sig`、`si_pid=tid`），`WNOWAIT` 保留 `reported`、非 `WNOWAIT` 只置 `reported` 不动 `s_child[]`；`s_child[]` 命中优先于 `s_pt[]`。仍然不报非父 tracee 的退出事件，`io_uring` `WAITID` 不报非父 tracee 停点（列边界）。T98 段中「seccomp 自有 SVC 入口」与「wait4 简化语义」两项自 T99 起按上述收窄/落地。
 **T100 ptrace 非父 tracer tracee 退出事件与 io_uring WAITID 非父 tracee 停点/退出事件。** 自 T100 起（仅 FORK 档），`s_pt[]` 外新增待报退出表 `lx_pt_exit_t s_pt_exit[ARKRTOS_TASK_MAX_NUM]`：`lx_pt_on_exit()` 在任务退出契约（`status==ARKRTOS_TASK_INVALID`）下、tracer 有效存活且不是该 tracee 在 `s_child[]` 里的记账父时登记退出项（`pgid` 在进程槽释放前经 `lx_proc_eff_pgid()` 抄下，`code/by_signal/code_set` 抄任务表；`ARKRTOS_USE_EXIT_CODE==0` 时 `code_set=1, code=0`），并清掉 `tracer==task_id` 的待报项；`lx_pt_exit_clear()` 清表项，`arkrtos_linux_abi_reset()` 整表清零；`lx_pt_tracee_exit()` 按 `tracer==me`/`generation`（槽位复用即清残留项）/`pid`/`pgid` 过滤。`wait4()` 在 T99 停点预扫之后、`s_child[]` 循环之前扫非父退出项：`status` 编码同 `s_child` 退出分支（`by_signal ? code&0x7f : (code&0xff)<<8`），成功写状态才清项返回 tid，`copy_to_user` 失败 `-LX_EFAULT` 不消费，`code_set==0` 清项回 `-LX_EIO`，不受 `WNOHANG` 限制；`waitid()` 在 T99 停点扫后 `WEXITED` 命中以 `found_slot=0` 哨兵与 `found_job_kind=4` 走既有出参路径（`CLD_KILLED/CLD_EXITED`、`si_status=code&0xff`），`WNOWAIT` 保留、非 `WNOWAIT` 只清 `s_pt_exit[]` 不动 `s_child[]`，无 `WEXITED` 但命中置 `any_child=1`。`io_uring` WAITID 探针 `lx_uring_waitid_probe()` 在 `s_child[]` 循环后补报非父 tracee 停点（`job_kind=3`、`CLD_TRAPPED`）与退出项（`job_kind=4`），`any_child==0` 时以 `lx_pt_tracee_alive()` 补判，同步 WAITID 与 `lx_uring_wid_scan()` 两个调用方新增 `job_kind==4` 消费分支。边界：仅 FORK 档；无 reparent-to-tracer 语义（非父 tracer 未取退出前父仍可经 `s_child[]` 先行回收）；`wait4` 的 `pid == 0` 自 T116 起按同进程组（`lx_proc_eff_pgid(me)`）、仅 `pid == -1` 为任意（Linux 同义），该批非父 tracer 用例的 `wait4(0)` 调用同步改 `wait4(-1)`（期望值不变）；待报项按 tracee 任务号槽位存放、槽位复用即作废。
 **T101 seccomp_data.instruction_pointer 填 trap 帧真实用户 PC。** 自 T101 起，lx_sec_guard() 在填 nr/arch 之后、args 之前用 arkrtos_port_svc_user_reg(p_svc_ctx, LX_UREG_ERA) 取 trap 帧用户 PC：低 32 位写 seccomp_data 偏移 8u；高 32 位偏移 12u 在 LX_ABI_ILP32==1 时写 0（零扩展，与 Linux ARM 同口径），LX_ABI_ILP32==0 时写 (uint32)(((unsigned long long)ip >> 32) & 0xFFFFFFFFull)；端口返回 0 时如实填 0；OFF/STRICT 路径不读 ip；Linux 号入口与 Ark 自有 SVC 入口共用同一 lx_sec_guard()。边界：32 位目标高字恒 0，高字非零值仅 64 位目标可达。
+
+**T133 `utimensat` NULL path、`LX_MAX_FD` 8→32、landlock v1 13 位与 `SIOCGIF*` 只读 ioctl。** 自 T133 起：`utimensat(dirfd, NULL, times, flags)` 按 `futimens` 语义走 fd 路径（坏 fd 仍 `-EBADF`/`-EINVAL`）；`LX_MAX_FD` 8→32（fd 3..34，`F_DUPFD`/`F_DUPFD_CLOEXEC` 可到 31，`F_DUPFD(b, LX_MAX_FD+3)` `-EINVAL`，`RLIMIT_NOFILE` 软硬限 32，`select` `LX_SEL_NFD = LX_MAX_FD + 3`，表满 `-ENFILE`）；landlock `LX_LL_MAX` 2→8、`LX_LL_LAYER_MAX` 3→8、`LX_LL_FS_SUPPORTED = 0x1FFF`（v1 全 13 位接受，仍只对 `READ_FILE`/`WRITE_FILE` 执法，其余位记账不执法）；`lx_execve` 相对路径按 cwd 归一（与 `execveat` 同口径）；`O_TMPFILE`（`O_DIRECTORY|0x400000`）在目标目录建隐藏名文件并标 unlinked、close 时删除，打开中文件被 unlink 改为改名隐藏并延迟到最后一个引用释放时删除；`ioctl` 新增只读 `SIOCGIFCONF`/`SIOCGIFFLAGS`/`SIOCGIFADDR`/`SIOCGIFDSTADDR`/`SIOCGIFBRDADDR`/`SIOCGIFNETMASK`/`SIOCGIFMTU`/`SIOCGIFHWADDR`/`SIOCGIFTXQLEN`/`SIOCGIFMAP`（lo：127.0.0.1/8、`UP|LOOPBACK|RUNNING`、mtu 65536、txqueuelen 1000；写 ioctl `SIOCSI*` 未实现回 `-ENOTTY`；lo 无 peer/broadcast 回 `-EADDRNOTAVAIL(99)`）。宿主断言：`linuxabi` 15 235 / `linuxabifork` 17 906 / `linuxabifutex` 16 435 checks 0 failed；Boot B `ifconfig -a`、`ps`/`vmstat`/`pgrep`/`netstat -r`/`free`/`uptime` 全 exit 0 且 `enosys=0 efault=0`（详见 T133 判据 §4）。
 
 **T102 ptrace PTRACE_GET_SYSCALL_INFO 头部 ip@8 / sp@16 填 trap 帧真实用户 PC/SP。** 自 T102 起，`lx_ptrace_t` 新增 `sys_ip`/`sys_sp`，在 `lx_ptrace_entry()`（attach 初始停与系统调用入口停）、`lx_ptrace_return_hook()`、`lx_ptrace_exit_hook()` 置停点时用 `arkrtos_port_svc_user_reg(p_svc_ctx, LX_UREG_ERA)`/`(…, LX_UREG_SP)` 捕获当前 tracee trap 帧，各回滚分支与 `resume` 分支清零；`lx_pt_reg64()` 按 `LX_ABI_ILP32 == 1` 零扩展为 32 位、`== 0` 取 64 位；`GET_SYSCALL_INFO` 在三路 op 填完后用 `lx_pt_wr64(obuf, 8u, p->sys_ip)`/`lx_pt_wr64(obuf, 16u, p->sys_sp)` 写头部，ENTRY/EXIT/NONE 三停点均填，`n=min(size,full)` 保护截断不越写；端口返回 0 时如实填 0。边界：只改 ip@8/sp@16，其余字段/长度/错误序不变；32 位目标高字恒 0，非零高字仅 64 位目标可达；不做非停点 GSI、不新增跨地址空间寄存器原语；T97/T98 既有断言期望零改动（其 ip/sp 恒 0 口径自 T102 订正）。

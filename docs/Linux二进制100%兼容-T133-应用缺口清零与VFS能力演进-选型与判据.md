@@ -138,7 +138,43 @@ Linux 风格层次树、新增 FAT12/16/32（读写）与 ext2（只读）两个
 
 ### 1.3 勘误（实现与实测后登记；不改 §2 判据数值）
 
-（待实现后填写）
+1. **构建窗口偏离（§2.1 写 `APP_SIZE=12 MB`）**：实测探针头把窗口扩到 512 MB
+   （`ARKRTOS_QEMU_APP_SIZE 0x20000000`、`ARKRTOS_ELF_INTERP_ROOT "/mnt/ram"`、
+   `ARKRTOS_ELF_INTERP_BASE = 窗口基址 + 0x00280000`、`ARKRTOS_ELF_INTERP_SIZE 0x80000`），栈 768 KB、
+   argv 192 KB 保持；xz 5.8.5 总 VA 需求约 273 MB，先试 256 MB 窗口仍 `-ENOMEM`，512 MB 通过
+   （`WIN_TOP 0x140000000`、`ARGV_START 0x13FFD0000`、`STACK_BOTTOM 0x13FF10000`、
+   `EXEC_TOP 0x13FF0E000`，帧池 4096 帧/16 MB）。构建另加 `-Os` 与 `-DARKRTOS_USE_LINUX_THREAD=1`。
+2. **板级几何**：`CHIP_RAM_SIZE` 16 MB→20 MB（新增 `ram1` 4 MB FAT 卷后 16 MB 档放不下第二块
+   4 MB 卷数组；20 MB 时 `__ram_end = 0x01800000`，第三条 PS=22 映射覆盖 16–24 MB，余量约 2.8 MB）；
+   `ARKRTOS_PAGING_APPS_MAX` 仍 `4u`。
+3. **VFS 配置**：Kconfig 新增 `ARKRTOS_USE_VFS_FAT`/`ARKRTOS_USE_VFS_EXT2`（默认 n），
+   qemu_loongarch64 板打开两档；上游 `ark_vfs` 默认 `ARK_VFS_MAX_MOUNTS` 4→8（提交 `4133cab`）。
+4. **landlock 池容量（实测根因）**：xz 5.8.5 单进程连续 3 次 `landlock_create_ruleset`（v1 全 13 位），
+   原 `LX_LL_MAX=2` 第 3 次回 `-ENFILE`（xz 报 `Failed to enable the sandbox` exit 1）→ `LX_LL_MAX` 2→8、
+   `LX_LL_LAYER_MAX` 3→8，v1 位图 `0x1FFF` 全接受、只对 `READ_FILE`/`WRITE_FILE` 执法，其余位记账不执法；
+   `add_rule`/`restrict_self` 语义与 fork 继承不变。
+5. **只读 `SIOCGIF*` ioctl 族新增**（ifconfig 需要）：`SIOCGIFCONF`/`SIOCGIFFLAGS`/`SIOCGIFADDR`/
+   `SIOCGIFDSTADDR`/`SIOCGIFBRDADDR`/`SIOCGIFNETMASK`/`SIOCGIFMTU`/`SIOCGIFHWADDR`/`SIOCGIFTXQLEN`/
+   `SIOCGIFMAP`，lo 固定 127.0.0.1/8、`UP|LOOPBACK|RUNNING`、mtu 65536、txqueuelen 1000；未实现 `SIOCSI*`
+   写 ioctl（回 `-ENOTTY`），lo 的 peer/broadcast 回 `-EADDRNOTAVAIL(99)`。
+6. **§2.4 pgrep 取真实 comm**：用 `pgrep task1`（未用 `pgrep init`；内核任务 comm 为 `task1..task20`，
+   输出 `1, 11..19`，exit 0）。
+7. **上传口径**：`arkrtos_shell_fs.c` `FS_PUT_CHUNK=256`（ack 0x06/0x15）；Boot A 43 项 PUT 共
+   9 787 997 B，Boot B 15 项 PUT 共 6 420 380 B。
+8. **启动夹具既有噪声（非本批判据）**：每次启动内核夹具固定报 36 条 `FAIL` 文本（`[fork]` 29、
+   `[sec]` 5、`[sched]` 1、`[dup]` 1），T131/T132 基线即有；Boot A 串口 `FAIL` 检索到的唯一一行是反假绿
+   `chmod: FAILED (-9: read-only)`（Ark shell 只回字符串、无退出码，属拒绝成功）。
+9. **短 boot FAT/`/proc` 自证细节**：`[FS] blk ram1 found=1 init=1 size=4194304`、`[FS] fat format rc=0`、
+   `[FS] fat mount rc=0`、`[FS] fat write rc=0 read rc=0 len=7 -> match`、`[FS] ls /mnt/fat` 含 `hi.txt size=7`、
+   交互 `cat /mnt/fat/hi.txt` 输出 `fat ok`；`ls /proc` 含 `version/uptime/meminfo/cpuinfo/tasks/stat/
+   loadavg/vmstat/filesystems/mounts/self/net/sys` 与 17 个数字目录（1..17）；`/proc/self/stat` 53 字段；
+   `/proc/filesystems`（61 B）含 `nodev procfs/devfs/ldrvfs` 与 `ramfs/lfs/fat/ext2`。
+10. **ext2 只宿主测试**（QEMU 无 ext2 卷，§2.5 已允许）。
+11. **stack_guard 环境故障如实登记**：`tools/stack_guard_gate.py` 唯一失败
+    `FAIL: D RV32 ON 编不过 arkrtos_port.c：`，因本机 RV32 fallback 编译器启动即 rc=127；按 §2.7 环境适配
+    登记，不绕过门禁、不改判据（与 T132 经进程树外启动编过不同）。
+12. **`-DARKRTOS_USE_LINUX_THREAD=1` 实测**：lz4/pigz/zstd 的 `CLONE_THREAD` 线程池路径打开后三条均
+    exit 0，未暴露需再补的缺口。
 
 ## 2. 判据（正向 + 反假绿，数值冻结）
 
@@ -236,4 +272,143 @@ Linux 风格层次树、新增 FAT12/16/32（读写）与 ext2（只读）两个
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待实现后填写）
+### 4.1 实现改动
+
+- **ark_vfs 上游（独立仓 `ark_vfs`，已推 `origin master`）**：`2a0a6eb` 之后 3 提交——`0482e38`
+  （FAT12/16/32 与只读 ext2 两个 fsdrv、littlefs chmod/utimes 自定义 attr、层次 `/proc` + procfs 进程源钩子）、
+  `1c35d2c`（core 无状态 `write_at` 回调与单一身份 chown 规则）、`4133cab`（默认 `ARK_VFS_MAX_MOUNTS` 4→8）。
+  新增 `fsdrv/fat/ark_vfs_fat.{c,h}`、`fsdrv/ext2/ark_vfs_ext2.{c,h}` 及各自 `tests/`；`ports/arkrtos/
+  ark_vfs_procfs.c` 重写为层次树（`/proc/<pid>/{stat,status,comm,cmdline,maps}`、`/proc/self`、
+  `stat/loadavg/vmstat/filesystems/mounts`、`sys/kernel/{osrelease,ostype,version,hostname,pid_max}`、
+  `net/{dev,route,tcp,udp}`，无进程源时退回任务表视图）。
+- **主仓同步副本**（`tools/sync_ark_vfs.py` 扩 `COPY_MAP` 加 `fsdrv/fat`/`fsdrv/ext2`，`VENDOR.md` 记源 commit
+  `4133cabb35aa26bc168ecc8da6618fc5930c6385`、同步日期 2026-12-29、16 文件）：
+  `kernelsrc/components/ark_vfs/{include,port,fsdrv/fat,fsdrv/ext2}`；`fsdrv/littlefs` 不同步（主仓走自己的
+  littlefs 桥）。
+- **主仓 littlefs 权限/时间**：`kernelsrc/src/arkrtos_fs.c` 新增 chmod/utimes/stat_meta 门面与自定义 attr
+  读写（magic + mode + mtime 共 8 字节，只报告不拦截）；`kernelsrc/src/arkrtos_vfs_lfs.c` 桥填 chmod/utimes
+  回调、`stat` 报权限位与 mtime；`kernelsrc/include/arkrtos_fs.h`/`arkrtos_vfs.h` 声明。
+- **主仓 VFS FAT/ext2 挂载与 QEMU `ram1`**：`kernelsrc/src/arkrtos_vfs.c` 新增 FAT/ext2 挂载入口
+  （`ARKRTOS_USE_VFS_FAT`/`ARKRTOS_USE_VFS_EXT2` 守卫）；`board/qemu_loongarch64/drvblk.c`/`.h` 新增第二块
+  4 MB RAM 盘 `ram1`；`example/qemu_loongarch64/main.c` 启动自证对 `ram1` 格式化 FAT16、挂 `/mnt/fat`、
+  写 `hi.txt` 读回比对；`Kconfig.features`/`Kconfig.qemu_loongarch64`/`qemu_loongarch64_defconfig`、
+  `board/qemu_loongarch64/arkrtos_board_config.h`（genboard 重新生成，`CHIP_RAM_SIZE` 20 MB）与其余 example
+  Makefile/uvprojx/sources.mk 同步开关。
+- **Linux ABI 修复**（`kernelsrc/src/arkrtos_linux_abi.c`，+596/−24 行）：`utimensat` NULL 路径走 fd 路径；
+  `LX_MAX_FD` 8→32（`F_DUPFD`/`F_DUPFD_CLOEXEC`、`RLIMIT_NOFILE`、select）；landlock `LX_LL_MAX` 2→8、
+  `LX_LL_LAYER_MAX` 3→8、`LX_LL_FS_SUPPORTED 0x1FFF`（只执法 READ/WRITE）；`lx_execve` 相对路径按 cwd 归一；
+  `O_TMPFILE`（隐藏名 + fd 标记 unlinked，close 删）与打开中文件 unlink 延迟删除；`SIOCGIF*` 只读 ioctl 族与
+  `LX_EADDRNOTAVAIL 99`。
+- **port/测试**：`kernelsrc/port/loongarch/la64/arkrtos_port.c`、`kernelsrc/include/arkrtos_features.h` 配套；
+  `kernelsrc/tests/test_fs_host.c`/`test_vfs_lfs_host.c`/`test_linux_abi_host.c` 新增 T133 断言（littlefs
+  chmod/utimes/持久化、utimensat NULL、F_DUPFD、`LX_MAX_FD=32`、landlock `0x1FFF`、execve 相对路径、
+  `O_TMPFILE`/延迟删除、`SIOCGIF*` 等），条数只增不减。
+- 工具：`tools/kconfig/genboard.py`（T133 板级项）、`tools/sync_ark_vfs.py`（`COPY_MAP` 扩展）。
+
+### 4.2 提交链
+
+- 判据冻结 `52ef26a` → 实现提交 → 回填（本提交）。ark_vfs 上游：`0482e38`、`1c35d2c`、`4133cab`（已推）。
+
+### 4.3 构建与几何自证
+
+- 动态档镜像按 §2.1 参数 + §1.3 第 1 条探针头与 `-Os` 重编：`EXIT=0`、`grep -cE "warning: |error: "` = 0。
+- `tools/kconfig/genboard.py --board qemu_loongarch64 --check`：`is up to date`（rc 0），生成头
+  `ARKRTOS_PAGING_APPS_MAX` 为 `4u`。
+- `tools/sync_ark_vfs.py --check`：`未变 16 个 / 新增 0 / 更新 0 / 删除 0`，一致（rc 0）。
+- 同参数短 boot（DONE 4.1s）串口：`[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、`[FS] format rc=0`、
+  `[FS] vfs_init rc=0`、`[FS] write rc=0 read rc=0 len=17 -> match`、`[FS] cap write rc=0 bytes=655360 read
+  len=655360 -> match`、`[FS] blk ram1 found=1 init=1 size=4194304`、`[FS] fat format rc=0`、
+  `[FS] fat mount rc=0`、`[FS] fat write rc=0 read rc=0 len=7 -> match`、`[FS] ls /mnt/fat: hi.txt size=7`、
+  `[FS] ls /proc`（`self`/`net`/`sys` + `1..17` 数字目录）、`[FS] proc entries self=1 net=1 sys=1 pid=1`、
+  `[FS] /proc/self/stat rc=0 fields=53`、`[FS] /proc/filesystems rc=0 fat=1 ext2=1 lfs=1`、`[FS] PASS`；
+  交互 `cat /mnt/fat/hi.txt` → `fat ok`；`/proc/filesystems` 61 B。
+- ext2 仅宿主测试（QEMU 不演示）。
+
+### 4.4 ark_vfs 独立仓五脚本（全部 rc 0）
+
+- `tests/run_host_tests.sh`：`ark_vfs tests: 322 checks, 0 failures`
+- `ports/arkrtos/tests/run_port_tests.sh`：`port tests: 195 checks, 0 failures`（含 `/proc` 层次树断言）
+- `fsdrv/littlefs/tests/run_littlefs_tests.sh`：`littlefs tests: 204 checks, 0 failures`
+- `fsdrv/fat/tests/run_fat_tests.sh`：`fat tests: 505 checks, 0 failures`
+- `fsdrv/ext2/tests/run_ext2_tests.sh`：`128 checks, 0 failures`
+
+### 4.5 主仓宿主断言（32 位 mingw gcc）
+
+- `linuxabi` 15 235 checks / 0 failed、`linuxabifork` 17 906 checks / 0 failed、`linuxabifutex` 16 435 checks /
+  0 failed（均不低于 T132 读数 14 630 / 17 319 / 15 830）；另 `linuxabi64sock` 24 361 checks / 0 failed、
+  `linuxabisocket` 24 844 checks / 0 failed；`test_fs_host` 两档（fs / fsnofs）rc 0。
+
+### 4.6 Boot A 读数（28 cases，耗时 1776.4 s；43 项 PUT 9 787 997 B）
+
+27 条正向全部 exit 0、`enosys=0 efault=0`；另 1 条反假绿 127、1 条只读拒绝。下表 `handled` 为每命令后
+`lxstat` 读数：
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | 输出与产物核对 |
+|---|---|---|---|
+| `/mnt/ram/bzip2 -k /mnt/ram/t_bz.txt` | 0 | 64 | 生成 `t_bz.txt.bz2` 49 B |
+| `/mnt/ram/xz --version` | 0 | 60 | `xz (XZ Utils) 5.8.5`、`liblzma 5.8.5` |
+| `/mnt/ram/xz -k /mnt/ram/t_xz.txt` | 0 | 128 | 生成 `t_xz.txt.xz` 72 B |
+| `/mnt/ram/xz -dc /mnt/ram/t_xz.txt.xz` | 0 | 99 | 输出 `xz-ok` |
+| `/mnt/ram/zstd -dc /mnt/ram/t_zs.txt.zst` | 0 | 155 | 输出 `zstd-ok` |
+| `/mnt/ram/gzip -k /mnt/ram/t_gz.txt` | 0 | 51 | 生成 `t_gz.txt.gz` 37 B |
+| `/mnt/ram/lz4 -dc /mnt/ram/t_lz.txt.lz4` | 0 | 127 | 输出 `lz4-ok` |
+| `/mnt/ram/pigz -k /mnt/ram/t_pg.txt` | 0 | 131 | 生成 `t_pg.txt.gz` 37 B |
+| `/mnt/ram/lzop -k /mnt/ram/t_lzo.txt` | 0 | 78 | 生成 `t_lzo.txt.lzo` 70 B |
+| `/mnt/ram/dos2unix -n /mnt/ram/crlf.txt /mnt/ram/lf.txt` | 0 | 45 | 后续 `xxd -p lf.txt` 输出 `610a620a`（exit 0，33） |
+| `/mnt/ram/unix2dos -n /mnt/ram/lines.txt /mnt/ram/dos.txt` | 0 | 45 | 后续 `xxd -l 8 dos.txt` 含 `0d0a`（`6261 6e61 6e61 0d0a`，exit 0，34） |
+| busybox sh：`cd /mnt/ram; ./cpio -o -H newc < cpiolist > x.cpio` | 0 | 94 | 生成 `x.cpio` |
+| busybox sh：`cd /mnt/ram; ./cpio -it < x.cpio` | 0 | 85 | 输出含 `lines.txt` |
+| busybox sh：`/mnt/ram/ed -s /mnt/ram/lines.txt < /mnt/ram/ed.script` | 0 | 143 | 生成 `ed.out` |
+| busybox sh：`/mnt/ram/grep apricot /mnt/ram/ed.out` | 0 | 239 | 输出 `apricot` |
+| `/mnt/ram/flex --version` | 0 | 39 | `flex 2.6.4` |
+| `/mnt/ram/bison --version` | 0 | 31 | `bison (GNU Bison) 3.8.2` |
+| `/mnt/ram/xxd -l 4 /mnt/ram/lines.txt` | 0 | 34 | `bana` |
+| `/mnt/ram/time --version` | 0 | 27 | 含 `Gordon` |
+
+- `ls /mnt/ram` 观测：entries 57→58→59→60→61，新增产物同上表。
+- 镜像口径：Boot A 跑于 landlock 修复后镜像（17:16 构）；之后只增 ifconfig 用只读 `SIOCGIF*` ioctl 并重编
+  （Boot A 命令不调用该族），Boot B 与短 boot 使用最终镜像。
+- 既有基线噪声：启动夹具 36 条 `FAIL` 文本（见 §1.3 第 8 条），不在本批判据内。
+
+### 4.7 Boot B 读数（8 cases，耗时 1010.3 s；15 项 PUT 6 420 380 B）
+
+8 条全部 exit 0、`enosys=0 efault=0`：
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | handled | 输出核对 |
+|---|---|---|
+| `/mnt/ram/ps --version` | 102 | `ps from procps-ng 4.0.8` |
+| `/mnt/ram/ps` | 374 | 表头 `PID TTY TIME CMD` + `task1..task20` 共 20 行 |
+| `/mnt/ram/vmstat` | 102 | 表头 + 数据行 `2 14 0 768 0 0 0 0 0 0 0 0 4 4 93 0 0 0` |
+| `/mnt/ram/pgrep task1` | 272 | 输出 `1, 11..19` |
+| `/mnt/ram/netstat -r` | 57 | `Kernel IP routing table` 表头，无 `/proc/net/route` 报错 |
+| `/mnt/ram/ifconfig -a` | 48 | `lo: flags=73<UP,LOOPBACK,RUNNING> mtu 65536`、`inet 127.0.0.1 netmask 255.0.0.0`、`loop txqueuelen 1000`、RX/TX 计数行 |
+| `/mnt/ram/free` | 79 | `Mem: 768 0 768 0 0 768`、`Swap: 0 0 0` |
+| `/mnt/ram/uptime` | 77 | `00:05:33 up 5 min, 0 users, load average: 0.00, 0.00, 0.00` |
+
+### 4.8 反假绿（2 条）
+
+| 命令 | 结果 | 说明 |
+|---|---|---|
+| `exec /mnt/ram/xz --version`（去 `LD_LIBRARY_PATH`） | exit 127、kind=cannot-open、handled=3、enosys=0 efault=0 | `cannot open shared object file`，未静默成功 |
+| `chmod 600 /proc/version` | `chmod: FAILED (-9: read-only)` | 非成功、报拒绝；Ark shell 命令回字符串无退出码 |
+
+### 4.9 局部检查读数
+
+- `tools/warn_gate.py`（32 位 mingw gcc）：`WARN-GATE OK`（322 个宿主可编 TU、零告警），EXIT=0。
+- `tools/kconfig/genboard.py --board qemu_loongarch64 --check`：`is up to date`（`4u`）。
+- `tools/stack_guard_gate.py`：rc=1，唯一失败 `FAIL: D RV32 ON 编不过 arkrtos_port.c：`；环境原因（本机 RV32
+  fallback 编译器启动即 rc=127），按 §2.7 如实登记，未绕过门禁。
+- `ci_gate.check_encoding_eol()` / `ci_gate.check_doc_index()`（读暂存区与磁盘，三项全过 PASSED=3 FAILURES=0）：
+  `ok   encoding  all own sources decode as utf-8 (1 vendored file(s) still GBK)`；
+  `ok   mixed-eol  no file mixes CRLF and LF`；
+  `ok   doc-index  all 240 docs pages are indexed (zh + en), and every en link resolves`。
+- 未跑全量 `ci_gate` / `coverage_gate.py`（须用户明确许可）；未改门禁脚本、覆盖率基线、档位集合。
+
+### 4.10 偏离与边界登记
+
+- 判据数值偏离如实登记（不改 §2）：窗口 `APP_SIZE` 12 MB→512 MB + `-Os`（§1.3 第 1 条）、`CHIP_RAM_SIZE`
+  16→20 MB（第 2 条）、`SIOCGIF*` 只读 ioctl 新增（第 5 条）、pgrep 用真实 comm `task1`（第 6 条）、
+  stack_guard RV32 环境故障（第 11 条）。
+- 诚实边界沿用 §1.2：权限位只报告不拦截；landlock 只执法 READ/WRITE 两位；FAT 不支持 LFN 写与 exFAT；
+  ext2 只读且只宿主测试；`/proc/sys` 只读展示。
+- 未提交临时探针/样本副本/夹具/日志/构建日志；未改 `.gitignore`；仓库根未跟踪历史文件未触碰。
