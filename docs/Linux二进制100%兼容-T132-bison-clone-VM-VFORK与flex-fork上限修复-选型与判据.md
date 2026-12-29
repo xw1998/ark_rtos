@@ -78,6 +78,27 @@ flex/bison 两条 `-o` 命令；其余程序、样本与判据不动。
 6. **不含本机路径**：新增/修改文档不写本机绝对路径、工具链路径、探针路径；中文配英文
    （README en 行同步）；不用 ASCII 示意图。
 
+## 1.3 勘误（实现与实测后登记；不改 §2 判据数值）
+
+1. **并发空间上限 2→4 而非 3**：flex `-o` 路径上连续 fork 3 次（父 + 3 个 filter 子 = 4 个并发空间，
+   探针实测 `pmap elf` 期间 `spaces=4 last=2`），`ARKRTOS_PAGING_APPS_MAX` 实际取 **4**
+   （不是 §1.2/§2.1 写的 3），生成头为 `4u`，`pmap space` 输出 `spaces=4`。
+2. **4 个空间需开 COW 共享页帧**：§2.1 原写 COW 保持默认关；实测无 COW 的整块复制会让 4 个空间
+   超出 4096 帧池，构建时加 `-DARKRTOS_USE_PAGING_COW=1`。并在 fork/exec 挑新空间前回收
+   没有活任务绑定的死亡空间帧（`elf_release_dead_spaces()`），避免上一轮子进程退出后留占帧池。
+3. **APPS_MAX=4 不与 ASID 档并用**：4 × 2 way = 8 > 6（way 6/7 留给两条 UART 页），
+   ASID 档（默认关）打开时既有编译断言直接 `#error` 拒绝。
+4. **bison pkgdata 实际 26 个文件**：`m4sugar` 2 个 + `skeletons` 24 个（不是 §2.2 写的 5 个）；
+   Boot A 实际上传 31 项、共 5 008 780 B。
+5. **flex `-o` 超出 shell `exec` 的 30 s 等待窗口**：串口打出
+   `still running after 30000 ms, prompt is back`，随后用 `wait 10 0` 取回
+   `task 10 exited (exit code 0)`；判据要求的退出码 0 仍成立。
+6. **execve 原地换镜像的活内核栈页延迟清零**：vfork 子任务的 trap 帧与内核 C 栈落在
+   `child_stack` 上（可执行区内），`elf_reset_space()` 当场清零会把正在跑的内核栈抹成 0；
+   改为跳过当前内核栈活区、其余页延迟到最外层 trap 出口再清
+   （`arkrtos_port_paging_exec_clear()` / `arkrtos_port_paging_exec_keep()`，由
+   `s_in_trap == 1` 的最外层 trap 守卫）。
+
 ## 2. 判据（正向 + 反假绿，数值冻结）
 
 1. **构建与几何自证**：动态档镜像按 T131 同一组构建参数重编（`WIN_VA=0x120000000`、
