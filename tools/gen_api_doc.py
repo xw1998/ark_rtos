@@ -233,7 +233,7 @@ def gen_markdown():
         sections.append("\n".join(buf))
 
     out.extend([u"## 目录", u""] + index + [u"", u"---", u""] + sections)
-    with open(OUT_MD, "w", encoding="utf-8") as f:
+    with open(OUT_MD, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out))
     print("[2/2] 已生成 Markdown API 参考: %s" % os.path.relpath(OUT_MD, ROOT))
 

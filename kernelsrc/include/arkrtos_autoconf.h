@@ -589,6 +589,12 @@
 #ifndef ARKRTOS_USE_VFS
 #define ARKRTOS_USE_VFS 1
 #endif
+#ifndef ARKRTOS_USE_VFS_EXT2
+#define ARKRTOS_USE_VFS_EXT2 0
+#endif
+#ifndef ARKRTOS_USE_VFS_FAT
+#define ARKRTOS_USE_VFS_FAT 0
+#endif
 #ifndef ARKRTOS_USE_VFS_LFS
 #define ARKRTOS_USE_VFS_LFS 1
 #endif

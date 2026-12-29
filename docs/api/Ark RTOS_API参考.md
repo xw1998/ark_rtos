@@ -11,7 +11,7 @@
 - [board/qemu_loongarch32/drvblk.h](#boardqemu_loongarch32drvblkh)（7 项）
 - [board/qemu_loongarch64/arkrtos_board.c](#boardqemu_loongarch64arkrtos_boardc)（1 项）
 - [board/qemu_loongarch64/arkrtos_board.h](#boardqemu_loongarch64arkrtos_boardh)（3 项）
-- [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（7 项）
+- [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（8 项）
 - [board/qemu_mps2_an386/arkrtos_board.c](#boardqemu_mps2_an386arkrtos_boardc)（1 项）
 - [board/qemu_mps2_an386/arkrtos_board.h](#boardqemu_mps2_an386arkrtos_boardh)（2 项）
 - [board/qemu_riscv32/arkrtos_board.c](#boardqemu_riscv32arkrtos_boardc)（7 项）
@@ -50,7 +50,7 @@
 - [kernelsrc/include/arkrtos_devid.h](#kernelsrcincludearkrtos_devidh)（9 项）
 - [kernelsrc/include/arkrtos_dt.h](#kernelsrcincludearkrtos_dth)（11 项）
 - [kernelsrc/include/arkrtos_ed25519.h](#kernelsrcincludearkrtos_ed25519h)（1 项）
-- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（18 项）
+- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（19 项）
 - [kernelsrc/include/arkrtos_export.h](#kernelsrcincludearkrtos_exporth)（3 项）
 - [kernelsrc/include/arkrtos_fdt.h](#kernelsrcincludearkrtos_fdth)（22 项）
 - [kernelsrc/include/arkrtos_fdt_console.h](#kernelsrcincludearkrtos_fdt_consoleh)（4 项）
@@ -58,10 +58,10 @@
 - [kernelsrc/include/arkrtos_fdt_res.h](#kernelsrcincludearkrtos_fdt_resh)（4 项）
 - [kernelsrc/include/arkrtos_fi.h](#kernelsrcincludearkrtos_fih)（17 项）
 - [kernelsrc/include/arkrtos_flashapp.h](#kernelsrcincludearkrtos_flashapph)（7 项）
-- [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（31 项）
+- [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（34 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（106 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（108 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
@@ -97,7 +97,7 @@
 - [kernelsrc/include/arkrtos_svc_abi.h](#kernelsrcincludearkrtos_svc_abih)（4 项）
 - [kernelsrc/include/arkrtos_svc_call.h](#kernelsrcincludearkrtos_svc_callh)（20 项）
 - [kernelsrc/include/arkrtos_swap_rollback.h](#kernelsrcincludearkrtos_swap_rollbackh)（8 项）
-- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（13 项）
+- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（14 项）
 - [kernelsrc/include/arkrtos_tickless.h](#kernelsrcincludearkrtos_ticklessh)（6 项）
 - [kernelsrc/include/arkrtos_trust.h](#kernelsrcincludearkrtos_trusth)（6 项）
 - [kernelsrc/include/arkrtos_ulog.h](#kernelsrcincludearkrtos_ulogh)（5 项）
@@ -105,7 +105,7 @@
 - [kernelsrc/include/arkrtos_ushell_upcall.h](#kernelsrcincludearkrtos_ushell_upcallh)（5 项）
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
-- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（55 项）
+- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（58 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（14 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（9 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（21 项）
@@ -113,7 +113,7 @@
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
 - [kernelsrc/port/loongarch/la32/arkrtos_port.c](#kernelsrcportloongarchla32arkrtos_portc)（12 项）
-- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（129 项）
+- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（131 项）
 - [kernelsrc/port/riscv/rv32imac/arkrtos_port.c](#kernelsrcportriscvrv32imacarkrtos_portc)（18 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_app_main.c](#kernelsrcsdkapp_sdkarkrtos_app_mainc)（1 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_stdio.c](#kernelsrcsdkapp_sdkarkrtos_stdioc)（4 项）
@@ -138,7 +138,7 @@
 - [kernelsrc/src/arkrtos_cfg.c](#kernelsrcsrcarkrtos_cfgc)（1 项）
 - [kernelsrc/src/arkrtos_cpp.c](#kernelsrcsrcarkrtos_cppc)（1 项）
 - [kernelsrc/src/arkrtos_dev.c](#kernelsrcsrcarkrtos_devc)（1 项）
-- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（24 项）
+- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（26 项）
 - [kernelsrc/src/arkrtos_eset.c](#kernelsrcsrcarkrtos_esetc)（1 项）
 - [kernelsrc/src/arkrtos_exports.c](#kernelsrcsrcarkrtos_exportsc)（1 项）
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
@@ -154,7 +154,7 @@
 - [kernelsrc/src/arkrtos_paging.c](#kernelsrcsrcarkrtos_pagingc)（28 项）
 - [kernelsrc/src/arkrtos_smp.c](#kernelsrcsrcarkrtos_smpc)（1 项）
 - [kernelsrc/src/arkrtos_smp_sched.c](#kernelsrcsrcarkrtos_smp_schedc)（6 项）
-- [kernelsrc/src/arkrtos_task.c](#kernelsrcsrcarkrtos_taskc)（9 项）
+- [kernelsrc/src/arkrtos_task.c](#kernelsrcsrcarkrtos_taskc)（10 项）
 - [kernelsrc/src/arkrtos_tickless.c](#kernelsrcsrcarkrtos_ticklessc)（1 项）
 - [kernelsrc/src/arkrtos_vfs_lfs.c](#kernelsrcsrcarkrtos_vfs_lfsc)（3 项）
 
@@ -412,6 +412,16 @@ T123（按用户授权「扩卷到能同时放下 bash/tar/lua5.4/sqlite3」）
 ```
 
 擦除单位（与 littlefs 的 block size 一致）
+
+### `#define ARKRTOS_QEMU_BLK_RAM1_NAME   "ram1" #define ARKRTOS_QEMU_BLK_R`
+
+```c
+#define ARKRTOS_QEMU_BLK_RAM1_NAME   "ram1" #define ARKRTOS_QEMU_BLK_RAM1_SIZE   (4u * 1024u * 1024u)
+```
+
+第二块盘 ram1：RAM 语义的字节可写块设备（FAT 卷），4 MiB。
+与 ram0 的 NOR 语义不同，写允许覆盖任意字节；erase_unit=1（块层要求
+擦除单位非 0 且为 2 的幂），erase 把区间填 0xFF。
 
 ### `int32 arkrtos_board_blk_init(void);`
 
@@ -5145,6 +5155,24 @@ ARKRTOS_ELF_ERR_NOMEM（帧池不够或任务表满）/ ARKRTOS_ELF_ERR_PARAM
 调用者必须是降权（is_priv == 0）用户任务；内核任务没有窗口。
 > 说明：只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。
 
+### `int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stac`
+
+```c
+int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stack, int32 *p_child_task, uint32 *p_child_space);
+```
+
+**复制当前任务并让子任务从指定用户栈起跑（T132：CLONE_VM|CLONE_VFORK）**
+- `p_svc_ctx`：当前任务这次系统调用的 trap 帧（模板）
+- `child_stack`：子任务用户栈顶（非 0、16 字节对齐）
+- `p_child_task`：可为 0；成功时写回子任务号
+- `p_child_space`：可为 0；成功时写回子任务绑定的空间号
+**返回**：同 arkrtos_elf_fork；child_stack 为 0 或未对齐时 PARAM
+走与 arkrtos_elf_fork 同一条「挑空间 / 复制 / 登记 / 台账」路径，
+差别只在子初始帧：造在子空间里 child_stack - 帧长（SP = child_stack、
+a0 = 0、其余寄存器继承父）。这是 fork 复制语义，不共享地址空间，
+也不挂起父进程（边界见 T132 判据）。
+> 说明：只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。
+
 ### `int32 arkrtos_elf_thread(void *p_svc_ctx, unsigned long child_stack, u`
 
 ```c
@@ -6011,6 +6039,44 @@ int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir);
 - `size`：receives the size in bytes, 0 for a directory (may be NULL)
 - `is_dir`：receives 1 for a directory, 0 for a file (may be NULL)
 **返回**：0 on success, -1 on failure (nothing mounted, bad path, not found)
+
+### `int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mti`
+
+```c
+int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mtime);
+```
+
+**Permission bits and mtime of one entry (littlefs custom attribute).**
+- `path`：absolute path inside the volume
+- `perm`：receives the ARK_S_PERM permission bits (mode & 0x0FFF); may
+be NULL.  An entry without a stored attribute reports the
+defaults (0644 file / 0755 directory) the mount policy uses.
+- `mtime`：receives the stored modification time in seconds; may be
+NULL.  Absent attribute reports 0 ("the volume keeps no
+time" for this entry), not 1970-01-01.
+**返回**：0 on success, -1 on failure (nothing mounted, bad path, not found)
+
+### `int32 arkrtos_fs_chmod(const char *path, uint32 perm);`
+
+```c
+int32 arkrtos_fs_chmod(const char *path, uint32 perm);
+```
+
+**Replace the permission bits of one entry, keeping its mtime.**
+- `perm`：only the low 12 bits (ARK_S_PERM) are stored; the type bits
+are implied by the entry itself.  The bits are reported by
+stat/readdir; they are not enforced (no permission model).
+**返回**：0 on success, -1 on failure; arkrtos_fs_last_error() has the cause
+
+### `int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec);`
+
+```c
+int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec);
+```
+
+**Replace the stored modification time of one entry (seconds),**
+keeping its permission bits.
+**返回**：0 on success, -1 on failure; arkrtos_fs_last_error() has the cause
 
 ### `int32 arkrtos_fs_truncate(const char *path, uint32 size);`
 
@@ -7595,7 +7661,7 @@ inherited - that IS fork.
 int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space, unsigned long child_sp, unsigned long child_tls, unsigned long *p_frame_va);
 ```
 
-**Build a new thread's first trap frame on its own user stack (U-25)**
+**Build a child's first trap frame on its own user stack (U-25 / T132)**
 - `p_exc_ctx`：parent's syscall trap frame (the template)
 - `space`：the (shared) space the thread is bound to
 - `child_sp`：the child's user stack top (16-byte aligned, non-zero)
@@ -7613,7 +7679,8 @@ The pair holding that VA is taken from the pool and zeroed first:
 a fresh pair may carry someone else's bytes, and a thread must not
 start on a window into another task's memory.  Pages the child
 spills below the frame are demand-faulted as usual.
-> 说明：Only exists when ARKRTOS_USE_LINUX_THREAD == 1.
+> 说明：Only exists when ARKRTOS_USE_LINUX_FORK == 1 (thread profile T132
+reuses it for CLONE_VM|CLONE_VFORK on a separate stack).
 
 ### `int32 arkrtos_port_paging_map_shared(unsigned long va, unsigned long l`
 
@@ -7758,6 +7825,34 @@ pages, and installs the entry writable again.  Frames are not
 returned to the pool - see the implementation note.
 > 说明：只在 ARKRTOS_USE_PAGING_DEMAND == 1 时存在；关档时 mmap 对 MAP_FIXED
 仍回 -ENOSYS（不偷偷降级成「在别处分配」）。
+
+### `int32 arkrtos_port_paging_exec_clear(unsigned long va, unsigned long l`
+
+```c
+int32 arkrtos_port_paging_exec_clear(unsigned long va, unsigned long len);
+```
+
+**execve 可执行区清零（跳过当前内核栈活区，余下延迟到 trap 出口）**
+- `va`：window VA, 4 KB aligned
+- `len`：byte count (> 0, 4 KB aligned)
+**返回**：0 = done; -1 = bad argument / outside the window
+与 arkrtos_port_paging_discard 同一套清零语义，区别只有一条：
+当前内核正跑在被清范围里的页（clone/vfork 子任务的 child_stack
+落在可执行区时，trap 帧与内核 C 栈就在那里）不能当场清。那几页
+登记为延迟页，等 trap 出口站到内核静态栈上再清；装载器写过的
+延迟页由 arkrtos_port_paging_exec_keep() 标成保留。
+> 说明：只在 ARKRTOS_USE_PAGING_DEMAND == 1 时存在；关档时宏回 -1。
+
+### `void arkrtos_port_paging_exec_keep(unsigned long va, unsigned long len`
+
+```c
+void arkrtos_port_paging_exec_keep(unsigned long va, unsigned long len);
+```
+
+**把 [va, va+len) 命中的延迟页标成「新镜像内容，不许再清」**
+- `va`：起始 VA
+- `len`：字节数（不要求对齐，按页取交集）
+装载器每次往窗口拷入/清零后调用；当前没有延迟页时为无害空操作。
 
 ### `unsigned long arkrtos_port_paging_window_va(void);`
 
@@ -12916,8 +13011,21 @@ unsigned long arkrtos_cpu_fault_kill(uint32 fault_type);
 **返回**：可恢复的任务栈指针（非 0 时由板级层 resume_task 完成切换）；0 = 无可切换任务
 > 说明：与 arkrtos_cpu_fault_handler 的唯一差别是**不重启**：重启会回到同一条
 违规指令上，形成无限重启。fork 出来的子任务被摘掉后，父进程 wait4 照常
-收尸（收尾里调了 arkrtos_linux_abi_on_task_exit）。只有
-ARKRTOS_USE_PAGING_MPROTECT=1 时才存在这个符号。
+收尸（收尾里调了 arkrtos_linux_abi_on_task_exit）。
+ARKRTOS_USE_PAGING_MPROTECT=1 或 (PAGING=1 && ELF=1) 时存在这个符号
+（后者是 T131：动态 ELF 用户任务故障同样要终止而不是重启）。
+
+### `unsigned long arkrtos_cpu_fault_kill_sig(uint32 fault_type, int32 sig)`
+
+```c
+unsigned long arkrtos_cpu_fault_kill_sig(uint32 fault_type, int32 sig);
+```
+
+**同 arkrtos_cpu_fault_kill，但按调用方给的信号号记账（T131）**
+- `fault_type`：故障类型（只用于记录）
+- `sig`：信号号（11=SIGSEGV、4=SIGILL、5=SIGTRAP）
+> 说明：退出码落成「被信号终止」：exit_code = sig、exit_by_signal = 1，
+fork 父进程的 wait4 因此报 WIFSIGNALED(sig)。
 
 ## kernelsrc/include/arkrtos_tickless.h
 
@@ -13585,6 +13693,50 @@ ARK_E_IO 设备起不来；ARK_E_EXIST 该点已挂或已有卷占用；
 ARK_E_NOSYS 本构建未启用文件系统或 littlefs 桥（见 arkrtos_features.h）
 > 说明：必须先 arkrtos_vfs_init()。卷格式不对（未 format）会返回 ARK_E_IO：
 挂载不格式化，这是有意的——格式化是破坏性动作，得有人明确下令。
+
+### `int32 arkrtos_vfs_mount_fat(const char *dev, uint32 offset, uint32 siz`
+
+```c
+int32 arkrtos_vfs_mount_fat(const char *dev, uint32 offset, uint32 size, const char *target);
+```
+
+**把一块设备窗口作为 FAT（12/16/32）卷挂到 target。**
+- `dev`：已注册的块设备名
+- `offset`：卷在设备内的起始字节
+- `size`：卷长度，0=到设备末尾
+- `target`：挂载点，如 "/mnt/fat"
+**返回**：0=成功；ARK_E_INVAL 参数/窗口非法；ARK_E_NOENT 设备不存在；
+ARK_E_IO 设备起不来或卷不是 FAT；ARK_E_EXIST 该点已挂或已有 FAT 卷占用；
+ARK_E_BUSY 后端被占用；ARK_E_NOSYS 本构建未启用 VFS
+> 说明：必须先 arkrtos_vfs_init()。FAT 只有一个静态卷状态，同一时刻只挂一卷；
+挂载不格式化：未格式化的窗口返回 ARK_E_IO（或 ARK_E_INVAL）。
+该文件系统的 chmod/chown/utimes 无回调，返回 ARK_E_NOSYS。
+
+### `int32 arkrtos_vfs_mount_ext2(const char *dev, uint32 offset, uint32 si`
+
+```c
+int32 arkrtos_vfs_mount_ext2(const char *dev, uint32 offset, uint32 size, const char *target);
+```
+
+**把一块设备窗口作为只读 ext2 卷挂到 target。**
+**返回**：同 arkrtos_vfs_mount_fat()；任何写/创建/删除返回 ARK_E_ROFS。
+> 说明：ext2 只读且只有一个静态卷状态；同样要求先 arkrtos_vfs_init()。
+
+### `int32 arkrtos_vfs_format_fat(const char *dev, uint32 offset, uint32 si`
+
+```c
+int32 arkrtos_vfs_format_fat(const char *dev, uint32 offset, uint32 size, uint8 fat_type, uint8 sectors_per_cluster);
+```
+
+**把一块设备窗口格式化成 FAT 卷（破坏性；不留下挂载）。**
+- `dev`：已注册的块设备名
+- `offset`：卷窗口起始字节
+- `size`：卷窗口长度（0=到设备末尾），至少 64 个 512 B 扇区
+- `fat_type`：0=按容量自动选，12/16/32=指定类型
+- `sectors_per_cluster`：1/2/4/.../128，0 当作 1
+**返回**：0=成功；ARK_E_INVAL 参数/几何非法；ARK_E_NOENT 设备不存在；
+ARK_E_IO 写入被后端拒绝；ARK_E_BUSY 已有 FAT 卷在挂载；
+ARK_E_NOSYS 本构建未启用 VFS
 
 ### `int32 arkrtos_vfs_umount(const char *target);`
 
@@ -15889,7 +16041,8 @@ int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space, unsigned l
 刚还回来的，线程不能从一个装着别人内容的窗口上起跑。
 非 SWAP 档帧池刚起来是干净的，但换出/换入一旦发生这个前提就不
 成立，所以清零是无条件的。
-> 说明：只在 ARKRTOS_USE_LINUX_THREAD == 1 时存在。
+> 说明：只在 ARKRTOS_USE_LINUX_FORK == 1 时存在（T132 起线程档与
+vfork 形态共用它）。
 
 ### `static int32 la_pg_demand_fault(unsigned long badv) {`
 
@@ -15949,6 +16102,24 @@ Nothing here frees frames back to the pool: a space's frames are
 already only borrowed (see the note above map_span), and a discard
 that silently shrank the pool would make the next allocation fail
 somewhere unrelated to this call.
+
+### `static void la_exec_note_trap(void *p_frame) {`
+
+```c
+static void la_exec_note_trap(void *p_frame) {
+```
+
+记下本次 trap 帧的顶端（= 异常发生时的原始 sp）：延迟清零的上界。
+只有最外层 trap 的帧才是 execve 要保护的那一帧：内核里嵌进来的 COW/缺页
+trap 帧比它更低，拿嵌套帧当上界会把外层帧留在延迟表之外、被当场清零。
+
+### `static la_frame_word *la_exec_deferred_finish(la_frame_word *f) {`
+
+```c
+static la_frame_word *la_exec_deferred_finish(la_frame_word *f) {
+```
+
+trap 出口：清掉未受保护的延迟页；帧压在待清页里就先拷进静态缓冲
 
 ### `int32 arkrtos_port_paging_map_shared(unsigned long va, unsigned long l`
 
@@ -16761,10 +16932,10 @@ ERA/ESTAT/BADI 只说明「在哪条指令、什么类型的错」，要定位�
 本函数只在致命路径上调用，不影响正常路径的性能与时序。
 - `frame`：出错上下文保存的帧
 
-### `static void la_fault_recover(void) {`
+### `static int32 la_fault_sig_from_ecode(uint32 ecode) {`
 
 ```c
-static void la_fault_recover(void) {
+static int32 la_fault_sig_from_ecode(uint32 ecode) {
 ```
 
 **App（PLV3）故障的统一收尾：记录 → 交内核恢复 → 不返回**
@@ -18170,7 +18341,7 @@ execve 档（start_task == 0）一个任务都不起，只把入口 / 栈指针 
 ### `static int32 elf_load(uint32 space, const char *path, int32 argc, char`
 
 ```c
-static int32 elf_load(uint32 space, const char *path, int32 argc, char *argv[], int32 envn, char *envp[], arkrtos_elf_info_t *p_info, uint32 start_task, unsigned long *p_tp) {
+static int32 elf_load(uint32 space, const char *path, int32 argc, char *argv[], int32 envn, char *envp[], arkrtos_elf_info_t *p_info, uint32 start_task, unsigned long *p_tp, uint32 reset_space) {
 ```
 
 **把一份 ELF 装进指定地址空间（可选择顺手起一个降权任务）**
@@ -18181,6 +18352,8 @@ static int32 elf_load(uint32 space, const char *path, int32 argc, char *argv[], 
 （execve 要把**当前任务自己**的镜像换掉，见
 arkrtos_elf_exec_replace）
 - `p_tp`：可为 0；非 0 时写回新镜像的 TLS 块地址（0 = 没有预置）
+- `reset_space`：1 = 校验通过、第一次写窗口前把可执行区的驻留页清零
+（execve 原地换镜像，见 elf_reset_space）；0 = 不动
 静态档与动态档的区别只在「要不要先装一个解释器、入口跳谁」：
 - 静态档：段按 e_vaddr 落位，入口就是 e_entry；
 - 动态档（PT_INTERP 存在，ARKRTOS_USE_DYNLOAD=1）：主程序照样落位，
@@ -18217,6 +18390,32 @@ envn/envp 原样交给 elf_load 铺到新程序栈上（argv 之后、auxv
 之前，与 Linux 同一布局）。校验（数量、数组非空、单项长度）
 都在 elf_load 里、动窗口之前做完，这里不另写一套。
 
+### `static int32 elf_fork_common(void *p_svc_ctx, unsigned long child_stac`
+
+```c
+static int32 elf_fork_common(void *p_svc_ctx, unsigned long child_stack, int32 *p_child_task, uint32 *p_child_space) {
+```
+
+**fork / vfork 共用实现（U-19 + T132）**
+- `p_svc_ctx`：当前任务这次系统调用的 trap 帧（同时是子空间里的同一 VA）
+- `child_stack`：0 = 子帧落在父帧的同一 VA（fork）；非 0 = 子帧造在
+child_stack 顶下（CLONE_VM|CLONE_VFORK，vfork 形态）
+- `p_child_task`：可为 0；成功时写回子任务号
+- `p_child_space`：可为 0；成功时写回子任务绑定的空间号
+实现顺序刻意是「先复制、后注册」：
+1) 挑一个没有活实例、且不是父自己的空间；
+2) 先释放它上一轮的帧（一定没有活实例），再整份复制父空间；
+3) 把父这次系统调用的 trap 帧写成子空间里的同一 VA（a0 = 0），
+或按 child_stack 在子栈顶下造帧（SP = child_stack、a0 = 0）；
+4) 最后才在一个临界区里注册任务、把 TCB 的窗口/栈/入口改成
+子任务自己的值、绑定空间。
+顺序不能反：register 会把任务直接挂进就绪集，而「降权 / 窗口
+写回 / 绑定」是它之后的事 —— 被 tick 切走就会得到一个跑在错帧
+上的半配置任务（与装载器那条路径同一个坑，见 elf_start_task）。
+前三步都可回滚（失败就把子空间还回池子）；第四步之后不再失败。
+child_stack 非 0 时栈字段沿用线程写法（只给栈顶、栈大小记 0、
+不布防栈底保护字），并在 bind_task 之后再写 stack_ptr（帧 VA）。
+
 ### `int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task, uint32 *p`
 
 ```c
@@ -18224,16 +18423,26 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task, uint32 *p_child_spa
 ```
 
 **复制当前任务（U-19：Linux clone/fork 的内核落地）**
-实现顺序刻意是「先复制、后注册」：
-1) 挑一个没有活实例、且不是父自己的空间；
-2) 先释放它上一轮的帧（一定没有活实例），再整份复制父空间；
-3) 把父这次系统调用的 trap 帧写成子空间里的同一 VA，a0 = 0；
-4) 最后才在一个临界区里注册任务、把 TCB 的窗口/栈/入口全部
-改成父的值、绑定空间。
-顺序不能反：register 会把任务直接挂进就绪集，而「降权 / 窗口
-写回 / 绑定」是它之后的事 —— 被 tick 切走就会得到一个跑在错帧
-上的半配置任务（与装载器那条路径同一个坑，见 elf_start_task）。
-前三步都可回滚（失败就把子空间还回池子）；第四步之后不再失败。
+见 elf_fork_common；child_stack == 0，子帧与父帧同一 VA。
+> 说明：只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。
+
+### `int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stac`
+
+```c
+int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stack, int32 *p_child_task, uint32 *p_child_space) {
+```
+
+**复制当前任务并让子任务从指定的用户栈起跑（T132：CLONE_VM|CLONE_VFORK）**
+- `p_svc_ctx`：当前任务这次系统调用的 trap 帧（模板）
+- `child_stack`：子任务的用户栈顶（非 0、16 字节对齐）
+- `p_child_task`：可为 0；成功时写回子任务号
+- `p_child_space`：可为 0；成功时写回子任务绑定的空间号
+**返回**：同 arkrtos_elf_fork；child_stack 为 0 或未对齐时 PARAM
+与 arkrtos_elf_fork 走同一条「挑空间 / 复制 / 登记 / 台账」路径，
+唯一差别是子初始帧造在子空间里 child_stack - 帧长（SP =
+child_stack、a0 = 0、其余寄存器继承父）。这是 fork 复制语义，
+不是真正共享地址空间的 vfork（父子各一份空间，边界见 T132 判据）。
+> 说明：只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。
 
 ### `int32 arkrtos_elf_thread(void *p_svc_ctx, unsigned long child_stack, u`
 
@@ -18283,8 +18492,12 @@ stack_bottom 以下（elf_check_range 已经守住），而 trap 帧与
 失败时窗口里可能已经躺着半个新镜像（与 arkrtos_elf_exec_space 同一
 口径）：旧镜像的段若已被覆盖就回不去了，所以调用者要按 Linux 的
 语义返回错误——这条路径上「失败」意味着程序状态已不可信。实际
-顺序是：先只校验（elf_check_image）再写，校验不过时窗口一个字节
+顺序是：先只校验（量镜像、判范围）再写，校验不过时窗口一个字节
 未动，旧镜像继续跑。
+T129：这块空间可能是 fork 克隆来的（整包留着父进程的驻留页），所以
+在校验通过、真正落笔之前先把可执行区的驻留页清零（reset_space = 1），
+新程序的堆/匿名 mmap 才能拿到真正的零页；否则旧程序的数据会留在新
+程序的零页里（xargs fork 后 exec tree 时 ld.so 断言失败就是这么来的）。
 
 ## kernelsrc/src/arkrtos_eset.c
 
@@ -18506,10 +18719,18 @@ SVC 的线程在现行 AMP 设计里到不了次核。别把这一档读成「�
 static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack, unsigned long ptid, unsigned long ctid, unsigned long tls) {
 ```
 
-**clone(2)：只做 fork，不做线程**
-只接受 flags == 0 或 SIGCHLD、child_stack == 0。CLONE_VM /
-CLONE_THREAD / CLONE_VFORK / CLONE_SETTLS / CLONE_FILES 等一律
--EINVAL —— 本内核没有共享地址空间的线程，也没有线程组。
+**clone(2)：fork 与成对 CLONE_VM|CLONE_VFORK，不做线程**
+接受 CSIGNAL 为 0 或 SIGCHLD，以及 CLONE_PARENT_SETTID /
+CLONE_CHILD_SETTID / CLONE_CHILD_CLEARTID（glibc 的 fork 发
+SIGCHLD|CHILD_SETTID|CHILD_CLEARTID）。
+T132 起另接受成对的 CLONE_VM|CLONE_VFORK：此时 child_stack 必须
+非 0 且 16 字节对齐，子初始帧造在 child_stack 顶下（走
+arkrtos_elf_fork_stack；按 fork 复制语义，不共享地址空间）；
+child_stack == 0 的 fork 形态保持原路径。只给 CLONE_VM 或只给
+CLONE_VFORK 仍 -EINVAL；CLONE_THREAD / CLONE_SETTLS / CLONE_FILES
+等一律 -EINVAL。
+CHILD_SETTID 写的是**子空间**那一份（fork 的副本），父内存不动；
+CLEARTID 登记到子任务退出时清零。
 成功时父返回子 pid（任务号），子返回 0（那一格已经在子帧里改好）。
 
 ### `static int32 lx_wait4(void *p_ctx) {`
@@ -19317,22 +19538,24 @@ int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out) {
 `@author xw`
 `@date 2026.05.03`
 
-### `unsigned long arkrtos_cpu_fault_kill(uint32 fault_type) {`
+### `unsigned long arkrtos_cpu_fault_kill_sig(uint32 fault_type, int32 sig)`
 
 ```c
-unsigned long arkrtos_cpu_fault_kill(uint32 fault_type) {
+unsigned long arkrtos_cpu_fault_kill_sig(uint32 fault_type, int32 sig) {
 ```
 
-**把「当前任务」直接摘掉并切走，不重启（U-22 的违规写路径）**
+**把「当前任务」直接摘掉并切走，不重启，按信号 sig 记账（T131）**
 - `fault_type`：故障类型（只用于记录）
+- `sig`：终止该任务的信号号（Linux 语义：11=SIGSEGV、4=SIGILL、5=SIGTRAP）
 **返回**：可恢复的任务栈指针（非 0 时由板级层 resume_task 完成切换）；
 0 表示没有可切换的任务，板级层应停机
 与 arkrtos_cpu_fault_handler() 的差别只有一条，但这条决定一切：
-**不调 arkrtos_task_recover_mark()**。mprotect 的违规写若按「重启
-该任务」处理，重启后第一条指令还是那次写，于是无限重启；按 Linux
-的默认动作（SIGSEGV = 终止）摘掉才对。fork 出来的子任务被摘掉后，
-父进程的 wait4 会照常收尸（arkrtos_linux_abi_on_task_exit 就在
-这里调），所以「子进程越界写被杀死、父进程看得见」是可断言的。
+**不调 arkrtos_task_recover_mark()**。故障若按「重启该任务」处理，
+重启后第一条指令还是那次故障，于是无限重启（T131 实测：动态 ELF
+程序在 ld.so 入口上重跑，指针变成垃圾，最后把内核拖进 refill
+fatal）；按 Linux 的默认动作（SIGSEGV/SIGILL/SIGTRAP = 终止）摘掉
+才对。fork 出来的子任务被摘掉后，父进程的 wait4 会照常收尸
+（arkrtos_linux_abi_on_task_exit 就在这里调）。
 收尾顺序与 arkrtos_task_kill_internal() 里那段一样，只是把
 「自己切走」换成「返回下一个任务的栈指针」：本函数是在异常里调用的，
 异常出口要靠返回的帧来 ertn，不能让 kill_internal 里那条
@@ -19340,6 +19563,16 @@ ARKRTOS_SWITCH_TASK() 在异常上下文中执行。
 资源回收（互斥锁交接、VFS 句柄）刻意不在这里做：与
 arkrtos_cpu_fault_handler() 的禁用分支同一取舍 —— 故障路径里不做
 文件 I/O，句柄由 arkrtos_vfs_app_open() 在下次打开时回收。
+
+### `unsigned long arkrtos_cpu_fault_kill(uint32 fault_type) {`
+
+```c
+unsigned long arkrtos_cpu_fault_kill(uint32 fault_type) {
+```
+
+**摘掉当前任务并切走，不重启（U-22：mprotect 违规写的处置；信号固定 SIGSEGV）**
+- `fault_type`：故障类型（只用于记录）
+**返回**：可恢复的任务栈指针（非 0 时由板级层 resume_task 完成切换）；0 = 无可切换任务
 
 ### `int32 arkrtos_stack_guard_check(int32 slot) {`
 
