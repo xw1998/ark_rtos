@@ -1493,6 +1493,9 @@ Honest boundaries: the password crosses the serial line in the clear; offline br
 
 `ARKRTOS_USE_PAGING_ASID` defaults to **0**; it requires `PAGES` and `PRIV`, and
 `APPS_MAX * LA_PG_WIN_WAYS <= 6` (ways 6/7 stay with the two UART pages).
+Since T132 the `qemu_loongarch64` board uses `APPS_MAX = 4` (flex concurrent spaces),
+so the ASID profile is not enabled on that board (4 x 2 ways = 8 > 6, rejected by the
+compile-time assert).
 
 Mapping: space `s` gets ASID `s + 1` and a **contiguous block of STLB ways** starting
 at `(s * LA_PG_WIN_WAYS) % 8`. One way holds 256 entries of 8 KB pairs = 2 MB, so the

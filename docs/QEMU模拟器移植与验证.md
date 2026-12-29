@@ -4128,7 +4128,7 @@ E–K 每条都带「把源改坏必须报错」的自检，报不出错就算 p
 |----|----|
 | 开关 | `ARKRTOS_USE_PAGING_ASID`（缺省 0；`EXTRA_CFLAGS=-DARKRTOS_USE_PAGING_ASID=1` 出独立镜像） |
 | 依赖 | `ARKRTOS_USE_PAGING` + `ARKRTOS_USE_PAGING_PAGES=1` + `ARKRTOS_USE_PRIV=1`（不满足直接 `#error`） |
-| 约束 | `ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS <= 6`（way 6/7 留给两条 UART 页）。默认几何：4 MB 窗口 = 2 条 way，`APPS_MAX = 2` 正好占满 way 0..3 |
+| 约束 | `ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS <= 6`（way 6/7 留给两条 UART 页）。默认几何：4 MB 窗口 = 2 条 way，`APPS_MAX` 最多 3（占满 way 0..5）；T132 起 `qemu_loongarch64` 板 `APPS_MAX = 4`（flex 并发空间），该板因此不与本档并用（4 × 2 way = 8 > 6，编译断言拒绝） |
 | 关档 | 宏展开回原值（`LA_PG_WIN_WAY_OF(s) → LA_PG_WIN_WAY`、`LA_PG_ASID_OF(s) → 0`、`LA_PG_DYN_G → 0`），`la_asid_*` 整段不编 |
 
 映射关系：空间 `s` → `ASID s+1`（ASID 0 留给内核默认视图）、**way 段基址

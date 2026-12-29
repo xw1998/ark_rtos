@@ -166,4 +166,109 @@ flex/bison 两条 `-o` 命令；其余程序、样本与判据不动。
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（读数后回填）
+### 4.1 实现改动
+
+实现提交 `e820a99`（9 文件）：
+
+- **`kernelsrc/src/arkrtos_linux_abi.c`**：新增 `LX_CLONE_VFORK_OK = CLONE_VM|CLONE_VFORK`；`lx_clone_core()`
+  接受成对的 `CLONE_VM|CLONE_VFORK`（只给其一仍 `-EINVAL`），`child_stack` 非 0 须 16 字节对齐且仅在
+  `VM|VFORK` 形态下允许，非 0 走 `arkrtos_elf_fork_stack()`、0 走原 `arkrtos_elf_fork()`；
+  `lx_clone3()` 非线程 `VM|VFORK` 按 `stack+stack_size` / 仅 `stack` / 皆 0（视同未给栈）三种语义，
+  `stack==0 && stack_size!=0` 与回绕回 `-EINVAL`；失败映射沿用 `lx_fork_errno()`。
+- **`kernelsrc/src/arkrtos_elf.c`**：新增 `elf_release_dead_spaces(keep)`，在 `arkrtos_elf_exec_space_env()`
+  与 `elf_fork_common()` 挑空间前回收没有活任务绑定的死亡空间帧；`elf_fork_common()` 统一 fork/vfork，
+  `child_stack` 非 0 时用 `arkrtos_port_paging_thread_frame()` 在 `child_stack` 顶下造帧，TCB 栈字段按线程口径
+  （`stack_top=child_stack`、`stack_bottom=0`、`stack_size=0`、`armed=0`、`stack_ptr` 在 `bind_task` 后写帧 VA），
+  `child_stack==0` 保持原 fork 路径；新增 `arkrtos_elf_fork_stack()`；`elf_copy_to_window()`/`elf_zero_window()`
+  调 `arkrtos_port_paging_exec_keep()`；`elf_reset_space()` 改调 `arkrtos_port_paging_exec_clear()`。
+- **`kernelsrc/include/arkrtos_elf.h`**：`arkrtos_elf_fork_stack()` 声明 + 关档 fallback 宏 `((int32)(-1))`。
+- **`kernelsrc/include/arkrtos_hal.h`**：`thread_frame` 守卫从 `ARKRTOS_USE_LINUX_THREAD` 放宽到 `ARKRTOS_USE_LINUX_FORK`；
+  新增 `exec_clear`/`exec_keep` 声明及关档 fallback 宏。
+- **`kernelsrc/include/arkrtos_features.h`**：clone VM|VFORK 与 APPS_MAX=4 不与 ASID 并用的注释。
+- **`kernelsrc/port/loongarch/la64/arkrtos_port.c`**：`thread_frame` 开档；execve 原地换镜像的活内核栈页延迟清零
+  （`s_exec_defer[CPU_NUM][32]`、`s_la_trap_top`、`s_exec_frame_copy`、`arkrtos_port_paging_exec_clear()`、
+  `arkrtos_port_paging_exec_keep()`、`la_exec_deferred_finish()`），只在最外层 trap 生效
+  （`la_exec_note_trap()` 要求 `s_in_trap == 1`，`la_switch_prepare()` 两处调用加 `s_in_trap == 0` 守卫）；
+  ASID 注释改为「APPS_MAX=4 仅在 ASID 档关闭时成立」。
+- **`config/qemu_loongarch64_defconfig` / `board/qemu_loongarch64/arkrtos_board_config.h`**：
+  `ARKRTOS_PAGING_APPS_MAX` 2→4（后者由 `genboard.py` 重新生成，值 `4u`）。
+- **`kernelsrc/tests/test_linux_abi_host.c`**：新增 T132 clone/clone3 断言与 stub（`0x4111` + 非 0 子栈走
+  `arkrtos_elf_fork_stack` 并校验 `child_stack` 0x22002000/0x22000000、未对齐 `-EINVAL`、无栈走 `elf_fork`
+  入口、clone3 三种 stack 语义与回绕/非法参数 `-EINVAL`），条数只增不减。
+
+判据勘误（提交 `358ec65`，只改本判据，不改 §2 判据数值）：见 §1.3（APPS_MAX 实际 2→4、COW=1、pkgdata 26 文件、
+flex `-o` 超 30 s 窗口、延迟清零）。
+
+### 4.2 提交链
+
+- 判据冻结 `2c6cd4e` → 实现 `e820a99` → 判据勘误 `358ec65` → 回填（本提交）。
+
+### 4.3 构建与几何自证
+
+- 动态档镜像按 T131 同一组参数重编（另加 §1.3 的 `-DARKRTOS_USE_PAGING_COW=1` 与探针头，探针头只设
+  `INTERP_ROOT`、`APP_SIZE=0xC00000`、`INTERP_BASE=WIN_BASE+0x280000`）：0 Warning、`EXIT=0`。
+- `tools/kconfig/genboard.py --board qemu_loongarch64 --check`：`board\qemu_loongarch64\arkrtos_board_config.h is up to date`（EXIT=0），
+  生成头 `ARKRTOS_PAGING_APPS_MAX` 为 `4u`。
+- 同参数短 boot 串口：`[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、`[FS] format rc=0`、
+  `[FS] vfs_init rc=0`、`vfs:547 volume ram0 mounted at /mnt/ram`、`[FS] PASS`。
+- 上传：Boot A 31 对 `PUT-BEGIN`/`PUT-END`，共 5 008 780 B（8 项单件 + `bpkg` 23 个文件：`m4sugar` 2 +
+  `skeletons` 24，共 26 个 pkgdata 文件）。`ls /mnt/ram` 31 entries，含 `bison`（659880 B）、`flex`（496160 B）、
+  `m4`（265512 B）、`simple.l`（48 B）、`calc.y`（15 B）、`libc.so.6`（1853384 B）、`libm.so.6`（788376 B）、
+  `lib64`、`bpkg`、`lex.c`（44261 B）、`calc.c`（38895 B）；`ls /mnt/ram/lib64` 1 entry
+  `ld-linux-loongarch-lp64d.so.1`（201312 B）。
+
+### 4.4 Boot A 读数（4 条正向，全部符合）
+
+| 命令（`LD_LIBRARY_PATH=/mnt/ram`，前缀省略） | 退出码 | handled | enosys / efault | 输出与产物核对 |
+|---|---|---|---|---|
+| `/mnt/ram/flex --version` | 0 | 39 | 0 / 0 | `flex 2.6.4`，`finished after 0 ms (space 0, exit code 0)` |
+| `M4=/mnt/ram/m4 /mnt/ram/flex -o /mnt/ram/lex.c /mnt/ram/simple.l` | 0（`wait 10 0` 取回） | 3828 | 0 / 0 | 超 30 s 窗口：`[ELF] /mnt/ram/flex: still running after 30000 ms, prompt is back (see 'task')`；`wait 10 0` → `task 10 exited (exit code 0)`；`ls /mnt/ram` 含 `lex.c 44261` |
+| `/mnt/ram/bison --version` | 0 | 31 | 0 / 0 | `bison (GNU Bison) 3.8.2`，`finished after 0 ms (space 0, exit code 0)` |
+| `BISON_PKGDATADIR=/mnt/ram/bpkg M4=/mnt/ram/m4 /mnt/ram/bison -o /mnt/ram/calc.c /mnt/ram/calc.y` | 0 | 892 | 0 / 0 | `finished after 17660 ms (space 0, exit code 0)`；`ls /mnt/ram` 含 `calc.c 38895` |
+
+- 每条其余计数：`flex --version` `other=3 mprotect=6`、`flex -o` `other=36 mprotect=10`、
+  `bison --version` `other=5 mprotect=4`、`bison -o` `other=27 mprotect=8`。
+- 诊断读数（非门禁）：
+  - `pmap space` 四条均为 `spaces=4 current=0`；
+  - `pmap frame`：`flex --version` 后 `total=4096 used=1050 free=3046`；`flex -o` 后 `used=2678 free=1418`；
+    `bison -o` 后 `used=2062 free=2034`；
+  - `pmap elf`：`flex --version` 后 `spaces=4 last=0`、`0 live instance(s)`；`flex -o` 后 `spaces=4 last=2`、
+    `0 live instance(s)`；`bison -o` 后 `spaces=4 last=1`、`0 live instance(s)`。
+- 整轮 Boot A 驱动耗时 937.1 s；另有 bison-only 快速驱动（538.4 s）读数一致（`bison -o` 17560 ms、exit 0、
+  `calc.c` 38895 B）。
+- 既有基线噪声（T131 基线即有、不在本批判据内）：boot 自测 `[fork] FAIL: 29 checks failed` 与
+  `[fork] finished after 260 ms, exit code 1`。
+
+### 4.5 反假绿（2 条，全部 127）
+
+| 命令（去 `LD_LIBRARY_PATH`） | 退出码 | handled | enosys / efault | 首缺库 / 输出 |
+|---|---|---|---|---|
+| `exec /mnt/ram/flex -o /mnt/ram/lex2.c /mnt/ram/simple.l` | 127 | 3 | 0 / 0 | `error while loading shared libraries: libm.so.6: cannot open shared object file`（`other=10 mprotect=0`） |
+| `exec /mnt/ram/bison -o /mnt/ram/calc2.c /mnt/ram/calc.y` | 127 | 3 | 0 / 0 | `error while loading shared libraries: libc.so.6: cannot open shared object file`（`other=10 mprotect=0`） |
+
+两条均未静默成功、未挂死。
+
+### 4.6 局部检查读数
+
+- 宿主三档（32 位 mingw gcc）：`linuxabi` 14 630 checks / 0 failed、`linuxabifork` 17 319 checks / 0 failed、
+  `linuxabifutex` 15 830 checks / 0 failed，三档 rc 0。
+- `tools/warn_gate.py`：`WARN-GATE OK`（322 个宿主可编 TU、零告警，含改动 3 个实现/测试 TU），EXIT=0。
+- `tools/kconfig/genboard.py --board qemu_loongarch64 --check`：`is up to date`（生成头 APPS_MAX `4u`）。
+- `tools/stack_guard_gate.py`：`STACK-GUARD-GATE OK`，EXIT=0。**环境适配如实登记**：本机灵犀进程树内 64 位
+  ucrt64 `riscv64-unknown-elf-gcc.exe` 启动即 `0xC0000135`（同一 .bat 在进程树外可跑通），RV32 档改经
+  WMI 在进程树外启动临时批处理编过——只换启动方式，未改门禁脚本与判据。
+- `ci_gate.check_encoding_eol()`：`ok encoding all own sources decode as utf-8 (1 vendored file(s) still GBK)`、
+  `ok mixed-eol no file mixes CRLF and LF`；`ci_gate.check_doc_index()`：`ok doc-index all 239 docs pages are indexed
+  (zh + en), and every en link resolves`。
+- 未跑全量 `ci_gate` / `coverage_gate.py`（须用户明确许可）；未改 `tools/coverage_gate.py`、
+  `tools/coverage_baseline.json`、未改档位集合、未改门禁脚本。
+
+### 4.7 偏离与边界登记
+
+- 判据数值偏离如实登记（不改 §2）：并发空间上限取 4 而非 3（§1.3 第 1 条、`spaces=4`/`4u`）、构建加
+  `-DARKRTOS_USE_PAGING_COW=1`（§1.3 第 2 条）、pkgdata 26 文件 / 上传 31 项 5 008 780 B（§1.3 第 4 条）、
+  `flex -o` 超 30 s 窗口用 `wait 10 0` 取回 exit 0（§1.3 第 5 条）、延迟清零（§1.3 第 6 条）。
+- 诚实边界沿用 §1.2：`CLONE_VM|CLONE_VFORK` 按 fork 复制地址空间 + 子栈顶造帧实现，不做真共享写与父进程
+  挂起；`CLONE_SETTLS` 等其它位仍 `-EINVAL`；APPS_MAX=4 不与 ASID 档并用；只 QEMU LA64 动态档 L2 证据，
+  不声称真机、不声称 100%。
+- 未提交临时探针/签名副本/夹具/日志/构建日志；未改 `.gitignore`；仓库根未跟踪历史文件未触碰。

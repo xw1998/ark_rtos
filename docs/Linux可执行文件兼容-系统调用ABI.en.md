@@ -730,7 +730,7 @@ any is missing: `ARKRTOS_USE_LINUX_ABI` (numbers), `ARKRTOS_USE_EXIT_CODE`
 
 | item | state |
 |---|---|
-| accepted `clone` arguments | `flags == 0` or `SIGCHLD(17)`, and `child_stack == 0`; everything else is `-EINVAL` (no `CLONE_VM`, hence no threads) |
+| accepted `clone` arguments | `flags == 0` or `SIGCHLD(17)`, and `child_stack == 0`; since T132 also the paired `CLONE_VM\|CLONE_VFORK` (non-zero 16-byte aligned `child_stack`, child initial frame built below the child stack top, implemented with fork-copy semantics: no shared address space and no parent suspension; either bit alone is still `-EINVAL`); everything else is `-EINVAL` (no unpaired `CLONE_VM`, hence no threads) |
 | address space | `arkrtos_paging_space_clone()` copies the parent 8 KB pair by pair; the child gets its **own** frame-pool space, writes are not visible across |
 | child's starting point | a copy of the parent's trap frame with `a0` (the return slot) zeroed, so the child continues after `clone` and reads 0 |
 | task id | a fresh TCB (`is_priv = 0`); `generation` tells a reused task number from the old instance; `getpid` reads `current_task_id` |
@@ -739,7 +739,7 @@ any is missing: `ARKRTOS_USE_LINUX_ABI` (numbers), `ARKRTOS_USE_EXIT_CODE`
 | `wait4` returns | child alive + `WNOHANG` -> `0`; child alive without `WNOHANG` -> **sleeps until woken** (restartable syscall, section 8.1); not our child -> `-ECHILD`; child dead but exit code never reported -> `-EIO` (never invent 0 or SIGKILL); after the 100 ms fallback timeout a rescan that still finds no exit code for a dead child -> `-EIO` |
 | `status` | `(code & 0xFF) << 8`, written as 4 bytes via `copy_to_user`; a failed copy returns `-EFAULT` and **keeps** the bookkeeping (retryable) |
 | bookkeeping | `s_child[4]` (`LX_MAX_CHILD`); `used = 0` after a successful reap; a reused slot is recognised by `generation` |
-| practical ceiling | four bookkeeping entries, but the real gate is the number of address spaces (`ARKRTOS_PAGING_APPS_MAX 2` on this board): parent plus child fill both, a further `clone` returns `-EAGAIN` (`ARKRTOS_ELF_ERR_BUSY` -> `-EAGAIN`: a concurrency limit, not an out-of-memory) |
+| practical ceiling | four bookkeeping entries, but the real gate is the number of address spaces (`ARKRTOS_PAGING_APPS_MAX 4` on this board since T132, previously 2): once the spaces are full a further `clone` returns `-EAGAIN` (`ARKRTOS_ELF_ERR_BUSY` -> `-EAGAIN`: a concurrency limit, not an out-of-memory); `APPS_MAX=4` does not combine with the ASID profile (4 x 2 ways = 8 > 6, rejected by the compile-time assert) |
 
 With the switch off, `arkrtos_elf_fork` / `arkrtos_port_paging_space_clone` /
 `arkrtos_port_paging_write_space` / `arkrtos_port_paging_clone_frame` are not
@@ -1781,8 +1781,8 @@ owner's **live** task count reaches `ARKRTOS_APP_MAX_TASKS` creation fails --
 `ARKRTOS_ELF_ERR_QUOTA` is mapped to `-EAGAIN` by `lx_fork_errno()`, plus one
 `[appq] refused <fork|thread>: owner N quota M tasks reached` line per refusal.
 
-**Why the cap is 3.** This board has `ARKRTOS_PAGING_APPS_MAX = 2` (at most parent + one child
-process), and `ERR_QUOTA` and `ERR_BUSY` both map to `-EAGAIN`, so the return value cannot tell
+**Why the cap is 3.** This board has `ARKRTOS_PAGING_APPS_MAX = 4` (since T132; at most parent + three child
+processes, previously 2), and `ERR_QUOTA` and `ERR_BUSY` both map to `-EAGAIN`, so the return value cannot tell
 which one refused. Only "a thread takes no new address space" separates them, so the fixture
 fills the three slots with "one process + two threads" and then reads two **unambiguous**
 refusals: a thread over the cap (cannot be BUSY) and a fork over the cap **while a space is

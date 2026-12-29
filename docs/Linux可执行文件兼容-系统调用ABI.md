@@ -727,7 +727,7 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
 
 | 项 | 现状 |
 |---|---|
-| `clone` 认的参数 | `flags == 0` 或 `SIGCHLD(17)`，且 `child_stack == 0`；其余一律 `-EINVAL`（没有 `CLONE_VM`，所以没有线程） |
+| `clone` 认的参数 | `flags == 0` 或 `SIGCHLD(17)`，且 `child_stack == 0`；T132 起另接受成对的 `CLONE_VM\|CLONE_VFORK`（`child_stack` 非 0 且 16 字节对齐，子初始帧造在 `child_stack` 顶下，按 fork 复制语义实现，不共享地址空间、不挂起父进程；只给其一仍 `-EINVAL`）；其余一律 `-EINVAL`（不接受未配对的 `CLONE_VM`，所以没有线程） |
 | 地址空间 | `arkrtos_paging_space_clone()` 逐 8 KB 对拷贝父空间；子进程拿到**独立**的帧池空间，父子的写互不可见 |
 | 子进程的起点 | 复制父进程此刻的 trap 帧、把 `a0`（返回值槽）清 0：子进程从 `clone` 的返回处继续，读到 0 |
 | 任务号 | 子进程是新 TCB（`is_priv = 0`），`generation` 与同号旧实例区分；`getpid` 读 `current_task_id` |
@@ -736,7 +736,7 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
 | `wait4` 返回 | 子活着 + `WNOHANG` → `0`；子活着 + 无 `WNOHANG` → **睡下等**（可重启系统调用，见 §8.1）；不是自己的子 → `-ECHILD`；子已死但退出码没上报 → `-EIO`（绝不编造 0 或 SIGKILL）；100 ms 超时唤醒后重扫仍无退出码且子任务已死 → `-EIO` |
 | `status` | `(code & 0xFF) << 8`，`copy_to_user` 写 4 字节；写失败回 `-EFAULT` 且**不清**记账（可以重试） |
 | 记账 | `s_child[4]`（`LX_MAX_CHILD`）；reap 成功后 `used = 0`；同号新实例靠 `generation` 认出来 |
-| 实际上限 | 记账表 4 条，但真正的闸门是地址空间数（本板 `ARKRTOS_PAGING_APPS_MAX 2`）：父子占满 2 个空间，再 `clone` 回 `-EAGAIN`（`ARKRTOS_ELF_ERR_BUSY` → `-EAGAIN`，是「并发上限」不是「内存不够」） |
+| 实际上限 | 记账表 4 条，但真正的闸门是地址空间数（本板 `ARKRTOS_PAGING_APPS_MAX 4`，T132 起；此前 2）：空间占满后再 `clone` 回 `-EAGAIN`（`ARKRTOS_ELF_ERR_BUSY` → `-EAGAIN`，是「并发上限」不是「内存不够」）；`APPS_MAX=4` 不与 ASID 档并用（4 × 2 way = 8 > 6，编译断言拒绝） |
 
 关档时 `arkrtos_elf_fork` / `arkrtos_port_paging_space_clone` /
 `arkrtos_port_paging_write_space` / `arkrtos_port_paging_clone_frame` 全部不编译，
@@ -1651,7 +1651,7 @@ fork 与 `clone(CLONE_THREAD)` 都**继承**同一个 owner，同一 owner 的**
 里映射成 `-EAGAIN`，并各打一行
 `[appq] refused <fork|thread>: owner N quota M tasks reached`。
 
-**为什么上限取 3。** 本板 `ARKRTOS_PAGING_APPS_MAX = 2`（并发进程最多父 + 1 子），
+**为什么上限取 3。** 本板 `ARKRTOS_PAGING_APPS_MAX = 4`（T132 起；并发进程最多父 + 3 子，此前为 2），
 而 `ERR_QUOTA` 与 `ERR_BUSY` 都映射 `-EAGAIN` ⇒ 返回值上分不出是谁拦的。只有
 「线程不占新地址空间」这条能把两者分开，所以夹具用「1 进程 + 2 线程」把 3 个名额
 压满，再读两条**无歧义**的拒绝：线程超限（不可能 BUSY）、以及**空间空闲时** fork
