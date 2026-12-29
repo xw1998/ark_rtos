@@ -867,6 +867,7 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_O_CREAT           (0x40u)
 #define T_O_TRUNC           (0x200u)
 #define T_O_DIRECTORY       (0x10000u)
+#define T_O_TMPFILE         (0x400000u)
 /* fcntl(25) 的 cmd 与 FD_CLOEXEC（与 asm-generic 的号另写一份，理由同号表）。 */
 #define T_F_DUPFD           (0u)
 #define T_F_GETFD           (1u)
@@ -3050,6 +3051,24 @@ static void fresh(t_ctx *c)
     ctx_init(c);
 }
 
+/* T133：fd 表抬到 32 槽（LX_MAX_FD）后要把表填满；管道池 LX_PIPE_MAX=8
+ * 最多只占 16 格 fd，填表统一走 openat。 */
+static void fill_fds_open(t_ctx *c, uint32 n, const char *what)
+{
+    uint32 i;
+
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/fill");
+    for(i = 0u; i < n; i++)
+    {
+        (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck((int32)c->ret >= 3, what);
+    }
+}
+
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 /* T88：owner 存在性口径 —— 宿主档任务表默认全 INVALID，需要某号存在时显式标 READY。reset 不清任务表。 */
 static void t88_mark(uint32 id)
@@ -3450,9 +3469,9 @@ static void t_open_close(t_ctx *c)
     (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "重复关闭回 -EBADF");
 
-    /* fd 表满：8 项 */
+    /* fd 表满：32 项（T133 起 LX_MAX_FD=32） */
     fresh(c);
-    for(i = 0u; i < 8u; i++)
+    for(i = 0u; i < 32u; i++)
     {
         (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
         ck_ret(c, (int32)(3u + i), "fd 顺序分配");
@@ -3716,23 +3735,22 @@ static void t_pipe(t_ctx *c)
     ck_ret(c, 128, "剩下的 128 字节仍在管道里（失败不丢数据）");
     ck_u(u_get8(T_DATA_OFF), 128u, "续读内容从第 128 字节开始");
 
-    /* 管道条数上限：fd 表 8 槽、每条管道占 2 槽，
-     * 故最多 4 条；LX_PIPE_MAX 抬到 8 是给 socketpair（一对占 2 条）用，
-     * 普通 pipe2 仍由 fd 槽位先收口。 */
+    /* 管道条数上限：fd 表 32 槽（T133 起 LX_MAX_FD=32），理论能容 16 条，
+     * 但管道池 LX_PIPE_MAX=8 先收口：第 9 条 pipe2 回 -ENFILE。 */
     fresh(c);
-    for(i = 0u; i < 4u; i++)
+    for(i = 0u; i < 8u; i++)
     {
         (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
                    (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
-        ck_ret(c, 0, "fd 槽位够时管道建成");
+        ck_ret(c, 0, "fd 槽位与管道池都够时管道建成");
     }
     (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
                (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
-    ck_ret(c, -T_ENFILE, "fd 槽位用尽后管道回 -ENFILE");
+    ck_ret(c, -T_ENFILE, "管道池用尽（LX_PIPE_MAX=8）后管道回 -ENFILE");
 
     /* fd 只剩一个空位时 pipe2 要整条回滚 */
     fresh(c);
-    for(i = 0u; i < 7u; i++)
+    for(i = 0u; i < 31u; i++)
     {
         (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     }
@@ -3740,11 +3758,11 @@ static void t_pipe(t_ctx *c)
                (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
     ck_ret(c, -T_ENFILE, "fd 只剩一个空位时 pipe2 回 -ENFILE");
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
-    ck_ret(c, 10, "失败后那个 fd 槽位被还回去");
+    ck_ret(c, 34, "失败后那个 fd 槽位被还回去");
 
     /* fd 表满：第一个空位都拿不到，走 i0 这一支回滚 */
     fresh(c);
-    for(i = 0u; i < 8u; i++)
+    for(i = 0u; i < 32u; i++)
     {
         (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     }
@@ -4163,7 +4181,7 @@ static void t_dup(t_ctx *c)
     ck_ret(c, 0, "关掉那个副本");
     (void)call(c, T_NR_DUP3, (unsigned long)fds[1], 5UL, 0x400UL, 0UL);
     ck_ret(c, -T_EINVAL, "dup3(认不出的位) -EINVAL");
-    (void)call(c, T_NR_DUP3, (unsigned long)fds[1], 20UL, 0UL, 0UL);
+    (void)call(c, T_NR_DUP3, (unsigned long)fds[1], 35UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "dup3(newfd 越过分区上限) -EBADF");
     (void)call(c, T_NR_DUP3, (unsigned long)fds[1], (unsigned long)(uint32)-3, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "dup3(newfd 为负) -EINVAL");
@@ -4282,7 +4300,7 @@ static void t_dup(t_ctx *c)
     u_get(T_DATA_OFF, fds, 8u);
     (void)call(c, T_NR_DUP3, (unsigned long)fds[1], 1UL, 0UL, 0UL);
     ck_ret(c, 1, "先建一个别名（占第 5 格）");
-    for(i = 0u; i < 5u; i++)
+    for(i = 0u; i < 29u; i++)
     {
         g_stat_rc = 0;
         g_stat_size = 100u;
@@ -4369,7 +4387,11 @@ static void t_fdflags(t_ctx *c)
     (void)fcntl_call(c, (unsigned long)b, T_F_GETFL, 0UL);
     ck_ret(c, (int32)(T_O_WRONLY | T_O_NONBLOCK), "副本的状态标志跟着源走");
     (void)fcntl_call(c, (unsigned long)b, T_F_DUPFD, 11UL);
-    ck_ret(c, -T_EINVAL, "F_DUPFD 越过表上限回 -EINVAL");
+    ck_ret(c, 11, "F_DUPFD(11) 落在 32 格表内 -> 11");
+    (void)fcntl_call(c, (unsigned long)b, T_F_DUPFD_CLOEXEC, 10UL);
+    ck_ret(c, 10, "F_DUPFD_CLOEXEC(10) 落在 32 格表内 -> 10");
+    (void)fcntl_call(c, (unsigned long)b, T_F_DUPFD, 35UL);
+    ck_ret(c, -T_EINVAL, "F_DUPFD 越过表上限（LX_MAX_FD+3）回 -EINVAL");
 
     (void)fcntl_call(c, 999UL, T_F_GETFD, 0UL);
     ck_ret(c, -T_EBADF, "fcntl 坏 fd 回 -EBADF");
@@ -4905,9 +4927,9 @@ static void t_compat_t1(t_ctx *c)
     /* ---- getrlimit：上限就是内核的硬件事实 ---- */
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(NOFILE) 成功");
-    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 8u,
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 32u,
          "NOFILE.rlim_cur = fd 表格数（LX_MAX_FD）");
-    ck_u((unsigned long)t_rl_max(T_DATA_OFF), 8u, "NOFILE.rlim_max 同值");
+    ck_u((unsigned long)t_rl_max(T_DATA_OFF), 32u, "NOFILE.rlim_max 同值");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_STACK, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(STACK) 成功");
     ck_u((unsigned long)t_rl_cur(T_DATA_OFF), U_STACK,
@@ -4981,8 +5003,8 @@ static void t_compat_t1(t_ctx *c)
     /* ---- prlimit64：new 先设、再读 old；别人的 pid 无权限模型 → -EPERM ---- */
     (void)call(c, T_NR_PR, 0UL, T_RLIMIT_NOFILE, 0UL, u_ptr(T_DATA_OFF));
     ck_ret(c, 0, "prlimit64(自己, NOFILE, NULL, old) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u, "prlimit64 读出 cur");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "prlimit64 读出 max");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 32u, "prlimit64 读出 cur");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 32u, "prlimit64 读出 max");
     (void)call(c, T_NR_PR, 5UL, T_RLIMIT_NOFILE, 0UL, u_ptr(T_DATA_OFF));
     ck_ret(c, -T_EPERM, "prlimit64 改别人的回 -EPERM（没有权限模型就不假装）");
     u_put64(T_DATA_OFF + 0x40u, 2ull);
@@ -4990,7 +5012,7 @@ static void t_compat_t1(t_ctx *c)
     (void)call(c, T_NR_PR, 0UL, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF + 0x40u),
                u_ptr(T_DATA_OFF));
     ck_ret(c, 0, "prlimit64 带 new 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u,
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 32u,
          "prlimit64 的 old 仍是架构上限（设定不改变事实）");
     (void)call(c, T_NR_PR, 0UL, T_RLIMIT_BOGUS, 0UL, u_ptr(T_DATA_OFF));
     ck_ret(c, -T_EINVAL, "prlimit64 不认识的 resource -EINVAL");
@@ -9936,13 +9958,13 @@ static void t_socket(t_ctx *c)
     net_reset();
     g_restart_rc = 0;
     g_net_handle = 1;
-    for(r = 0; r < 8; r++)
+    for(r = 0; r < 32; r++)
     {
         (void)sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
     }
     net_reset();
     (void)sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EMFILE, "8 个 fd 槽用满后 socket 回 -EMFILE");
+    ck_ret(c, -T_EMFILE, "32 个 fd 槽用满后 socket 回 -EMFILE");
     ck_u(g_net_calls, 0u, "槽满时一条请求都不发（不会漏一个 net socket）");
 
     /* ---- 任务退出 / 复位要把重放登记撤掉 ---- */
@@ -10278,7 +10300,7 @@ static void t_socket(t_ctx *c)
         r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
         ck(r == 3, "accept 边界前置：监听 socket = fd 3");
 
-        for(r = 0; r < 7; r++)
+        for(r = 0; r < 31; r++)
         {
             (void)sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM,
                            0UL, 0UL, 0UL, 0UL);
@@ -14139,7 +14161,11 @@ static void t_meta_edit(t_ctx *c)
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_TIME_OFF), 0x200UL);
     ck_ret(c, -T_EINVAL, "utimensat 未知 flags -EINVAL");
+    /* T133：NULL 路径按 futimens(fd) 语义；坏 fd 先回 -EBADF */
     (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, 0UL, u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "utimensat(-100, NULL, ...) 坏 fd 按 futimens 回 -EBADF");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L,
+               u_ptr((uint32)U_SIZE + 0x1000u), u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, -T_EFAULT, "utimensat 路径拷贝失败 -EFAULT");
 
     /* 空名字 ≡ futimens(fd)：先开一个文件拿到 fd 3 */
@@ -14805,7 +14831,7 @@ static void t_t26(t_ctx *c)
 
     /* ---- G: 失败面（fd 表满 / 映射清零拷贝失败） ---- */
     fresh(c);
-    for(i = 0u; i < 8u; i++)
+    for(i = 0u; i < 32u; i++)
     {
         (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     }
@@ -16335,8 +16361,8 @@ static void t_arm_nr(t_ctx *c)
     (void)raw_call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM getrlimit(191) 成功");
-    ck_u(u_get32(T_DATA_OFF + 0u), 8u, "ARM rlim_cur@0 = fd 表格数");
-    ck_u(u_get32(T_DATA_OFF + 4u), 8u, "ARM rlim_max@4 同值");
+    ck_u(u_get32(T_DATA_OFF + 0u), 32u, "ARM rlim_cur@0 = fd 表格数");
+    ck_u(u_get32(T_DATA_OFF + 4u), 32u, "ARM rlim_max@4 同值");
     u_put32(T_DATA_OFF + 0u, 4u);
     u_put32(T_DATA_OFF + 4u, 4u);
     (void)raw_call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
@@ -16354,8 +16380,8 @@ static void t_arm_nr(t_ctx *c)
     (void)raw_call(c, A_NR_PRLIMIT64, 0UL, (unsigned long)T_RLIMIT_NOFILE, 0UL,
                u_ptr(T_DATA_OFF));
     ck_ret(c, 0, "ARM prlimit64(369) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u, "ARM prlimit64 cur 是 8 字节格");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "ARM prlimit64 max 是 8 字节格");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 32u, "ARM prlimit64 cur 是 8 字节格");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 32u, "ARM prlimit64 max 是 8 字节格");
 
     /* sysinfo：32 位目标 64 字节，字段宽度全 4 字节。 */
     (void)raw_call(c, A_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
@@ -17130,6 +17156,9 @@ static void t_compat_t2d(t_ctx *c)
     ck(g_utimes_calls == base_utimes, "UTIME_OMIT 在 time64 布局上同样不调用 utimes");
     (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L, 0UL,
                u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "utimensat_time64(-100, NULL, ...) 坏 fd 回 -EBADF");
+    (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L,
+               u_ptr((uint32)U_SIZE + 0x1000u), u_ptr(T_TIME_OFF), 0UL);
     ck_ret(c, -T_EFAULT, "utimensat_time64 路径拷贝失败 -EFAULT");
 
     /* ---- 413 pselect6_time64 / 422 futex_time64：差分读数 ---- */
@@ -20652,6 +20681,7 @@ static void t_t5_select(t_ctx *c)
     (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
     (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    fill_fds_open(c, 24u, "T5S: 用 openat 补满 32 格 fd 表");
     (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENFILE, "fd 表满时 eventfd2 装不进 → -ENFILE（对象槽回滚）");
 
@@ -21222,7 +21252,6 @@ static void t_t6(t_ctx *c)
 
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     {
-        int32 i;
         int32 efd;
         int32 tfd;
         int32 sfd;
@@ -21247,21 +21276,10 @@ static void t_t6(t_ctx *c)
              "timerfd gettime64 W64 value.nsec = 5ms");
 
         /* ============================================================ A
-         * fd 表满（2 条 pipe2 + 4 个 eventfd 凑满 8 格；LX_PIPE_MAX 只 2）
-         * 时各对象的 ENFILE 与「已分配对象槽位在 fd 安装失败后回滚」。 */
+         * fd 表满（32 格用 openat 填满）时各对象的 ENFILE 与
+         * 「已分配对象槽位在 fd 安装失败后回滚」。 */
         fresh(c);
-        for(i = 0; i < 2; i++)
-        {
-            (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF + (uint32)i * 8u),
-                       0UL, 0UL, 0UL);
-            ck_ret(c, 0, "pipe2 占两格");
-        }
-        for(i = 0; i < 4; i++)
-        {
-            (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
-            ck(c->ret_written && ((int32)c->ret >= 3),
-               "eventfd2 填满余下四格");
-        }
+        fill_fds_open(c, 32u, "表满前填满 32 格 fd 表");
         (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
         ck_ret(c, -T_ENFILE, "表满 timerfd_create → -ENFILE");
         memset(&g_user[T_OBJ2_OFF], 0, 8u);
@@ -21694,7 +21712,7 @@ static void t_t6b(t_ctx *c)
     g_read_rc = 0;
     g_synth_any = 0;
     u_put_str(T_PATH_OFF, "/f");
-    for(d = 0; d < 8; d++)
+    for(d = 0; d < 32; d++)
     {
         (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
         ck((int32)c->ret >= 3, "填充 fd 槽");
@@ -21709,10 +21727,10 @@ static void t_t6b(t_ctx *c)
     g_read_rc = 0;
     g_synth_any = 0;
     u_put_str(T_PATH_OFF, "/f");
-    for(d = 0; d < 7; d++)
+    for(d = 0; d < 31; d++)
     {
         (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
-        ck((int32)c->ret >= 3, "填充 fd 槽(7)");
+        ck((int32)c->ret >= 3, "填充 fd 槽(31)");
     }
     (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
                (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
@@ -25030,8 +25048,9 @@ static void t_t10(t_ctx *c)
     for(i = 0u; i < 4u; i++)
     {
         (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
-        ck_ret(c, 0, "T10: 占满 fd 表的管道");
+        ck_ret(c, 0, "T10: 占 fd 表的管道（8 格）");
     }
+    fill_fds_open(c, 24u, "T10: 用 openat 补满 32 格 fd 表");
     u_put_str(T10_NAME_OFF, "/full10");
     (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
                (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
@@ -29020,7 +29039,8 @@ static void t_t28(t_ctx *c)
     {
         (void)call(c, T_NR_PIPE2, u_ptr(T28_BUF_OFF + (i * 8u)), 0UL, 0UL, 0UL);
     }
-    ck_ret(c, 0, "T28: 4 条管道把 8 个 fd 槽占满");
+    ck_ret(c, 0, "T28: 4 条管道先占 8 个 fd 槽");
+    fill_fds_open(c, 24u, "T28: 用 openat 补满 32 格 fd 表");
     (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
                   T28_ATTR_SIZE);
     ck_ret(c, -T_ENFILE, "T28: fd 表满 -> -ENFILE（对象不泄漏）");
@@ -29420,7 +29440,7 @@ static void t_t19(t_ctx *c)
     g_stat_size = 64u;
     g_stat_mode = 0u;
     u_put_str(T_PATH_OFF, "/a.txt");
-    for(k = 0u; k < 8u; k++)
+    for(k = 0u; k < 32u; k++)
     {
         (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
                    u_ptr(T_PATH_OFF), 0UL, 0UL);
@@ -43301,10 +43321,10 @@ static void t_t71cov(t_ctx *c)
     /* ---- 4. PIPE 进程 fd 表满（i0<0）-> -ENFILE(29200) ---- */
     fresh(c);
     r1 = t52_ring(c, &sq1, &cq1, &sqe1);
-    for(i = 0u; i < 7u; i++)
+    for(i = 0u; i < 31u; i++)
     {
         fd = t71c_open(c);
-        ck(fd >= 3, "T71C: 填满 fd 表 open #7");
+        ck(fd >= 3, "T71C: 填满 fd 表 open（ring 占 1 槽 + 31 个文件）");
     }
     s = t70_def(T71_OP_PIPE, 0, 0xC301ull);
     s.addr = u_ptr(T71_FDS2_OFF);
@@ -43315,7 +43335,7 @@ static void t_t71cov(t_ctx *c)
     /* ---- 5. PIPE 仅剩 1 个 fd 槽（i1<0）-> -ENFILE(29206/29207) ---- */
     fresh(c);
     r1 = t52_ring(c, &sq1, &cq1, &sqe1);
-    for(i = 0u; i < 6u; i++)
+    for(i = 0u; i < 30u; i++)
     {
         fd = t71c_open(c);
         ck(fd >= 3, "T71C: 留 1 槽 open");
@@ -49039,7 +49059,7 @@ static void t75_extra(t_ctx *c)
 
     /* ⑥ fd 表满：init 安装失败回滚组槽 */
     t75_begin(c);
-    for(i = 0; i < 8; i++)
+    for(i = 0; i < 32; i++)
     {
         t75_path(T75_P1, "/a");
         ffd = t75_open(c, T75_P1, 0u);
@@ -49050,7 +49070,7 @@ static void t75_extra(t_ctx *c)
     t75_ck_ret(ffd, -T_ENFILE, "T75 extra fd 表满 open -ENFILE");
     t75_ck_ret(t75_init(c, 0x202u, 0u), -T_ENFILE,
                "T75 extra fd 表满 init -ENFILE");
-    for(i = 3; i <= 10; i++)
+    for(i = 3; i <= 34; i++)
     {
         t75_ck_ret(t75_close(c, i), 0, "T75 extra 关占位 fd");
     }
@@ -50440,6 +50460,7 @@ static void t76_life(t_ctx *c)
         (void)call(c, T_NR_PIPE2, u_ptr(T76_DAT), 0UL, 0UL, 0UL);
         ck_ret(c, 0, "T76 life pipe 占 fd");
     }
+    fill_fds_open(c, 24u, "T76 life 用 openat 补满 32 格 fd 表");
     t76_ckr(t76_fd(c, 0x1u), -T_ENFILE, "T76 life fd 表满 -> -ENFILE");
     u_get(T76_DAT, p, 8u);
     t76_ckr(t76_close(c, p[0]), 0, "T76 life 关一根管道腾槽");
@@ -51586,6 +51607,7 @@ static void t_t29(t_ctx *c)
     int32 d4;
     int32 d5;
     int32 f;
+    int32 k;
 
     /* ================= C1：VERSION 查询与 attr/size 闸门 =============== */
     fresh(c);
@@ -51617,8 +51639,8 @@ static void t_t29(t_ctx *c)
     /* handled=0 / 含本层不支持的位 / size>8 尾部非 0 */
     (void)t29_create(c, 0ull, 8u);
     ck_ret(c, -T_EINVAL, "T29: handled=0 -> -EINVAL");
-    (void)t29_create(c, T29_FS_EXECUTE | T29_FS_READ, 8u);
-    ck_ret(c, -T_EINVAL, "T29: handled 含未支持位 -> -EINVAL");
+    (void)t29_create(c, (1ull << 13), 8u);
+    ck_ret(c, -T_EINVAL, "T29: handled 含 v1 外位（1<<13）-> -EINVAL");
     t29_attr(T29_FS_READ, 16u);
     g_user[T29_ATTR_OFF + 8u] = 1u;
     (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF), 16UL, 0UL, 0UL);
@@ -51629,8 +51651,13 @@ static void t_t29(t_ctx *c)
     ck(rs >= 3, "T29: create(16B) -> fd");
     rs2 = t29_create(c, T29_FS_READ, 8u);
     ck((rs2 >= 3) && (rs2 != rs), "T29: 第二个 ruleset -> 另一个 fd");
+    /* T133：池上限 2 -> 8（xz 5.8.5 单进程要 3 个规则集）。 */
+    for (k = 5; k <= 10; k++) {
+        (void)t29_create(c, T29_FS_READ, 8u);
+        ck_ret(c, k, "T29: 第 3..8 个 ruleset -> fd");
+    }
     (void)t29_create(c, T29_FS_READ, 8u);
-    ck_ret(c, -T_ENFILE, "T29: 第三个 ruleset -> -ENFILE（对象池满）");
+    ck_ret(c, -T_ENFILE, "T29: 第 9 个 ruleset -> -ENFILE（对象池满）");
     (void)call(c, T_NR_CLOSE, (unsigned long)rs2, 0UL, 0UL, 0UL);
     rs2 = t29_create(c, T29_FS_READ, 8u);
     ck(rs2 >= 3, "T29: 关掉后重建 -> fd");
@@ -51718,15 +51745,13 @@ static void t_t29(t_ctx *c)
     ck_ret(c, -T_EBADF, "T29: restrict 无效 fd -> -EBADF");
     (void)t29_restrict(c, f, 0u);
     ck_ret(c, -T_EBADF, "T29: restrict 文件 fd -> -EBADF");
-    /* 同一个 ruleset 可以叠三层，第四层 -ENOMEM */
+    /* 同一个 ruleset 可叠 8 层，第 9 层 -ENOMEM（T133：xz 叠 3 层，上限 3 -> 8） */
+    for (k = 1; k <= 8; k++) {
+        (void)t29_restrict(c, rs, 0u);
+        ck_ret(c, 0, "T29: restrict 第 1..8 层 -> 0");
+    }
     (void)t29_restrict(c, rs, 0u);
-    ck_ret(c, 0, "T29: restrict 第 1 层 -> 0");
-    (void)t29_restrict(c, rs, 0u);
-    ck_ret(c, 0, "T29: restrict 第 2 层 -> 0");
-    (void)t29_restrict(c, rs, 0u);
-    ck_ret(c, 0, "T29: restrict 第 3 层 -> 0");
-    (void)t29_restrict(c, rs, 0u);
-    ck_ret(c, -T_ENOMEM, "T29: restrict 第 4 层 -> -ENOMEM");
+    ck_ret(c, -T_ENOMEM, "T29: restrict 第 9 层 -> -ENOMEM");
 
     /* ================= C4：执法（READ_FILE 面） ======================= */
     fresh(c);
@@ -57666,8 +57691,9 @@ static void t_t41(t_ctx *c)
         ck_ret(c, T_RDLCK, "T41 判据9/2.2-12: 原有第 2 条未被淘汰");
     }
 #else
+    fill_fds_open(c, 24u, "T41 判据9: 用 openat 补满 32 格 fd 表");
     fd = open_as(c, 7, "/t41p8.txt", 4096u);
-    ck_ret(c, -T_ENFILE, "T41 判据9: fd 表先满（8 格）-> 第 9 个 open -ENFILE");
+    ck_ret(c, -T_ENFILE, "T41 判据9: fd 表先满（32 格）-> 第 33 个 open -ENFILE");
     (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T41 判据9: 关闭 fd3 释放第 1 条租约");
     fd = open_as(c, 7, "/t41p8.txt", 4096u);
@@ -63674,6 +63700,7 @@ static void t_t70cov(t_ctx *c)
         t58_pipe(c, rf, "T70C4: 占槽 3");
         mfd = t52_new_memfd(c, "t70c4fd");
         (void)mfd;
+        fill_fds_open(c, 24u, "T70C4: pidfd 用例用 openat 补满 32 格 fd 表");
         (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
         ck_ret(c, -T_ENFILE, "T70C4: pidfd_getfd 表满 target 0 -> -ENFILE");
         (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 3UL, 0UL, 0UL);
@@ -63685,6 +63712,7 @@ static void t_t70cov(t_ctx *c)
         t58_pipe(c, qf, "T70C4: bpf 占槽 2");
         t58_pipe(c, rf, "T70C4: bpf 占槽 3");
         t58_pipe(c, sf, "T70C4: bpf 占槽 4");
+        fill_fds_open(c, 24u, "T70C4: bpf map 用例用 openat 补满 32 格 fd 表");
         t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 4u, 1u);
         (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
         ck_ret(c, -T_ENFILE, "T70C4: bpf map fd 表满 -> -ENFILE");
@@ -63694,6 +63722,7 @@ static void t_t70cov(t_ctx *c)
         t58_pipe(c, qf, "T70C4: bpf 占槽 6");
         t58_pipe(c, rf, "T70C4: bpf 占槽 7");
         t58_pipe(c, sf, "T70C4: bpf 占槽 8");
+        fill_fds_open(c, 24u, "T70C4: bpf prog 用例用 openat 补满 32 格 fd 表");
         t25_lic();
         t25_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
         t25_zero(T25_ATTR, 128u);
@@ -63880,6 +63909,7 @@ static void t_t70cov(t_ctx *c)
         {
             t58_pipe(c, pf, "T70C5: 填满 fd 槽 pipe");
         }
+        fill_fds_open(c, 24u, "T70C5: landlock 用例用 openat 补满 32 格 fd 表");
         r = t29_create(c, T29_FS_READ, 8u);
         ck_ret(c, -T_ENFILE, "T70C5: landlock create fd 表满 -ENFILE");
         ck(r < 0, "T70C5: landlock create 返回负值");
@@ -63907,6 +63937,7 @@ static void t_t70cov(t_ctx *c)
             t58_pipe(c, pf, "T70C5: map 用例填满 pipe");
         }
         (void)t52_new_memfd(c, "t70c5mc");
+        fill_fds_open(c, 24u, "T70C5: MAP_FD_BY_ID 用例用 openat 补满 32 格 fd 表");
         t25_zero(T25_ATTR, 128u);
         t25_au32(0u, id);
         (void)t25_call(c, T_BPF_MAP_FD_BY_ID, 8u);
@@ -63942,6 +63973,7 @@ static void t_t70cov(t_ctx *c)
             t58_pipe(c, pf, "T70C5: prog 用例填满 pipe");
         }
         (void)t52_new_memfd(c, "t70c5pc");
+        fill_fds_open(c, 24u, "T70C5: PROG_FD_BY_ID 用例用 openat 补满 32 格 fd 表");
         t25_zero(T25_ATTR, 128u);
         t25_au32(0u, id);
         (void)t25_call(c, T_BPF_PROG_FD_BY_ID, 8u);
@@ -68855,8 +68887,16 @@ static void __attribute__((unused)) t84_a_create(t_ctx *c)
     ck(fd == 9, "T84: socket 第 7 个是 fd9");
     fd = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: socket 第 8 个 -> fd");
     ck(fd == 10, "T84: socket 第 8 个是 fd10");
+    {
+        int32 k;
+
+        for(k = 0; k < 24; k++)
+        {
+            (void)t84_sock(c, T_SOCK_STREAM, 0UL, "T84: 补满 fd 表 -> fd");
+        }
+    }
     (void)call(c, T_NR_SOCKET, T84_AF_UNIX, T_SOCK_STREAM, 0UL, 0UL);
-    ck_ret(c, -T_EMFILE, "T84: 第 9 个 socket -> -EMFILE");
+    ck_ret(c, -T_EMFILE, "T84: 第 33 个 socket -> -EMFILE");
 }
 
 /* ---- B：bind 地址解析与重名 ---- */
@@ -70054,6 +70094,10 @@ static void __attribute__((unused)) t84_k_cap(t_ctx *c)
     ck(t == 9, "T84: cap K5 dummy2 是 fd9");
     t = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K5 dummy fd10");
     ck(t == 10, "T84: cap K5 dummy3 是 fd10");
+    for(i = 0u; i < 24u; i++)
+    {
+        t = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K5 补满 fd 表");
+    }
     (void)t84_accept(c, srv, "T84: fd 表满 accept -> -EMFILE");
     ck_ret(c, -T_EMFILE, "T84: fd 表满 accept 是 -EMFILE");
     (void)t84_close(c, 10, "T84: cap K5 close fd10 -> 0");
@@ -71321,6 +71365,8 @@ static void __attribute__((unused)) t86_fork_uring(t_ctx *c)
 /* H：landlock 继承与池上限 */
 static void __attribute__((unused)) t86_fork_landlock(t_ctx *c)
 {
+    int32 fd;
+
     t86_fork_reset(c);
     ck(t29_create(c, T29_FS_READ, 8u) == 3,
        "T86: landlock_create_ruleset -> fd 3");
@@ -71341,8 +71387,14 @@ static void __attribute__((unused)) t86_fork_landlock(t_ctx *c)
     t86_fork_reset(c);
     ck(t29_create(c, T29_FS_READ, 8u) == 3, "T86: 第 1 个 landlock -> fd 3");
     ck(t29_create(c, T29_FS_READ, 8u) == 4, "T86: 第 2 个 landlock -> fd 4");
+    /* T133：池上限 2 -> 8（xz 5.8.5 单进程要 3 个规则集）。 */
+    for(fd = 5; fd <= 10; fd++)
+    {
+        ck(t29_create(c, T29_FS_READ, 8u) == fd,
+           "T86/T133: 第 3..8 个 landlock 仍成功");
+    }
     ck(t29_create(c, T29_FS_READ, 8u) == -T_ENFILE,
-       "T86: 第 3 个 landlock 池满回 -ENFILE");
+       "T86/T133: 第 9 个 landlock 池满回 -ENFILE");
 }
 
 /* I：userfaultfd 继承与池上限 */
@@ -72601,7 +72653,7 @@ static void t_t89(t_ctx *c)
         g_stat_size = 0u;
         g_stat_mode = 0u;
         u_put_str(T_PATH_OFF, "/tmp/t89fd");
-        for(fi = 0u; fi < 8u; fi++)
+        for(fi = 0u; fi < 32u; fi++)
         {
             (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
                        0UL, 0UL);
@@ -73163,16 +73215,24 @@ static void t_t90(t_ctx *c)
 
             /* fd 表满：pidfd_new_for 里的 lx_fd_install 失败回滚槽位 */
             {
-                int32 fullfd[6];
+                int32 fullfd[32];
                 int32 k;
+                int32 nfull = 0;
 
-                for(k = 0; k < 3; k++)
+                g_stat_rc = 0;
+                g_stat_size = 64u;
+                g_stat_mode = 0u;
+                u_put_str(T_PATH_OFF, "/fill");
+                for(k = 0; k < 32; k++)
                 {
-                    u_put32(T_DATA_OFF, 0xFFFFFFFFu);
-                    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
-                    ck_ret(c, 0, "T90 sock: 填满 fd 表用 pipe2 -> 0");
-                    u_get(T_DATA_OFF, &fullfd[k * 2], 8u);
+                    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+                               u_ptr(T_PATH_OFF), 0UL, 0UL);
+                    if((int32)c->ret < 0) { break; }
+                    fullfd[nfull] = (int32)c->ret;
+                    nfull++;
                 }
+                ck_ret(c, -T_ENFILE,
+                       "T90 sock: 用 openat 填满 fd 表 -> -ENFILE");
                 u_put32(T90_LEN_OFF, 4u);
                 u_put32(T90_VAL_OFF, 0xFFFFFFFFu);
                 (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
@@ -73180,11 +73240,11 @@ static void t_t90(t_ctx *c)
                             (unsigned long)T90_SO_PEERPIDFD,
                             u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
                 ck_ret(c, -T_ENFILE, "T90 sock: fd 表满 PEERPIDFD -> -ENFILE");
-                for(k = 0; k < 6; k++)
+                for(k = 0; k < nfull; k++)
                 {
                     (void)call(c, T_NR_CLOSE, (unsigned long)fullfd[k],
                                0UL, 0UL, 0UL);
-                    ck_ret(c, 0, "T90 sock: 关填表 pipe fd");
+                    ck_ret(c, 0, "T90 sock: 关填表 fd");
                 }
                 /* 回滚释放了 pidfd 槽：连续两次都能成功（槽 0 没泄漏） */
                 for(k = 0; k < 2; k++)
@@ -83567,13 +83627,13 @@ static void __attribute__((unused)) t103_uring_accept_emfile(t_ctx *c)
     ring = t52_ring(c, &sq, &cq, &sqe);
     lfd = t64_socket(c, ring, sq, cq, sqe, 11, T_SOCK_STREAM);
     t62_is(lfd, 4, "T103 acc-emf: 监听 net SOCKET -> fd 4");
-    for(k = 0u; k < 6u; k++)
+    for(k = 0u; k < 30u; k++)
     {
         net_reset();
         g_net_handle = 20 + (int32)k;
         r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL,
                      0UL);
-        t62_is(r, 5 + (int32)k, "T103 acc-emf: 填满 fd 槽（5..10）");
+        t62_is(r, 5 + (int32)k, "T103 acc-emf: 填满 fd 槽（5..34）");
     }
     net_reset();
     g_net_handle = 62;
@@ -83829,8 +83889,9 @@ static void __attribute__((unused)) t103_fd_table_full(t_ctx *c)
     for(k = 0u; k < 4u; k++)
     {
         (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), 0UL, 0UL, 0UL);
-        ck_ret(c, 0, "T103 fd-full: 第 k 条 pipe2 占满 8 槽");
+        ck_ret(c, 0, "T103 fd-full: 第 k 条 pipe2 占 8 槽");
     }
+    fill_fds_open(c, 24u, "T103 fd-full: 用 openat 补满 32 格 fd 表");
     (void)call(c, T_NR_DUP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENFILE, "T103 fd-full: 表满 dup(0) -> -ENFILE");
     (void)call(c, T_NR_DUP3, 0UL, 1UL, 0UL, 0UL);
@@ -85785,6 +85846,608 @@ static void t_t125(t_ctx *c)
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* T133 H：SIOCGIF* 只读接口查询（ifconfig 探测用）。命令号与 Linux
+ * uapi/linux/sockios.h 一致，另写一份，不从被测实现里抄。 */
+#define T_SIOCGIFCONF       (0x8912u)
+#define T_SIOCGIFFLAGS      (0x8913u)
+#define T_SIOCSIFFLAGS      (0x8914u)
+#define T_SIOCGIFADDR       (0x8915u)
+#define T_SIOCGIFDSTADDR    (0x8917u)
+#define T_SIOCGIFBRDADDR    (0x8919u)
+#define T_SIOCGIFNETMASK    (0x891bu)
+#define T_SIOCGIFMTU        (0x8921u)
+#define T_SIOCGIFHWADDR     (0x8927u)
+#define T_SIOCGIFTXQLEN     (0x8942u)
+#define T_SIOCGIFMAP        (0x8970u)
+#define T_EADDRNOTAVAIL     (99)
+#define T_IFREQ_SZ          ((T_ABI_ILP32 == 1) ? 32u : 40u)
+#define T_IFCONF_SZ         ((T_ABI_ILP32 == 1) ? 8u : 16u)
+#define T_IFMAP_SZ          ((T_ABI_ILP32 == 1) ? 16u : 24u)
+#define T_IFR_OFF           (T_DATA_OFF + 0x100u)
+#define T_IFC_OFF           (T_DATA_OFF + 0x200u)
+#define T_IFB_OFF           (T_DATA_OFF + 0x300u)
+#endif
+
+/* ================================================== T133：应用缺口清零
+ * O_TMPFILE / 打开中 unlink / execve 相对路径 / landlock v1 全位面 /
+ * utimensat(fd, NULL) 与 32 槽 fd 表 + RLIMIT_NOFILE=32 的宿主断言。
+ * 判据见 docs/Linux二进制100%兼容-T133-应用缺口清零与VFS能力演进-选型与判据.md §2。 */
+static void t_t133(t_ctx *c)
+{
+    uint32 i;
+    int32  fd;
+    int32  rs;
+    int32  a;
+    uint32 save_flen;
+    char   hidden[64];
+    char   rd[8];
+
+    /* 桩的 g_file_len 不随 fresh() 重置；本用例 F/G 段会把文件缩到 3 字节，
+     * 结束前必须还原，否则下游 t_fcntl_lock 的读/seek 会受影响。 */
+    save_flen = g_file_len;
+
+    /* ---- A：utimensat(fd, NULL, times, 0) 按 futimens 语义 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    g_meta_rc = 0;
+    g_meta_path[0] = 0;
+    u_put_str(T_PATH_OFF, "/f.bin");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T133 A: 先打开 /f.bin 拿 fd 3");
+    t_ts_put(T_TIME_OFF, 100LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 321LL, 0LL);
+    (void)call(c, T_NR_UTIMENSAT, 3UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T133 A: utimensat(3, NULL, times, 0) 按 futimens 回 0");
+    ck(strcmp(g_meta_path, "/f.bin") == 0,
+       "T133 A: NULL 路径落到 fd 3 的路径 /f.bin");
+    ck_u(g_meta_mtime, 321u, "T133 A: NULL 路径把 mtime=321 落盘");
+    (void)call(c, T_NR_UTIMENSAT, 99UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "T133 A: utimensat(坏 fd 99, NULL, ...) -> -EBADF");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, 0UL,
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "T133 A: utimensat(AT_FDCWD, NULL, ...) -> -EBADF");
+    (void)call(c, T_NR_UTIMENSAT, 3UL, 0UL, u_ptr(T_TIME_OFF), 0x100UL);
+    ck_ret(c, -T_EINVAL,
+           "T133 A: utimensat(fd, NULL, ..., AT_SYMLINK_NOFOLLOW) -> -EINVAL");
+    (void)call(c, T_NR_UTIMENSAT, 3UL, u_ptr((uint32)U_SIZE + 0x1000u),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T133 A: utimensat 路径越窗 -> -EFAULT");
+
+    /* time64 号同一入口 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    g_meta_rc = 0;
+    g_meta_path[0] = 0;
+    u_put_str(T_PATH_OFF, "/f64.bin");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T133 A: 打开 /f64.bin 拿 fd 3");
+    u_put64(T_TIME_OFF + 0u, 100ull);
+    u_put64(T_TIME_OFF + 8u, 0ull);
+    u_put64(T_TIME_OFF + 16u, 654ull);
+    u_put64(T_TIME_OFF + 24u, 0ull);
+    (void)call(c, T_NR_UTIMENSAT64, 3UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T133 A: utimensat_time64(3, NULL, times, 0) 回 0");
+    ck_u(g_meta_mtime, 654u, "T133 A: time64 NULL 路径落到 fd 的 mtime=654");
+
+    /* ---- B：F_DUPFD / F_DUPFD_CLOEXEC 在 32 格表内的上下界 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/d.bin");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T133 B: 打开 /d.bin 拿 fd 3");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 4, "T133 B: 再开一次拿 fd 4");
+    (void)fcntl_call(c, 4UL, T_F_DUPFD, 11UL);
+    ck_ret(c, 11, "T133 B: F_DUPFD(11) 落在 32 格表内 -> 11");
+    (void)fcntl_call(c, 4UL, T_F_DUPFD_CLOEXEC, 10UL);
+    ck_ret(c, 10, "T133 B: F_DUPFD_CLOEXEC(10) 落在 32 格表内 -> 10");
+    (void)fcntl_call(c, 4UL, T_F_DUPFD, 35UL);
+    ck_ret(c, -T_EINVAL, "T133 B: F_DUPFD(35) 越过 LX_MAX_FD 上限 -> -EINVAL");
+
+    /* ---- C：LX_MAX_FD=32 与 RLIMIT_NOFILE=32 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/fill");
+    for(i = 0u; i < 32u; i++)
+    {
+        (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, (int32)(3u + i), "T133 C: 32 格 fd 表逐格打开");
+    }
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T133 C: 第 33 个 openat 回 -ENFILE（LX_MAX_FD=32）");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T133 C: getrlimit(NOFILE) 回 0");
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 32u,
+         "T133 C: NOFILE.rlim_cur = 32");
+    ck_u((unsigned long)t_rl_max(T_DATA_OFF), 32u,
+         "T133 C: NOFILE.rlim_max = 32");
+
+    /* ---- D：landlock v1 全 13 位面（0x1FFF），只执法 READ/WRITE ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, 0x1FFFull, 8u);
+    ck(rs >= 3, "T133 D: create(handled=0x1FFF) 成功");
+    (void)call(c, T_NR_CLOSE, (unsigned long)rs, 0UL, 0UL, 0UL);
+    (void)t29_create(c, 0x1FFFull | (1ull << 13), 8u);
+    ck_ret(c, -T_EINVAL, "T133 D: handled 含 v1 外位（1<<13）-> -EINVAL");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, 0x1FFFull, 8u);
+    a  = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (a >= 3), "T133 D: 规则集与目录 /r 就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, a);
+    ck_ret(c, 0, "T133 D: 给 /r 授 READ -> 0");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T133 D: 挂上 0x1FFF 层 -> 0");
+    fd = t29_open(c, "/r/f", 0u, 0UL);
+    ck(fd >= 3, "T133 D: /r/f 读打开发放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    (void)t29_open(c, "/z/f", 0u, 0UL);
+    ck_ret(c, -T_EACCES, "T133 D: /z/f 无规则覆盖 -> -EACCES");
+    (void)t29_open(c, "/r/f", 0u, (unsigned long)T_O_WRONLY);
+    ck_ret(c, -T_EACCES,
+           "T133 D: /r/f 写打开请求 WRITE 未授 -> -EACCES");
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    u_put_str(T_PATH_OFF, "/r/x");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T133 D: unlinkat 的 REMOVE 位只记账不拦 -> 0");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, 0x1FFFull, 8u);
+    a  = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (a >= 3), "T133 D: 第二组规则集与目录就绪");
+    (void)t29_add(c, rs, 1u, 0x1FFFull, a);
+    ck_ret(c, 0, "T133 D: add_rule allowed=0x1FFF -> 0");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T133 D: 第二组挂层 -> 0");
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    fd = t29_open(c, "/r/f", 0u, (unsigned long)T_O_WRONLY);
+    ck(fd >= 3, "T133 D: allowed 含 WRITE -> /r/f 写打开放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+
+    /* ---- D2：单进程连开 3 个规则集并叠 3 层（T133 xz 5.8.5 实测形态） ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    {
+        int32 rs1 = t29_create(c, 0x1ED1u, 8u);
+        int32 rs2 = t29_create(c, 0x1FF3u, 8u);
+        int32 rs3 = t29_create(c, 0x1FFFu, 8u);
+        ck((rs1 >= 3) && (rs2 >= 3) && (rs3 >= 3),
+           "T133 D2: 单进程连开 3 个规则集（刻意不复用旧 fd）-> 全成功");
+        (void)t29_restrict(c, rs1, 0u);
+        ck_ret(c, 0, "T133 D2: 第 1 层 restrict -> 0");
+        (void)t29_restrict(c, rs2, 0u);
+        ck_ret(c, 0, "T133 D2: 第 2 层 restrict -> 0");
+        (void)t29_restrict(c, rs3, 0u);
+        ck_ret(c, 0, "T133 D2: 第 3 层 restrict -> 0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)rs1, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)rs2, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)rs3, 0UL, 0UL, 0UL);
+    }
+
+    /* ---- E：execve 相对路径按 cwd 归一 ---- */
+    fresh(c);
+    g_exec_rc = ARKRTOS_ELF_OK;
+    c->exec_frame_rc = 0;
+    g_exec_path[0] = 0;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/bin");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T133 E: chdir /bin -> 0");
+    u_put_str(T_PATH_OFF, "prog");
+    ck(call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL) == 1,
+       "T133 E: 相对路径 execve 成功返回 1");
+    ck(strcmp(g_exec_path, "/bin/prog") == 0,
+       "T133 E: execve 相对路径归一成 /bin/prog");
+
+    fresh(c);
+    g_exec_rc = ARKRTOS_ELF_OK;
+    c->exec_frame_rc = 0;
+    g_exec_path[0] = 0;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/bin");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T133 E: 再次 chdir /bin -> 0");
+    u_put_str(T_PATH_OFF, "../../bin/prog");
+    ck(call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL) == 1,
+       "T133 E: 带 .. 的相对路径 execve 成功返回 1");
+    ck(strcmp(g_exec_path, "/bin/prog") == 0,
+       "T133 E: ../../bin/prog 归一为 /bin/prog");
+
+    fresh(c);
+    g_exec_rc = ARKRTOS_ELF_ERR_FS;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/bin");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T133 E: 第三组 chdir /bin -> 0");
+    u_put_str(T_PATH_OFF, "prog");
+    (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T133 E: 归一后装载器回 -ENOENT 如实上抛");
+
+    /* ---- F：O_TMPFILE 隐藏名 + 关闭即删 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    g_meta_rc = 0;
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_write_rc = 0;
+    g_write_path[0] = 0;
+    g_write_at_rc = 0;
+    g_write_at_path[0] = 0;
+    g_write_at_max_put = 0u;
+    g_write_at_fail_at = 0;
+    g_write_at_zero_put = 0;
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDWR | T_O_DIRECTORY | T_O_TMPFILE), 0UL);
+    ck_ret(c, 3, "T133 F: O_TMPFILE 打开 /dir 拿 fd 3");
+    ck(strncmp(g_write_path, "/dir/.lxa", 9) == 0 &&
+       strlen(g_write_path) == 17u,
+       "T133 F: 目录里建隐藏名 /dir/.lxa<8hex>（17 字符）");
+    memset(hidden, 0, sizeof(hidden));
+    strcpy(hidden, g_write_path);
+    g_file_len = 0u;
+    u_put(T_DATA_OFF, "abc", 4u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T133 F: 匿名文件 write 3 字节 -> 3");
+    ck(strcmp(g_write_at_path, hidden) == 0,
+       "T133 F: write 落到隐藏名");
+    ck(g_file_len == 3u && g_file[0] == (uint8)'a' && g_file[1] == (uint8)'b' &&
+       g_file[2] == (uint8)'c',
+       "T133 F: 数据写进隐藏文件");
+    g_read_rc = 0;
+    g_read_fail_after = -1;
+    g_synth_any = 0;
+    g_read_path[0] = 0;
+    memset(rd, 0, sizeof(rd));
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T_DATA_OFF + 0x40u), 3UL, 0UL);
+    ck_ret(c, 3, "T133 F: pread64 从匿名文件读回 3 字节");
+    ck(strcmp(g_read_path, hidden) == 0, "T133 F: 读走隐藏名");
+    u_get(T_DATA_OFF + 0x40u, rd, 3u);
+    ck(rd[0] == 'a' && rd[1] == 'b' && rd[2] == 'c',
+       "T133 F: 读回的数据与写入一致");
+    g_stat_mode = (uint32)(ARKRTOS_VFS_S_IFREG | 0644u);
+    g_stat_size = 3u;
+    g_stat_path[0] = 0;
+    (void)call(c, T_NR_FSTAT, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T133 F: fstat(匿名 fd) 回 0");
+    ck(strcmp(g_stat_path, hidden) == 0, "T133 F: fstat 问的是隐藏名");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 3u,
+         "T133 F: fstat st_size = 3");
+    g_vfs_last = 0;
+    g_vfs_path[0] = 0;
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T133 F: 关闭最后一个 fd -> 0");
+    ck(g_vfs_last == 'u' && strcmp(g_vfs_path, hidden) == 0,
+       "T133 F: close 删除隐藏名（app_unlink 隐藏名）");
+
+    /* O_TMPFILE 失败面 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDONLY | T_O_DIRECTORY | T_O_TMPFILE), 0UL);
+    ck_ret(c, -T_EINVAL, "T133 F: O_TMPFILE|O_RDONLY -> -EINVAL");
+
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDWR | T_O_DIRECTORY | T_O_TMPFILE), 0UL);
+    ck_ret(c, -T_ENOTDIR, "T133 F: O_TMPFILE 目标是普通文件 -> -ENOTDIR");
+
+    fresh(c);
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/gone");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDWR | T_O_DIRECTORY | T_O_TMPFILE), 0UL);
+    ck_ret(c, -T_ENOENT, "T133 F: O_TMPFILE 目标不存在 -> -ENOENT");
+
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    g_stub_mount_ro = 1u;
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDWR | T_O_DIRECTORY | T_O_TMPFILE), 0UL);
+    ck_ret(c, -T_EROFS, "T133 F: 只读挂载上的 O_TMPFILE -> -EROFS");
+    g_stub_mount_ro = 0u;
+
+    /* ---- G：unlink 打开中的路径（最后一份 fd 关闭才真删） ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_vfs_path[0] = 0;
+    g_vfs_path2[0] = 0;
+    g_write_at_rc = 0;
+    g_write_at_path[0] = 0;
+    g_write_at_max_put = 0u;
+    g_write_at_fail_at = 0;
+    g_write_at_zero_put = 0;
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T133 G: openat /a.txt RDWR -> fd 3");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T133 G: dup(3) -> fd 4");
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T133 G: unlink 打开中的 /a.txt -> 0");
+    ck(g_vfs_last == 'r', "T133 G: 有打开 fd 时走 rename 到隐藏名");
+    ck(strcmp(g_vfs_path, "/a.txt") == 0, "T133 G: rename 源是 /a.txt");
+    ck(strncmp(g_vfs_path2, "/.lxa", 5) == 0 && strlen(g_vfs_path2) == 13u,
+       "T133 G: 根目录隐藏名 /.lxa<8hex>（13 字符）");
+    memset(hidden, 0, sizeof(hidden));
+    strcpy(hidden, g_vfs_path2);
+    u_put(T_DATA_OFF, "xyz", 4u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T133 G: unlink 后原 fd 仍可写 -> 3");
+    ck(strcmp(g_write_at_path, hidden) == 0,
+       "T133 G: 写落到隐藏名（fd 路径已迁移）");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T133 G: 关 dup 副本 fd 4 -> 0");
+    ck(g_vfs_last == 'r', "T133 G: 还有 fd 3 指着，副本关闭不删隐藏名");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T133 G: 关最后一份 fd 3 -> 0");
+    ck(g_vfs_last == 'u' && strcmp(g_vfs_path, hidden) == 0,
+       "T133 G: 最后一份引用释放才删隐藏名（app_unlink）");
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* ---- H：SIOCGIF* 只读接口查询（只报 lo，不经过 net 服务） ---- */
+    {
+        int32  sfd;
+        uint8  zb[80];
+        uint32 k;
+
+        fresh(c);
+        net_reset();
+        g_restart_rc = 0;
+        g_net_pending = 1;
+        g_net_handle = 5;
+        g_block_calls = 0;
+        sfd = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_DGRAM,
+                       0UL, 0UL, 0UL, 0UL);
+        ck(sfd == 3, "T133 H: socket(AF_INET, SOCK_DGRAM) -> fd 3");
+
+        memset(zb, 0xFF, sizeof(zb));
+        zb[0] = (uint8)'l';
+        zb[1] = (uint8)'o';
+        zb[2] = 0u;
+        u_put(T_IFR_OFF, zb, 40u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFFLAGS, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFFLAGS 回 0");
+        ck_u((uint32)u_get8(T_IFR_OFF + 16u) |
+             ((uint32)u_get8(T_IFR_OFF + 17u) << 8), 0x49u,
+             "T133 H: lo flags = UP|LOOPBACK|RUNNING (0x49)");
+        ck(u_get8(T_IFR_OFF + 18u) == 0xFFu,
+           "T133 H: flags 只写 2 字节，ifreq 其余字段不动");
+
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFMTU, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFMTU 回 0");
+        ck_u(u_get32(T_IFR_OFF + 16u), 65536u, "T133 H: lo MTU = 65536");
+        ck(u_get8(T_IFR_OFF + 20u) == 0xFFu,
+           "T133 H: MTU 只写 4 字节，后面的字节不动");
+
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFTXQLEN, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFTXQLEN 回 0");
+        ck_u(u_get32(T_IFR_OFF + 16u), 1000u, "T133 H: lo txqueuelen = 1000");
+
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFHWADDR, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFHWADDR 回 0");
+        ck_u((uint32)u_get8(T_IFR_OFF + 16u) |
+             ((uint32)u_get8(T_IFR_OFF + 17u) << 8), 772u,
+             "T133 H: hwaddr sa_family = ARPHRD_LOOPBACK (772)");
+        ck(u_get8(T_IFR_OFF + 18u) == 0u && u_get8(T_IFR_OFF + 25u) == 0u,
+           "T133 H: loopback 的 sa_data 为 0");
+
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFADDR, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFADDR 回 0");
+        ck_u((uint32)u_get8(T_IFR_OFF + 16u) |
+             ((uint32)u_get8(T_IFR_OFF + 17u) << 8), 2u,
+             "T133 H: addr 的 sa_family = AF_INET");
+        ck(u_get8(T_IFR_OFF + 20u) == 127u && u_get8(T_IFR_OFF + 21u) == 0u &&
+           u_get8(T_IFR_OFF + 22u) == 0u && u_get8(T_IFR_OFF + 23u) == 1u,
+           "T133 H: lo 地址 = 127.0.0.1（网络序）");
+
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFNETMASK, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFNETMASK 回 0");
+        ck(u_get8(T_IFR_OFF + 20u) == 255u && u_get8(T_IFR_OFF + 21u) == 0u &&
+           u_get8(T_IFR_OFF + 22u) == 0u && u_get8(T_IFR_OFF + 23u) == 0u,
+           "T133 H: lo 掩码 = 255.0.0.0");
+
+        memset(zb, 0xFF, sizeof(zb));
+        zb[0] = (uint8)'l';
+        zb[1] = (uint8)'o';
+        zb[2] = 0u;
+        u_put(T_IFR_OFF, zb, 40u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFMAP, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFMAP 回 0");
+        k = 0u;
+        while((k < T_IFMAP_SZ) && (u_get8(T_IFR_OFF + 16u + k) == 0u))
+        {
+            k++;
+        }
+        ck_u(k, T_IFMAP_SZ, "T133 H: ifmap 全部为 0（覆盖掉预填的 0xFF）");
+
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFDSTADDR, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, -T_EADDRNOTAVAIL, "T133 H: lo 无 peer -> DSTADDR -EADDRNOTAVAIL");
+        u_put(T_IFR_OFF, zb, 8u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFBRDADDR, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, -T_EADDRNOTAVAIL, "T133 H: lo 无广播位 -> BRDADDR -EADDRNOTAVAIL");
+
+        memset(zb, 0, sizeof(zb));
+        zb[0] = (uint8)'e';
+        zb[1] = (uint8)'t';
+        zb[2] = (uint8)'h';
+        zb[3] = (uint8)'0';
+        u_put(T_IFR_OFF, zb, 16u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFFLAGS, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, -T_ENODEV, "T133 H: 未知接口名 eth0 -> -ENODEV");
+
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFFLAGS, 0UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T133 H: ifreq 指针为空 -> -EFAULT");
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFFLAGS, 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T133 H: ifreq 指针越窗 -> -EFAULT");
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCSIFFLAGS, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, -T_ENOTTY, "T133 H: 写 ioctl SIOCSIFFLAGS 仍未实现 -> -ENOTTY");
+        (void)call(c, T_NR_IOCTL, 1UL,
+                   (unsigned long)T_SIOCGIFFLAGS, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, -T_ENOTTY, "T133 H: 非 socket fd（控制台）-> -ENOTTY");
+        (void)call(c, T_NR_IOCTL, 1UL,
+                   (unsigned long)T_SIOCGIFCONF, u_ptr(T_IFR_OFF), 0UL);
+        ck_ret(c, -T_ENOTTY, "T133 H: 非 socket fd 上 SIOCGIFCONF -> -ENOTTY");
+
+        /* SIOCGIFCONF：一个 ifreq（lo），ifc_len 写回实际字节数 */
+        memset(zb, 0xAA, sizeof(zb));
+        u_put(T_IFB_OFF, zb, 80u);
+        memset(zb, 0, sizeof(zb));
+        u_put(T_IFC_OFF, zb, T_IFCONF_SZ);
+        u_put32(T_IFC_OFF, T_IFREQ_SZ * 30u);
+        if(T_ABI_ILP32 == 1)
+        {
+            u_put32(T_IFC_OFF + 4u, (uint32)u_ptr(T_IFB_OFF));
+        }
+        else
+        {
+            u_put32(T_IFC_OFF + 8u, (uint32)u_ptr(T_IFB_OFF));
+            u_put32(T_IFC_OFF + 12u, 0u);
+        }
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, u_ptr(T_IFC_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: SIOCGIFCONF 回 0");
+        ck_u(u_get32(T_IFC_OFF), T_IFREQ_SZ,
+             "T133 H: ifc_len 写回一个 ifreq 的字节数");
+        ck(u_get8(T_IFB_OFF) == (uint8)'l' && u_get8(T_IFB_OFF + 1u) == (uint8)'o' &&
+           u_get8(T_IFB_OFF + 2u) == 0u,
+           "T133 H: ifconf 第一项接口名 = lo");
+        ck_u((uint32)u_get8(T_IFB_OFF + 16u) |
+             ((uint32)u_get8(T_IFB_OFF + 17u) << 8), 2u,
+             "T133 H: ifconf 项 sa_family = AF_INET");
+        ck(u_get8(T_IFB_OFF + 20u) == 127u && u_get8(T_IFB_OFF + 23u) == 1u,
+           "T133 H: ifconf 项地址 = 127.0.0.1");
+        ck(u_get8(T_IFB_OFF + T_IFREQ_SZ) == 0xAAu,
+           "T133 H: 只写一个 ifreq，后面的缓冲不动");
+
+        /* 缓冲太小 / 为空：ifc_len 写回 0，不报错 */
+        u_put32(T_IFC_OFF, T_IFREQ_SZ - 1u);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, u_ptr(T_IFC_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: 缓冲装不下仍回 0");
+        ck_u(u_get32(T_IFC_OFF), 0u, "T133 H: 装不下时 ifc_len 写回 0");
+
+        u_put32(T_IFC_OFF, T_IFREQ_SZ * 30u);
+        if(T_ABI_ILP32 == 1)
+        {
+            u_put32(T_IFC_OFF + 4u, 0u);
+        }
+        else
+        {
+            u_put32(T_IFC_OFF + 8u, 0u);
+            u_put32(T_IFC_OFF + 12u, 0u);
+        }
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, u_ptr(T_IFC_OFF), 0UL);
+        ck_ret(c, 0, "T133 H: ifc_buf 为空仍回 0");
+        ck_u(u_get32(T_IFC_OFF), 0u, "T133 H: ifc_buf 为空时 ifc_len 写回 0");
+
+        u_put32(T_IFC_OFF, 0xFFFFFFFFu);
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, u_ptr(T_IFC_OFF), 0UL);
+        ck_ret(c, -T_EINVAL, "T133 H: 负的 ifc_len -> -EINVAL");
+
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, 0UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T133 H: ifconf 指针为空 -> -EFAULT");
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T133 H: ifconf 指针越窗 -> -EFAULT");
+
+        u_put32(T_IFC_OFF, T_IFREQ_SZ * 30u);
+        if(T_ABI_ILP32 == 1)
+        {
+            u_put32(T_IFC_OFF + 4u, 1u);
+        }
+        else
+        {
+            u_put32(T_IFC_OFF + 8u, 1u);
+            u_put32(T_IFC_OFF + 12u, 0u);
+        }
+        (void)call(c, T_NR_IOCTL, (unsigned long)sfd,
+                   (unsigned long)T_SIOCGIFCONF, u_ptr(T_IFC_OFF), 0UL);
+        ck_ret(c, -T_EFAULT, "T133 H: ifc_buf 指针越窗 -> -EFAULT");
+
+        (void)call(c, T_NR_CLOSE, (unsigned long)sfd, 0UL, 0UL, 0UL);
+        g_restart_rc = -1;
+    }
+#endif
+    g_file_len = (save_flen < 16u) ? 300u : save_flen;
+}
+
 int main(void)
 {
     t_ctx c;
@@ -85815,6 +86478,7 @@ int main(void)
     t_pipe_block(&c);
     t_dup(&c);
     t_fdflags(&c);
+    t_t133(&c);
     t_fcntl_lock(&c);
     t_rseq(&c);
     t_meta(&c);

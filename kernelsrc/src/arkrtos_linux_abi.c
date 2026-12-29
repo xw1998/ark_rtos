@@ -1101,6 +1101,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EOPNOTSUPP               (95)
 #define LX_EAFNOSUPPORT             (97)
 #define LX_EADDRINUSE               (98)
+#define LX_EADDRNOTAVAIL            (99)    /* T133：lo 没有 peer/broadcast 地址 */
 #define LX_ECONNABORTED             (103)
 #define LX_ECONNRESET               (104)
 #define LX_ENOBUFS                  (105)
@@ -1116,8 +1117,11 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EKEYREVOKED             (128)
 #define LX_ECANCELED              (125)   /* T66：io_uring POLL_REMOVE 取消原 poll */
 
-/* 每个任务可见的 fd 上限；0/1/2 是标准流，不占表项。 */
-#define LX_MAX_FD                   (8u)
+/* 每个任务可见的 fd 上限；0/1/2 是标准流，不占表项。
+ * T133：8 → 32。busybox 等应用用 F_DUPFD_CLOEXEC(fd, 10) 预留高号，8 格
+ * 不够；RLIMIT_NOFILE、select 的 LX_SEL_NFD、F_DUPFD 上下界都按这个宏
+ * 推导，改这一处一起跟随。 */
+#define LX_MAX_FD                   (32u)
 
 /* 阻塞等待的一个时间片（ms）。两处用：
  *   1) wait4：子进程正常 exit 时由退出钩子立即唤醒，这个上限只在「子进程
@@ -1143,17 +1147,21 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_CLONE_VFORK              (0x00004000u)
 #define LX_CLONE_THREAD             (0x00010000u)
 #define LX_CLONE_NEWNS              (0x00020000u)
+#define LX_CLONE_SYSVSEM            (0x00040000u)
 #define LX_CLONE_SETTLS             (0x00080000u)
 #define LX_CLONE_PARENT_SETTID      (0x00100000u)
 #define LX_CLONE_CHILD_CLEARTID     (0x00200000u)
 #define LX_CLONE_CHILD_SETTID       (0x01000000u)
 /* 线程档接受的位（其余一律 -EINVAL）：VM / THREAD 是必需的，FS / FILES /
  * SIGHAND 在本内核里本来就是共享的（进程状态槽只有一份），所以接受；
- * SETTLS / 两个 SETTID / CLEARTID 真的实现了。 */
+ * SYSVSEM 同理（T133：glibc pthread_create 的 flags 必带这位，缺了它
+ * clone3 直接 -EINVAL，线程池建不起来；本内核没有私有信号量集，
+ * 接受为 no-op）。SETTLS / 两个 SETTID / CLEARTID 真的实现了。 */
 #define LX_CLONE_THREAD_OK  (LX_CLONE_VM | LX_CLONE_FS | LX_CLONE_FILES | \
                              LX_CLONE_SIGHAND | LX_CLONE_THREAD | \
-                             LX_CLONE_SETTLS | LX_CLONE_PARENT_SETTID | \
-                             LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)
+                             LX_CLONE_SYSVSEM | LX_CLONE_SETTLS | \
+                             LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | \
+                             LX_CLONE_CHILD_CLEARTID)
 /* fork 档接受的额外位（CSIGNAL 低 8 位另行判）：glibc 的 fork 发的是
  * SIGCHLD|CHILD_SETTID|CHILD_CLEARTID。这三个都真的实现了 —— PARENT_SETTID
  * 写父空间、CHILD_SETTID 写子空间、CLEARTID 登记到退出时清零；其余位
@@ -1421,7 +1429,7 @@ static uint32 lx_nr_norm(uint32 nr)
 /* Linux 的 SCM_MAX_FD=253，是单条消息最多能带的 fd 数（scm_fp_copy 的硬上限）。 */
 #define LX_SCM_MAX_FD               (253u)
 /* 本层 socketpair 控制消息的排队上限与单条消息最多带的 fd 数。判序照内核，
- * 表按本层 fd 表（LX_MAX_FD=8）缩小：超了如实 -EINVAL，不冒充大表。 */
+ * 表按本层 fd 表（LX_MAX_FD=32）缩小：超了如实 -EINVAL，不冒充大表。 */
 #define LX_SP_SCM_MAX               (4u)   /* 每条方向管道最多排几条带控制消息的报文 */
 #define LX_SP_SCM_FD_MAX            (4u)   /* 单条消息最多带几个 fd */
 /* struct ucred { pid_t pid; uid_t uid; gid_t gid; } = 12 字节（前三字段都是 32 位）。 */
@@ -1454,15 +1462,29 @@ static uint32 lx_nr_norm(uint32 nr)
  * READ_FILE/WRITE_FILE 两个 access 位对 Linux ABI open 入口（lx_open_core）的
  * 拦截。规则集对象池与每进程层列表分开：对象可被 fd 与已 restrict 的进程共同
  * 引用，层只追加不撤销（Linux 同义）。 */
-#define LX_LL_MAX                   (2u)   /* 同时存在的 ruleset 对象上限 */
+#define LX_LL_MAX                   (8u)   /* 同时存在的 ruleset 对象上限（T133：xz 单进程要 3 个，2 不够） */
 #define LX_LL_RULE_MAX              (4u)   /* 每个 ruleset 最多几条 path-beneath 规则 */
-#define LX_LL_LAYER_MAX             (3u)   /* 每进程最多叠几层 */
-#define LX_LL_ABI_VERSION           (1u)   /* 只兑现 v1 的 READ_FILE/WRITE_FILE 面 */
+#define LX_LL_LAYER_MAX             (8u)   /* 每进程最多叠几层（T133：xz 叠 3 层） */
+#define LX_LL_ABI_VERSION           (1u)   /* v1：全 13 位 access 面（0x1FFF） */
 #define LX_LL_FLAG_CREATE_VERSION   (1u)   /* create_ruleset 的 VERSION 查询旗标 */
 #define LX_LL_RULE_PATH_BENEATH     (1u)   /* struct landlock_path_beneath_attr（12B packed） */
+/* T133：v1 的 13 个 handled_access_fs 位全部认（create_ruleset 不再对
+ * EXECUTE/READ_DIR/REMOVE_DIR/REMOVE_FILE/MAKE_* 回 -EINVAL）；执法点只在 open 入口，
+ * 只对 READ_FILE/WRITE_FILE 两位真的拦截，其余位「接受并记账、不执法」。 */
+#define LX_LL_FS_EXECUTE            (1u << 0)
 #define LX_LL_FS_WRITE_FILE         (1u << 1)
 #define LX_LL_FS_READ_FILE          (1u << 2)
-#define LX_LL_FS_SUPPORTED        (LX_LL_FS_WRITE_FILE | LX_LL_FS_READ_FILE)
+#define LX_LL_FS_READ_DIR           (1u << 3)
+#define LX_LL_FS_REMOVE_DIR         (1u << 4)
+#define LX_LL_FS_REMOVE_FILE        (1u << 5)
+#define LX_LL_FS_MAKE_CHAR          (1u << 6)
+#define LX_LL_FS_MAKE_DIR           (1u << 7)
+#define LX_LL_FS_MAKE_REG           (1u << 8)
+#define LX_LL_FS_MAKE_SOCK          (1u << 9)
+#define LX_LL_FS_MAKE_FIFO          (1u << 10)
+#define LX_LL_FS_MAKE_BLOCK         (1u << 11)
+#define LX_LL_FS_MAKE_SYM           (1u << 12)
+#define LX_LL_FS_SUPPORTED          ((1u << 13) - 1u)   /* v1 全 13 位 = 0x1FFF */
 
 #define LX_PIDFD_MAX                (2u)
 /* socketpair 对象池：每个占两条管道（ab/ba），上限 4 对。 */
@@ -1818,6 +1840,9 @@ typedef struct
 #define LX_O_EXCL                   (0x80u)     /* T2b：openat2 的旗标白名单里认它 */
 #define LX_O_DIRECTORY              (0x10000u)  /* 目录打开（本层由来 open 自己判，旗标只做白名单） */
 #define LX_O_NOFOLLOW               (0x20000u)  /* 本层没有 symlink，认下来是空操作 */
+/* T133：O_TMPFILE 位（__O_TMPFILE=0x400000，glibc 与 O_DIRECTORY 组合传入）。
+ * 只认这一位本身：命中即走匿名文件分支，目标路径必须是一个目录。 */
+#define LX_O_TMPFILE                (0x400000u)
 /* U-21 唯一放开的访问模式：打开**已存在**的文件时 O_RDWR 合法（可写共享映射
  * 的前提）。O_WRONLY 不放开：只写映射的语义要整文件回填，本档没有。 */
 #define LX_O_RDWR                   (0x2u)
@@ -1958,6 +1983,8 @@ typedef struct
     uint8  pipe;        /* kind 是管道时，s_pipe 的下标 */
     uint8  wr;          /* 1 = 以 O_RDWR 打开（U-21 可写共享映射的前提） */
     uint8  cloexec;     /* FD_CLOEXEC：execve 换镜像之后这一槽要还回去 */
+    uint8  unlinked;    /* T133：匿名打开（O_TMPFILE / 已 unlink 的打开中文件），
+                         * path 是隐藏名，最后一份 fd 关闭时从 VFS 删掉。 */
     uint8  ofdi;        /* T38：s_ofd 池下标（打开文件描述条目）。 */
     uint16 ofd;         /* 打开文件描述号（flock/kcmp 的锁身份）。每次 open / pipe /
                          * socket 分配一个新号，dup 原样复制 —— 这正是 Linux 的
@@ -6100,6 +6127,7 @@ static void lx_fd_clone_fromp(const lx_fd_t *srcf, uint32 dst)
     s_fd[dst].pipe    = srcf->pipe;
     s_fd[dst].wr      = srcf->wr;
     s_fd[dst].cloexec = 0u;     /* Linux：dup 出来的副本不带 FD_CLOEXEC */
+    s_fd[dst].unlinked = srcf->unlinked;
     s_fd[dst].size    = srcf->size;
     s_fd[dst].uxtype  = srcf->uxtype;
     /* T38：dup 出来的是**同一份打开文件描述**（偏移 / 状态标志 / owner 都在
@@ -10814,7 +10842,7 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
  * 文件身份仍然只有路径（本层没有 inode），硬链接 / 绑定挂载那种「不同路径、
  * 同一个文件」分不出来 —— 与记录锁写在同一处已知限制里。
  *
- * 6 格是「一个进程同时持有 6 把整文件锁」的预算：本层 LX_MAX_FD=8，最多 8 个
+ * 6 格是「一个进程同时持有 6 把整文件锁」的预算：本层 LX_MAX_FD=32，最多 32 个
  * 打开文件描述，所以满表那条分支在宿主上真的能走到（第 7 把回 -ENOLCK）。
  * 满表不淘汰别人的锁：静默丢掉一把正被别人靠着的锁，比如实拒绝糟得多。 */
 #define LX_FLOCK_MAX        (6u)
@@ -13556,6 +13584,151 @@ static int32 lx_rt_sigreturn(void *p_ctx)
 /* 前置声明：路径解析（lx_dirfd_check 实现在本文件中段）先于 lx_openat 被用到。 */
 static int32 lx_dirfd_check(int32 dirfd, char *path, uint32 cap);
 
+/* T133：两个绝对路径是否逐字节相等。 */
+static uint32 lx_path_eq(const char *a, const char *b)
+{
+    uint32 k = 0u;
+
+    while((a[k] != 0) && (a[k] == b[k]))
+    {
+        k++;
+    }
+    return (a[k] == b[k]) ? 1u : 0u;
+}
+
+/* T133：匿名隐藏名生成器。base 是目录路径（strip_last==0）或文件路径
+ * （strip_last==1，取其目录部分），形态 `<dir>/.lxa<8 位十六进制序号>`。
+ * 序号单调递增（跳过 0）。装不下（cap）如实 -ENAMETOOLONG。 */
+static uint32 s_lx_anon_seq = 0u;
+
+static int32 lx_anon_name(const char *base, uint32 strip_last, char *out,
+                          uint32 cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    uint32 n = 0u;
+    uint32 cut = 0u;
+    uint32 k;
+    uint32 v;
+
+    while(base[n] != 0)
+    {
+        n++;
+    }
+    if((n == 0u) || (base[0] != '/'))
+    {
+        return -LX_EINVAL;
+    }
+    if(strip_last != 0u)
+    {
+        for(k = 0u; k < n; k++)
+        {
+            if(base[k] == '/')
+            {
+                cut = k;
+            }
+        }
+        n = (cut == 0u) ? 1u : cut;     /* 根下的文件 → "/" */
+    }
+    else if((n > 1u) && (base[n - 1u] == '/'))
+    {
+        n--;                            /* 去掉目录尾斜杠 */
+    }
+    /* 目录（根目录已带 '/'，不再补）+ 4（".lxa"）+ 8（hex）+ NUL */
+    if((n + ((base[n - 1u] == '/') ? 0u : 1u) + 4u + 8u + 1u) > cap)
+    {
+        return -LX_ENAMETOOLONG;
+    }
+    for(k = 0u; k < n; k++)
+    {
+        out[k] = base[k];
+    }
+    if(out[n - 1u] != '/')
+    {
+        out[n] = '/';
+        n++;
+    }
+    out[n++] = '.';
+    out[n++] = 'l';
+    out[n++] = 'x';
+    out[n++] = 'a';
+    s_lx_anon_seq++;
+    v = s_lx_anon_seq;
+    if(v == 0u)
+    {
+        s_lx_anon_seq++;
+        v = s_lx_anon_seq;
+    }
+    for(k = 0u; k < 8u; k++)
+    {
+        out[n++] = hex[(v >> (28u - (k * 4u))) & 0xFu];
+    }
+    out[n] = 0;
+    return 0;
+}
+
+/* T133：指向 path 的打开文件 fd 计数（kind==FILE）。跳过 (skip_slot, skip_idx)
+ * 表示不算它自己；传 LX_PROC_MAX / LX_MAX_FD 表示不跳过。 */
+static uint32 lx_path_fd_refs(const char *path, uint32 skip_slot,
+                              uint32 skip_idx)
+{
+    uint32 n = 0u;
+    uint32 s;
+    uint32 i;
+
+    for(s = 0u; s < (uint32)LX_PROC_MAX; s++)
+    {
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        if(s_proc_used[s] == 0u)
+        {
+            continue;
+        }
+#endif
+        for(i = 0u; i < (uint32)LX_MAX_FD; i++)
+        {
+            if((s == skip_slot) && (i == skip_idx))
+            {
+                continue;
+            }
+            if((s_proc[s].fd[i].used != 0u) &&
+               (s_proc[s].fd[i].kind == (uint8)LX_FD_FILE) &&
+               (lx_path_eq(s_proc[s].fd[i].path, path) != 0u))
+            {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+/* T133：unlink 一个仍有打开 fd 的路径时，把这些 fd 的路径改到隐藏名并
+ * 标 unlinked（最后一个引用关闭时由 lx_fd_release 删隐藏名）。 */
+static void lx_path_fds_to_anon(const char *old_path, const char *new_path)
+{
+    uint32 s;
+    uint32 i;
+
+    for(s = 0u; s < (uint32)LX_PROC_MAX; s++)
+    {
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        if(s_proc_used[s] == 0u)
+        {
+            continue;
+        }
+#endif
+        for(i = 0u; i < (uint32)LX_MAX_FD; i++)
+        {
+            if((s_proc[s].fd[i].used != 0u) &&
+               (s_proc[s].fd[i].kind == (uint8)LX_FD_FILE) &&
+               (lx_path_eq(s_proc[s].fd[i].path, old_path) != 0u))
+            {
+                lx_copy_str(s_proc[s].fd[i].path,
+                            (uint32)sizeof(s_proc[s].fd[i].path), new_path);
+                s_proc[s].fd[i].unlinked = 1u;
+            }
+        }
+    }
+}
+
 /* 打开一个**已经解析成绝对路径**的名字。openat / openat2 共用这一段。 */
 /* T29：landlock 执法函数定义在文件后段，open 入口在前段，这里前向声明。 */
 static int32 lx_ll_check(const char *path, uint32 need);
@@ -13572,6 +13745,7 @@ static int32 lx_open_core(char *path, uint32 flags)
     uint32 isdir  = 0u;     /* 1 = 打开的是目录（只能只读，给 LX_FD_DIR 句柄） */
     uint32 wr     = 0u;     /* 1 = 本次以可写打开（写路径，或 FILEMAP 档 O_RDWR） */
     uint32 created = 0u;    /* 1 = 本次刚用 O_CREAT 建出来（T129：它不算"已存在"） */
+    uint32 unlinked = 0u;   /* T133：匿名文件（O_TMPFILE），关闭时删隐藏名 */
     uint32 accm   = flags & (uint32)LX_O_ACCMODE;
     uint32 wrflag = ((accm != (uint32)LX_O_RDONLY) ||
                      ((flags & (uint32)(LX_O_CREAT | LX_O_TRUNC)) != 0u))
@@ -13582,7 +13756,55 @@ static int32 lx_open_core(char *path, uint32 flags)
     /* 路径是**命名空间**路径（/mnt/ram/xxx 是挂载点），必须走 VFS 门面；
      * arkrtos_fs_stat_path() 解的是卷内路径，拿错一层问就会把一个存在
      * 的文件报成 -ENOENT（2026-11-19 在 QEMU 上撞到的就是这个）。 */
+    if((flags & (uint32)LX_O_TMPFILE) != 0u)
+    {
+        /* T133：O_TMPFILE —— 目标路径必须是一个可写目录；访问模式不能是
+         * O_RDONLY（Linux 回 -EINVAL）。在目录里建一个隐藏名空文件，把
+         * path 换成隐藏名并按普通文件继续打开，同时记 unlinked：目录里
+         * 不出现可见目录项，最后一份 fd 关闭时删掉隐藏名。 */
+        char  hidden[LX_PATH_MAX];
+        int32 crc;
+        int32 hrc;
+
+        st_rc = arkrtos_vfs_app_stat(path, &size, &mode);
+        if(st_rc < 0)
+        {
+            return (st_rc == LX_VFS_ENOENT) ? -LX_ENOENT : lx_vfs_to_errno(st_rc);
+        }
+        if((mode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR)
+        {
+            return -LX_ENOTDIR;
+        }
+        if(accm == (uint32)LX_O_RDONLY)
+        {
+            return -LX_EINVAL;
+        }
+        crc = arkrtos_vfs_app_writable(path);
+        if(crc != 0)
+        {
+            return lx_vfs_to_errno(crc);
+        }
+        hrc = lx_anon_name(path, 0u, hidden, (uint32)sizeof(hidden));
+        if(hrc != 0)
+        {
+            return hrc;
+        }
+        crc = arkrtos_vfs_write_file(hidden, NULL, 0u);
+        if(crc != 0)
+        {
+            return lx_vfs_to_errno(crc);
+        }
+        lx_copy_str(path, (uint32)LX_PATH_MAX, hidden);
+        flags &= ~(uint32)(LX_O_TMPFILE | LX_O_DIRECTORY);
+        size  = 0u;
+        mode  = (uint32)ARKRTOS_VFS_S_IFREG | 0644u;
+        created  = 1u;
+        unlinked = 1u;
+    }
+    else
+    {
     st_rc = arkrtos_vfs_app_stat(path, &size, &mode);
+    }
     if(st_rc < 0)
     {
         /* T106：O_CREAT 建空文件（与 Linux 同义：父目录不存在回 -ENOENT、
@@ -13742,6 +13964,7 @@ static int32 lx_open_core(char *path, uint32 flags)
     s_fd[i].pipe = 0u;
     s_fd[i].size = size;
     s_fd[i].wr   = (uint8)wr;
+    s_fd[i].unlinked = (uint8)unlinked;
     s_fd[i].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
     s_fd[i].used = 1u;
     LX_INO_NOTE_SELF(path, LX_IN_OPEN);
@@ -13776,6 +13999,8 @@ static int32 lx_openat(void *p_ctx)
 static uint32 lx_fd_release(uint32 slot, uint32 idx)
 {
     uint32 i;
+    uint8  was_unlinked;
+    char   anon_path[LX_PATH_MAX];
 
     if((slot >= (uint32)LX_PROC_MAX) || (idx >= LX_MAX_FD))
     {
@@ -13784,6 +14009,15 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     if(s_proc[slot].fd[idx].used == 0u)
     {
         return 0u;
+    }
+    /* T133：匿名文件（O_TMPFILE / 已 unlink 的打开中文件）先记下隐藏名，
+     * 等这一格清完、再确认没有别的 fd 指着它时从 VFS 删掉。 */
+    was_unlinked = s_proc[slot].fd[idx].unlinked;
+    anon_path[0] = 0;
+    if((was_unlinked != 0u) && (s_proc[slot].fd[idx].path[0] != 0))
+    {
+        lx_copy_str(anon_path, (uint32)sizeof(anon_path),
+                    s_proc[slot].fd[idx].path);
     }
     /* 管道按「有几个 fd 指着它」记账；dup 出来的那一份在复制时加过一次，
      * 所以在**每一次**释放里减一次，与引用计数不是一回事。
@@ -13881,6 +14115,7 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     s_proc[slot].fd[idx].path[0] = 0;
     s_proc[slot].fd[idx].wr = 0u;
     s_proc[slot].fd[idx].cloexec = 0u;
+    s_proc[slot].fd[idx].unlinked = 0u;
     s_proc[slot].fd[idx].uxtype = 0u;
     s_proc[slot].fd[idx].ofdi = 0u;
     s_proc[slot].fd[idx].ofd = 0u;
@@ -13891,6 +14126,14 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     s_proc[slot].fd[idx].pok    = 0u;
     s_proc[slot].fd[idx].pbits  = 0u;
 #endif
+    if((was_unlinked != 0u) && (anon_path[0] != 0))
+    {
+        /* 最后一个引用没了才删隐藏名（dup / fork 出来的兄弟 fd 可能还在）。 */
+        if(lx_path_fd_refs(anon_path, slot, idx) == 0u)
+        {
+            (void)arkrtos_vfs_app_unlink(anon_path);
+        }
+    }
     return 1u;
 }
 
@@ -16317,6 +16560,234 @@ static int32 lx_ll_check(const char *path, uint32 need);
 /* T76：userfaultfd ioctl 实现在文件后段，lx_ioctl 先调它。 */
 static int32 lx_uffd_ioctl(int32 idx, uint32 cmd, unsigned long arg);
 
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* T133：套接字上的只读接口查询 ioctl（net-tools 的 ifconfig 探测接口）。
+ * 常量取自 Linux uapi/linux/sockios.h（0x8912..0x8970）。ifconfig 先
+ * SIOCGIFCONF 取接口清单，再逐接口 SIOCGIFFLAGS（失败即整条中止），
+ * 其余（HWADDR/MTU/MAP/TXQLEN/ADDR/DSTADDR/BRDADDR/NETMASK）失败可容错。
+ *
+ * 只报一个 "lo"，与本内核 procfs 的 /proc/net/dev 输出一致（那里只有 lo
+ * 一行），不让程序和 /proc 互相矛盾。接口数据是固定值、不经过 net 服务/
+ * lwIP：本内核的网络只到 ABI 层，没有需要在这里反映的真实网卡状态。
+ * 只做读操作；SIOCSI* 等写 ioctl 仍未实现，走 default 回 -ENOTTY。
+ *
+ * 布局：struct ifreq 是 name[16] + union（偏移 16）。union 长度在 ILP32
+ * 是 16（ifreq 32 字节）、LP64 是 24（ifreq 40 字节）；struct ifconf 是
+ * { int ifc_len; char *ifc_buf; }（ILP32 8 字节、LP64 16 字节，指针在
+ * 偏移 4 / 8）；struct ifmap 是 16 / 24 字节。全部按 LX_ABI_ILP32 分支。 */
+#define LX_SIOCGIFCONF              (0x8912u)
+#define LX_SIOCGIFFLAGS             (0x8913u)
+#define LX_SIOCGIFADDR              (0x8915u)
+#define LX_SIOCGIFDSTADDR           (0x8917u)
+#define LX_SIOCGIFBRDADDR           (0x8919u)
+#define LX_SIOCGIFNETMASK           (0x891bu)
+#define LX_SIOCGIFMTU               (0x8921u)
+#define LX_SIOCGIFHWADDR            (0x8927u)
+#define LX_SIOCGIFTXQLEN            (0x8942u)
+#define LX_SIOCGIFMAP               (0x8970u)
+
+#define LX_IFREQ_SZ                 ((LX_ABI_ILP32 == 1) ? 32u : 40u)
+#define LX_IFCONF_SZ                ((LX_ABI_ILP32 == 1) ? 8u : 16u)
+#define LX_IFCONF_OFF_PTR           ((LX_ABI_ILP32 == 1) ? 4u : 8u)
+#define LX_IFMAP_SZ                 ((LX_ABI_ILP32 == 1) ? 16u : 24u)
+/* lo 的固定属性：UP|LOOPBACK|RUNNING、ARPHRD_LOOPBACK(772)、MTU 65536、
+ * txqueuelen 1000；地址 127.0.0.1/8。与 Linux 默认 lo 的口径一致。 */
+#define LX_LO_FLAGS                 (0x49u)
+#define LX_LO_HWTYPE                (772u)
+#define LX_LO_MTU                   (65536u)
+#define LX_LO_TXQLEN                (1000u)
+
+static void lx_sioc_zero(uint8 *p, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        p[i] = 0u;
+    }
+}
+
+static void lx_sioc_wr16(uint8 *p, uint32 off, uint32 v)
+{
+    p[off]      = (uint8)(v & 0xFFu);
+    p[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+}
+
+static void lx_sioc_wr32(uint8 *p, uint32 off, uint32 v)
+{
+    p[off]      = (uint8)(v & 0xFFu);
+    p[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    p[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    p[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+}
+
+/* 从用户字节流里取一个指针宽度的值。宿主是 32 位而 FORCE64 档按 8 字节
+ * 读时，只取宿主字宽内的低 32 位（用例里的地址高 32 位恒 0）。 */
+static unsigned long lx_sioc_ldptr(const uint8 *p, uint32 off, uint32 width)
+{
+    unsigned long v = 0UL;
+    uint32 i;
+    uint32 n = width;
+
+    if(n > (uint32)sizeof(unsigned long))
+    {
+        n = (uint32)sizeof(unsigned long);
+    }
+    for(i = 0u; i < n; i++)
+    {
+        v |= ((unsigned long)p[off + i]) << (8u * i);
+    }
+    return v;
+}
+
+/* 读 ifreq 前 16 字节的接口名：只认 "lo"（NUL 结尾），别的名字 -ENODEV。 */
+static int32 lx_sioc_ifname(unsigned long arg)
+{
+    uint8 nm[16];
+
+    if(arg == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(nm, (const void *)arg, 16u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if((nm[0] != (uint8)'l') || (nm[1] != (uint8)'o') || (nm[2] != 0u))
+    {
+        return -LX_ENODEV;
+    }
+    return 0;
+}
+
+/* SIOCGIFCONF：只填一个 ifreq（lo），ifc_len 写回写出的字节数；缓冲为空或
+ * 装不下（< sizeof(ifreq)）时按 Linux 的口径把 ifc_len 写回 0 而不是报错。 */
+static int32 lx_siocgif_conf(unsigned long arg)
+{
+    uint8  raw[16];
+    uint8  ent[40];
+    uint32 len;
+    unsigned long buf;
+
+    if(arg == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(raw, (const void *)arg, LX_IFCONF_SZ) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    len = (uint32)lx_sioc_ldptr(raw, 0u, 4u);
+    if((int32)len < 0)
+    {
+        return -LX_EINVAL;
+    }
+    buf = lx_sioc_ldptr(raw, LX_IFCONF_OFF_PTR,
+                        (LX_ABI_ILP32 == 1) ? 4u : 8u);
+
+    if((buf == 0ul) || (len < LX_IFREQ_SZ))
+    {
+        lx_sioc_wr32(raw, 0u, 0u);
+        if(arkrtos_copy_to_user((void *)arg, raw, LX_IFCONF_SZ) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+
+    lx_sioc_zero(ent, (uint32)sizeof(ent));
+    ent[0] = (uint8)'l';
+    ent[1] = (uint8)'o';
+    lx_sioc_wr16(ent, 16u, 2u);             /* AF_INET */
+    ent[20] = 127u;                         /* 127.0.0.1（网络序） */
+    ent[21] = 0u;
+    ent[22] = 0u;
+    ent[23] = 1u;
+    if(arkrtos_copy_to_user((void *)buf, ent, LX_IFREQ_SZ) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    lx_sioc_wr32(raw, 0u, LX_IFREQ_SZ);
+    if(arkrtos_copy_to_user((void *)arg, raw, LX_IFCONF_SZ) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* SIOCGIFFLAGS 等逐接口查询：只写对应的输出字段（不覆盖用户 ifreq 的
+ * 其余字节）。brd/dst 在 lo 上没有地址，按 Linux 回 -EADDRNOTAVAIL。 */
+static int32 lx_siocgif(unsigned long arg, uint32 cmd)
+{
+    uint8 out[24];
+    int32 rc;
+    int32 h;
+
+    if(arg == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(cmd == LX_SIOCGIFCONF)
+    {
+        return lx_siocgif_conf(arg);
+    }
+    rc = lx_sioc_ifname(arg);
+    if(rc != 0)
+    {
+        return rc;
+    }
+
+    lx_sioc_zero(out, (uint32)sizeof(out));
+    switch(cmd)
+    {
+    case LX_SIOCGIFFLAGS:
+        lx_sioc_wr16(out, 0u, LX_LO_FLAGS);
+        h = 2;
+        break;
+    case LX_SIOCGIFMTU:
+        lx_sioc_wr32(out, 0u, LX_LO_MTU);
+        h = 4;
+        break;
+    case LX_SIOCGIFTXQLEN:
+        lx_sioc_wr32(out, 0u, LX_LO_TXQLEN);
+        h = 4;
+        break;
+    case LX_SIOCGIFHWADDR:
+        lx_sioc_wr16(out, 0u, LX_LO_HWTYPE);
+        h = 16;
+        break;
+    case LX_SIOCGIFADDR:
+        lx_sioc_wr16(out, 0u, 2u);
+        out[4] = 127u;
+        out[5] = 0u;
+        out[6] = 0u;
+        out[7] = 1u;
+        h = 16;
+        break;
+    case LX_SIOCGIFNETMASK:
+        lx_sioc_wr16(out, 0u, 2u);
+        out[4] = 255u;
+        out[5] = 0u;
+        out[6] = 0u;
+        out[7] = 0u;
+        h = 16;
+        break;
+    case LX_SIOCGIFMAP:
+        h = (int32)LX_IFMAP_SZ;
+        break;
+    case LX_SIOCGIFDSTADDR:
+    case LX_SIOCGIFBRDADDR:
+        return -LX_EADDRNOTAVAIL;
+    default:
+        return -LX_ENOTTY;
+    }
+    if(arkrtos_copy_to_user((void *)(arg + 16ul), out, (uint32)h) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
 
 static int32 lx_ioctl(void *p_ctx)
 {
@@ -16427,6 +16898,25 @@ static int32 lx_ioctl(void *p_ctx)
             }
             return 0;
         }
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* T133：套接字只读接口查询（SIOCGIF*）。非 socket fd 和 Linux 一样回
+     * -ENOTTY（socket 族 ioctl 不对普通文件生效）。 */
+    case LX_SIOCGIFCONF:
+    case LX_SIOCGIFFLAGS:
+    case LX_SIOCGIFADDR:
+    case LX_SIOCGIFDSTADDR:
+    case LX_SIOCGIFBRDADDR:
+    case LX_SIOCGIFNETMASK:
+    case LX_SIOCGIFMTU:
+    case LX_SIOCGIFHWADDR:
+    case LX_SIOCGIFTXQLEN:
+    case LX_SIOCGIFMAP:
+        if((idx >= 0) && (s_fd[idx].kind == LX_FD_SOCKET))
+        {
+            return lx_siocgif(arg, cmd);
+        }
+        return -LX_ENOTTY;
+#endif
     /* T28：PERF_EVENT_IOC_*（只对 perf fd 生效，其它 fd 回 -ENOTTY）。 */
     case LX_PERF_IOC_ENABLE:
     case LX_PERF_IOC_DISABLE:
@@ -19974,6 +20464,33 @@ static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
     else
     {
         was_unx = lx_unx_unbind_path(path);
+        if(lx_path_fd_refs(path, (uint32)LX_PROC_MAX, (uint32)LX_MAX_FD) != 0u)
+        {
+            /* T133：还有打开 fd 指着它 —— 不直接删，改名到同目录隐藏名并
+             * 把这些 fd 的路径改过去，最后一个引用释放时再删（Linux 的
+             * "unlink 后已打开的 fd 仍可读写，close 后文件消失"）。 */
+            char  hidden[LX_PATH_MAX];
+            int32 hrc = lx_anon_name(path, 1u, hidden, (uint32)sizeof(hidden));
+
+            if(hrc != 0)
+            {
+                if(was_unx != 0u) { return 0; }
+                return hrc;
+            }
+            rc = arkrtos_vfs_app_rename(path, hidden);
+            if(rc < 0)
+            {
+                if(was_unx != 0u) { return 0; }
+                return lx_vfs_to_errno(rc);
+            }
+            lx_path_fds_to_anon(path, hidden);
+            LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u, 0u);
+            LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+            LX_FAN_NOTE_SELF(path, LX_IN_DELETE_SELF);
+            LX_INO_NOTE_DROP(path);
+            LX_FAN_NOTE_DROP(path);
+            return 0;
+        }
         rc = arkrtos_vfs_app_unlink(path);
     }
     if(rc < 0)
@@ -23793,7 +24310,8 @@ static int32 lx_openat2_parse_how(unsigned long uhow, uint32 size,
     }
     if((flags & ~(uint32)(LX_O_ACCMODE | LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC |
                           LX_O_APPEND | LX_O_NONBLOCK | LX_O_DIRECTORY |
-                          LX_O_NOFOLLOW | LX_O_CLOEXEC)) != 0u)
+                          LX_O_NOFOLLOW | LX_O_CLOEXEC |
+                          LX_O_TMPFILE)) != 0u)
     {
         return -LX_EINVAL;
     }
@@ -24501,7 +25019,22 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     {
         return -LX_EINVAL;
     }
-    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(ARKRTOS_SVC_ARG(p_ctx, 1u) == 0ul)
+    {
+        /* T133：pathname == NULL 按 futimens(fd) 语义（glibc 的 futimens 与
+         * 应用的 utimensat(fd, NULL, times, 0) 走这里）。Linux 对 NULL 路径
+         * 只认 flags==0；带 AT_SYMLINK_NOFOLLOW 回 -EINVAL。 */
+        if((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        path[0] = 0;
+        rc = 0;
+    }
+    else
+    {
+        rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    }
     if(rc != 0)
     {
         return rc;
@@ -25509,7 +26042,6 @@ static int32 lx_mmap(void *p_ctx)
     {
         return -LX_ENOMEM;
     }
-
 #if (ARKRTOS_USE_PAGING_SHM == 1)
     if((flags & LX_MAP_SHARED) != 0u)
     {
@@ -30623,13 +31155,14 @@ static int32 lx_fd_install(uint8 kind, uint8 obj, uint32 flags)
             return -LX_ENFILE;
         }
     }
-    s_fd[i].used    = 1u;
-    s_fd[i].kind    = kind;
-    s_fd[i].pipe    = obj;
-    s_fd[i].size    = 0u;
-    s_fd[i].wr      = 0u;
-    s_fd[i].path[0] = 0;
-    s_fd[i].cloexec = ((flags & (uint32)LX_FOBJ_CLOEXEC) != 0u) ? 1u : 0u;
+    s_fd[i].used     = 1u;
+    s_fd[i].kind     = kind;
+    s_fd[i].pipe     = obj;
+    s_fd[i].size     = 0u;
+    s_fd[i].wr       = 0u;
+    s_fd[i].path[0]  = 0;
+    s_fd[i].unlinked = 0u;
+    s_fd[i].cloexec  = ((flags & (uint32)LX_FOBJ_CLOEXEC) != 0u) ? 1u : 0u;
     return (int32)(3 + i);
 }
 
@@ -31209,7 +31742,7 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
 #define LX_POLLHUP      (0x0010u)
 #define LX_POLLNVAL     (0x0020u)
 
-/* 一条 ppoll 最多看这么多描述符。本层 LX_MAX_FD=8，这条上界只为「不按用户
+/* 一条 ppoll 最多看这么多描述符。本层 LX_MAX_FD=32，这条上界只为「不按用户
  * 给的 nfds 去读一大片内存」而存在；超过按 Linux 的口径回 -EINVAL。 */
 #define LX_PPOLL_MAX    (64u)
 
@@ -43417,10 +43950,25 @@ static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
     return LX_RET_EXEC_DONE;
 }
 
-/* execve(221)：路径在第 0 格，argv/envp 在 1/2。 */
+/* execve(221)：路径在第 0 格，argv/envp 在 1/2。
+ * T133：路径先按当前目录（AT_FDCWD）归一成绝对路径再交给 core —— 与
+ * execveat 同一条入口；相对路径此前直接交给装载器，查找必然 -ENOENT。 */
 static int32 lx_execve(void *p_ctx)
 {
-    return lx_execve_core(p_ctx, 0u, 1u, 2u, 0);
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, 0u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)LX_AT_FDCWD, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_execve_core(p_ctx, 0u, 1u, 2u, path);
 }
 
 /* execveat(281)：execveat(dirfd, path, argv, envp, flags)。

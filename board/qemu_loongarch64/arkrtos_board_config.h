@@ -48,9 +48,11 @@
  * 没有 CCM / TCM。填 0 让分区头不派生 CCM 段，链接脚本也就不生成它。
  *
  * 2026-12-26（T123）按用户授权扩卷/扩 RAM：littlefs 卷从 4 MB 扩到
- * 12 MB（drvblk.h），内核 RAM 从 8 MB 扩到 16 MB（CHIP_RAM_SIZE），
- * 内核段到 0x01400000（20 MB）；port 在 RAM > 16 MB 时补第三条 PS=22
- * 恒等映射覆盖 16~20 MB。
+ * 12 MB（drvblk.h），内核 RAM 从 8 MB 扩到 16 MB（CHIP_RAM_SIZE）。
+ * 2026-12-29（T133）再加一块 4 MB 的 RAM 块设备 ram1（FAT 自证用），
+ * 内核 RAM 从 16 MB 扩到 20 MB（CHIP_RAM_SIZE），内核段到
+ * 0x01800000（24 MB）；port 第三条 PS=22 恒等映射本来就覆盖 16~24 MB，
+ * 无需新增映射条目。
  *
  * KERNEL_SIZE 是内核镜像在 Flash 区里占的长度，配置区与镜像池紧跟在
  * 它后面（分区头里 IMAGE_POOL_BASE = CHIP_FLASH_BASE + KERNEL_SIZE +
@@ -71,7 +73,7 @@
 #define KERNEL_SIZE                  (1 * 1024 * 1024)
 #endif
 #define CHIP_RAM_BASE                0x00400000u
-#define CHIP_RAM_SIZE                (16 * 1024 * 1024)
+#define CHIP_RAM_SIZE                (20 * 1024 * 1024)
 #define CHIP_CCM_BASE                0u
 #define CHIP_CCM_SIZE                0u
 
@@ -95,8 +97,8 @@
 /* ============================================================
  * 四、分页与用户态窗口
  * PLV3 探针页（App 的代码/数据/栈）。DRAM 128 MB，内核占
- * 0x00200000~0x01400000（镜像 2 MB + RAM 16 MB，T123 扩 RAM），
- * 20 MB 以上是空地。
+ * 0x00200000~0x01800000（镜像 2 MB + RAM 20 MB，T123/T133 扩 RAM），
+ * 24 MB 以上是空地。
  * 取 0x02000000 同时满足 PS=20 条目要求的 2^(20+1) = 2 MB 对齐。
  *
  * App 的 UART 是同页 VA 别名：一页 4 KB 的 PLV3 条目把本页内 0x1E0
@@ -302,6 +304,10 @@
 #define ARKRTOS_USE_VFS              1
 #undef  ARKRTOS_USE_VFS_LFS
 #define ARKRTOS_USE_VFS_LFS          1
+#undef  ARKRTOS_USE_VFS_FAT
+#define ARKRTOS_USE_VFS_FAT          1
+#undef  ARKRTOS_USE_VFS_EXT2
+#define ARKRTOS_USE_VFS_EXT2         0
 #undef  ARKRTOS_USE_PROCFS
 #define ARKRTOS_USE_PROCFS           1
 #undef  ARKRTOS_USE_MINIAPP

@@ -99,9 +99,12 @@ config CHIP_RAM_BASE
 
 config CHIP_RAM_SIZE
 	int "Kernel RAM pool size in bytes"
-	default 16777216
+	default 20971520
 	help
-	  T123 按用户授权从 8 MB 扩到 16 MB：littlefs 卷扩到 12 MB 后
+	  T133 再从 16 MB 扩到 20 MB：新增 ram1 4 MB（FAT 卷），原 16 MB
+	  档 bss 末约 0x0114e670，放不下第二个 4 MB 卷数组；20 MB 时
+	  __ram_end = 0x01800000，第三条 PS=22 映射（16~24 MB）正好覆盖，
+	  余量约 2.8 MB。T123 曾按用户授权从 8 MB 扩到 16 MB：littlefs 卷扩到 12 MB 后
 	  卷数组（.bss）加非卷 bss 约 13.1 MB，8 MB RAM 放不下；16 MB
 	  时 __ram_end = 0x01400000（20 MB），bss 末约 0x011221f0，余量
 	  约 2.87 MB。2 的幂，满足分区/MPU 侧的 2 的幂断言。

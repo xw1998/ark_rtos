@@ -1176,6 +1176,18 @@
 #define ARKRTOS_USE_VFS_LFS             1
 #endif
 
+/* VFS 的 FAT12/16/32 后端（components/ark_vfs/fsdrv/fat，读写）：默认关，
+ * 新文件系统按需开；关掉时 arkrtos_vfs_mount_fat/format_fat 仍在但回 NOSYS。 */
+#ifndef ARKRTOS_USE_VFS_FAT
+#define ARKRTOS_USE_VFS_FAT             0
+#endif
+
+/* VFS 的 ext2 后端（components/ark_vfs/fsdrv/ext2，只读）：默认关；关掉时
+ * arkrtos_vfs_mount_ext2 仍在但回 NOSYS。 */
+#ifndef ARKRTOS_USE_VFS_EXT2
+#define ARKRTOS_USE_VFS_EXT2            0
+#endif
+
 /* 内核状态虚拟文件系统 /proc（components/ark_vfs 的 procfs 端口驱动）：
  * 只读、扁平，把 version/uptime/meminfo/cpuinfo/tasks 暴露成 /proc/<name>。
  * 内容每次读取时现从内核生成，不占存储、不持缓冲；由 ark_vfs_port_init()

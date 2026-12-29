@@ -40,6 +40,8 @@ INCLUDES := -Ikernelsrc/include \
             -Ikernelsrc/components/ark_vfs/include \
             -Ikernelsrc/components/ark_vfs/port \
             -Ikernelsrc/components/ark_vfs/src \
+            -Ikernelsrc/components/ark_vfs/fsdrv/fat \
+            -Ikernelsrc/components/ark_vfs/fsdrv/ext2 \
             -Ikernelsrc/fs \
             -Ikernelsrc/fs/littlefs \
             -Ikernelsrc/components/ark_softbus/include \
@@ -128,6 +130,8 @@ ARKVM_SRCS := \
 	kernelsrc/shell/ark_shell/ark_shell_line_editor.c \
 	kernelsrc/shell/ark_shell/ark_shell_autocomplete.c \
 	kernelsrc/components/ark_vfs/src/ark_vfs_core.c \
+	kernelsrc/components/ark_vfs/fsdrv/fat/ark_vfs_fat.c \
+	kernelsrc/components/ark_vfs/fsdrv/ext2/ark_vfs_ext2.c \
 	kernelsrc/components/ark_vfs/src/ark_vfs_ramfs.c \
 	kernelsrc/components/ark_vfs/port/ark_vfs_port_arkrtos.c \
 	kernelsrc/components/ark_vfs/port/ark_vfs_devfs.c \

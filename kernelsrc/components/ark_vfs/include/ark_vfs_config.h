@@ -9,9 +9,14 @@
 #ifndef __ARK_VFS_CONFIG_H__
 #define __ARK_VFS_CONFIG_H__
 
-/** @brief How many mount points can exist at once. */
+/** @brief How many mount points can exist at once.
+ *
+ *  8 is the largest value ARK_VFS_MERGE_MOUNTS can pack into its uint8_t
+ *  child-mount mask.  Four was not enough once a board mounts its pseudo
+ *  filesystems (/dev, /proc, /sys) next to / and data volumes: adding a
+ *  second volume (e.g. a FAT card under /mnt/fat) failed with ARK_E_FULL. */
 #ifndef ARK_VFS_MAX_MOUNTS
-#define ARK_VFS_MAX_MOUNTS      4
+#define ARK_VFS_MAX_MOUNTS      8
 #endif
 
 /** @brief How many files/directories can be open at once. */

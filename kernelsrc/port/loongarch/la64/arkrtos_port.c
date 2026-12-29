@@ -646,7 +646,11 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
 #if ((ARKRTOS_QEMU_APP_SIZE % 0x200000u) != 0u)
 #error "窗口 VA 大小必须是 2 MB 的整数倍（一条 STLB way 恰好 2 MB）"
 #endif
-#if (LA_PG_WIN_WAYS_N > 6u)
+/* 按需档 + 关 ASID 档不走「固定路块」：窗口条目在缺页/重填里用 tlbfill
+ * 按 VA 选组、随机选路，驻留对不超过帧池能给的 2048 对 = STLB 全部
+ * 2048 条，所以窗口大小不受 6 条 way 的固定上限约束。其它档保留原上限。 */
+#if (LA_PG_WIN_WAYS_N > 6u) && \
+    !((ARKRTOS_USE_PAGING_DEMAND == 1) && (ARKRTOS_USE_PAGING_ASID == 0))
 #error "窗口最多占 6 条 STLB way（way 6/7 留给两条 UART 页）"
 #endif
 
@@ -1768,7 +1772,14 @@ static void la_pg_install_pair(uint32 space, uint32 idx, uint32 pa, uint32 writa
     la_pg_pair_pte(space, idx, pa, writable, &lo0, &lo1);
 
     la_tlb_inval_page(va);
+#if ((ARKRTOS_USE_PAGING_DEMAND == 1) && (ARKRTOS_USE_PAGING_ASID == 0))
+    /* 按需 + 关 ASID：窗口有 256 MB（16384 对），固定路号会折回撞组；交给
+     * tlbfill 按 VA 选组、随机选路。同组旧条目被顶掉后，下一次访问走
+     * refill -> la_pg_demand_fault 把它重新装回来。 */
+    la_tlb_fill(va, 12u, 0u, lo0, lo1);
+#else
     la_tlb_write(va, 12u, LA_PG_PAIR_INDEX(space, va, idx), lo0, lo1);
+#endif
 
 #if (ARKRTOS_USE_PAGING_ASID == 1)
     (void)la_asid_swap(saved);
@@ -2208,8 +2219,12 @@ static void la_pg_install_space(uint32 space)
                 lo1 = LA_PTE_APP_RO(pa + 0x1000u);
             }
 #endif
+#if ((ARKRTOS_USE_PAGING_DEMAND == 1) && (ARKRTOS_USE_PAGING_ASID == 0))
+            la_tlb_fill(va, 12u, 0u, lo0, lo1);
+#else
             la_tlb_write(va, 12u, LA_PG_PAIR_INDEX(space, va, i),
                          lo0, lo1);
+#endif
         }
     }
 #else
@@ -2273,10 +2288,28 @@ static void la_pg_drop_window(void)
 {
     uint32 i;
 
+#if ((ARKRTOS_USE_PAGING_DEMAND == 1) && (ARKRTOS_USE_PAGING_ASID == 0))
+    /* 按需 + 关 ASID：窗口一条 PS=12 条目管一对 8 KB，没驻留的对 TLB 里
+     * 本来就没有条目；按 LA_PG_WIN_PAGES 逐 4 KB 失效在 256 MB 窗口下是
+     * 65536 次 invtlb，每次扫全 TLB。改成只对当前空间驻留的对各失效两页。 */
+    uint32 space = s_pg_app_space;
+
+    for(i = 0u; i < LA_PG_WIN_ENTRIES; i++)
+    {
+        if(s_pg_pair_pa[space][i] != 0u)
+        {
+            unsigned long va = LA_WIN_VA + (i * 0x2000u);
+
+            la_tlb_inval_page(va);
+            la_tlb_inval_page(va + 0x1000u);
+        }
+    }
+#else
     for(i = 0u; i < LA_PG_WIN_PAGES; i++)
     {
         la_tlb_inval_page(LA_WIN_VA + (i * 0x1000u));
     }
+#endif
 }
 
 /**

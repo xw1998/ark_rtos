@@ -819,6 +819,61 @@ static int fs_list_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg)
     return 0;
 }
 
+struct fs_proc_scan {
+    uint32 saw_self;
+    uint32 saw_net;
+    uint32 saw_sys;
+    uint32 saw_pid;
+};
+
+static int fs_proc_scan_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg)
+{
+    struct fs_proc_scan *s = (struct fs_proc_scan *)arg;
+    (void)st;
+    if (name == 0) { return 0; }
+    ARKRTOS_CONSOLE_PRINTF("  %s\n", name);
+    if ((name[0] == 's') && (name[1] == 'e') && (name[2] == 'l') &&
+        (name[3] == 'f') && (name[4] == '\0'))
+    {
+        s->saw_self = 1u;
+    }
+    else if ((name[0] == 'n') && (name[1] == 'e') && (name[2] == 't') &&
+             (name[3] == '\0'))
+    {
+        s->saw_net = 1u;
+    }
+    else if ((name[0] == 's') && (name[1] == 'y') && (name[2] == 's') &&
+             (name[3] == '\0'))
+    {
+        s->saw_sys = 1u;
+    }
+    else if ((name[0] >= '0') && (name[0] <= '9'))
+    {
+        s->saw_pid = 1u;
+    }
+    return 0;
+}
+
+/* 子串查找：-nostdlib 本目标没有 strstr，长度很小的样本自己扫。 */
+static uint32 fs_buf_has(const uint8 *buf, uint32 len, const char *pat)
+{
+    uint32 plen = 0u;
+    uint32 i;
+    uint32 k;
+
+    while (pat[plen] != '\0') { plen++; }
+    if ((plen == 0u) || (plen > len)) { return 0u; }
+    for (i = 0u; i + plen <= len; i++)
+    {
+        for (k = 0u; k < plen; k++)
+        {
+            if (buf[i + k] != (uint8)pat[k]) { break; }
+        }
+        if (k == plen) { return 1u; }
+    }
+    return 0u;
+}
+
 static void task_fs(void)
 {
     const arkrtos_blk_dev_t *dev;
@@ -1090,6 +1145,153 @@ static void task_fs(void)
         {
             ARKRTOS_CONSOLE_PRINTF("[FS] /proc/version rc=%lu -> FAIL\n", (unsigned long)((uint32)rc));
             ok = 0u;
+        }
+    }
+
+    /* ---- 3d) ram1 + FAT：format → 挂 /mnt/fat → 写读回比对 → ls ---- */
+    if(ok != 0u)
+    {
+        const arkrtos_blk_dev_t *dev1;
+        uint32 nfat = 0u;
+        uint32 fdiff = 0u;
+        uint32 rc1;
+        const char *fmsg = "fat ok\n";
+
+        dev1 = arkrtos_blk_find(ARKRTOS_QEMU_BLK_RAM1_NAME);
+        ARKRTOS_CONSOLE_PRINTF("[FS] blk %s found=%lu", ARKRTOS_QEMU_BLK_RAM1_NAME, (unsigned long)((dev1 != 0) ? 1u : 0u));
+        if(dev1 == 0)
+        {
+            ARKRTOS_CONSOLE_PRINTF(" -> FAIL\n");
+            ok = 0u;
+        }
+        else
+        {
+            rc1 = (uint32)arkrtos_blk_init(dev1);
+            ARKRTOS_CONSOLE_PRINTF(" init=%lu size=%lu\n", (unsigned long)((rc1 == 0u) ? 1u : 0u), (unsigned long)(arkrtos_blk_size(dev1)));
+
+            rc1 = (uint32)arkrtos_vfs_format_fat(ARKRTOS_QEMU_BLK_RAM1_NAME, 0u,
+                                                 (uint32)ARKRTOS_QEMU_BLK_RAM1_SIZE, 16u, 1u);
+            ARKRTOS_CONSOLE_PRINTF("[FS] fat format rc=%lu\n", (unsigned long)rc1);
+            if(rc1 != 0u) { ok = 0u; }
+
+            if(ok != 0u)
+            {
+                rc1 = (uint32)arkrtos_vfs_mount_fat(ARKRTOS_QEMU_BLK_RAM1_NAME, 0u,
+                                                    (uint32)ARKRTOS_QEMU_BLK_RAM1_SIZE, "/mnt/fat");
+                ARKRTOS_CONSOLE_PRINTF("[FS] fat mount rc=%lu\n", (unsigned long)rc1);
+                if(rc1 != 0u) { ok = 0u; }
+            }
+
+            if(ok != 0u)
+            {
+                for(i = 0u; i < (uint32)sizeof(rbuf); i++) { rbuf[i] = 0u; }
+                rc1 = (uint32)arkrtos_vfs_write_file("/mnt/fat/hi.txt", (const uint8 *)fmsg, 7u);
+                ARKRTOS_CONSOLE_PRINTF("[FS] fat write rc=%lu", (unsigned long)rc1);
+                rc = arkrtos_vfs_read_file("/mnt/fat/hi.txt", rbuf, (uint32)sizeof(rbuf), &nfat);
+                ARKRTOS_CONSOLE_PRINTF(" read rc=%lu len=%lu", (unsigned long)((uint32)rc), (unsigned long)nfat);
+
+                if((rc1 != 0u) || (rc != 0) || (nfat != 7u))
+                {
+                    fdiff = 1u;
+                }
+                else
+                {
+                    for(i = 0u; i < nfat; i++)
+                    {
+                        if(rbuf[i] != (uint8)fmsg[i]) { fdiff = 1u; break; }
+                    }
+                }
+                if(fdiff != 0u)
+                {
+                    ok = 0u;
+                    ARKRTOS_CONSOLE_PRINTF(" -> MISMATCH\n");
+                }
+                else
+                {
+                    ARKRTOS_CONSOLE_PRINTF(" -> match\n");
+                }
+
+                ARKRTOS_CONSOLE_PRINTF("[FS] ls /mnt/fat:\n");
+                (void)arkrtos_vfs_list("/mnt/fat", fs_list_cb, 0);
+            }
+        }
+    }
+
+    /* ---- 3e) /proc 层次结构：self/net/sys/数字目录 + self/stat 字段数 +
+     *          filesystems 表 ---- */
+    if(ok != 0u)
+    {
+        struct fs_proc_scan scan;
+        uint32 rc2;
+        uint32 fields = 0u;
+        uint32 after = 0u;
+        uint32 seen_rp = 0u;
+        uint32 i2;
+
+        for(i2 = 0u; i2 < (uint32)sizeof(scan); i2++) { ((uint8 *)&scan)[i2] = 0u; }
+        ARKRTOS_CONSOLE_PRINTF("[FS] ls /proc:\n");
+        (void)arkrtos_vfs_list("/proc", fs_proc_scan_cb, &scan);
+        ARKRTOS_CONSOLE_PRINTF("[FS] proc entries self=%lu net=%lu sys=%lu pid=%lu\n",
+                               (unsigned long)scan.saw_self,
+                               (unsigned long)scan.saw_net,
+                               (unsigned long)scan.saw_sys,
+                               (unsigned long)scan.saw_pid);
+        if((scan.saw_self == 0u) || (scan.saw_net == 0u) ||
+           (scan.saw_sys == 0u) || (scan.saw_pid == 0u))
+        {
+            ok = 0u;
+        }
+
+        /* /proc/self/stat：Linux 格式 1 pid, 2 (comm), 3 state, 4..52 领域字段。
+         * 数法：跳过 ")" 之后的空格分隔 token，总字段数 = 3 + 后续 token 数。 */
+        {
+            static uint8 pstat[512];
+            uint32 pn = 0u;
+
+            for(i2 = 0u; i2 < (uint32)sizeof(pstat); i2++) { pstat[i2] = 0u; }
+            rc2 = (uint32)arkrtos_vfs_read_file("/proc/self/stat", pstat,
+                                                (uint32)sizeof(pstat) - 1u, &pn);
+            if(rc2 == 0u)
+            {
+                for(i2 = 0u; i2 < pn; i2++)
+                {
+                    if(pstat[i2] == ')') { seen_rp = i2; break; }
+                }
+                if((seen_rp != 0u) && (seen_rp + 2u <= pn))
+                {
+                    after = 1u;   /* state 字段本身 */
+                    for(i2 = seen_rp + 2u; i2 < pn; i2++)
+                    {
+                        if(pstat[i2] == '\n') { break; }
+                        if(pstat[i2] == ' ') { after++; }
+                    }
+                }
+                fields = 3u + after;
+            }
+            ARKRTOS_CONSOLE_PRINTF("[FS] /proc/self/stat rc=%lu fields=%lu\n",
+                                   (unsigned long)rc2, (unsigned long)fields);
+            if(fields < 52u) { ok = 0u; }
+        }
+
+        /* /proc/filesystems：树驱动自身应该在表里 */
+        {
+            static uint8 pfsb[256];
+            uint32 fn = 0u;
+
+            for(i2 = 0u; i2 < (uint32)sizeof(pfsb); i2++) { pfsb[i2] = 0u; }
+            rc2 = (uint32)arkrtos_vfs_read_file("/proc/filesystems", pfsb,
+                                                (uint32)sizeof(pfsb) - 1u, &fn);
+            ARKRTOS_CONSOLE_PRINTF("[FS] /proc/filesystems rc=%lu fat=%lu ext2=%lu lfs=%lu\n",
+                                   (unsigned long)rc2,
+                                   (unsigned long)fs_buf_has(pfsb, fn, "fat"),
+                                   (unsigned long)fs_buf_has(pfsb, fn, "ext2"),
+                                   (unsigned long)fs_buf_has(pfsb, fn, "lfs"));
+            if((rc2 != 0u) || (fs_buf_has(pfsb, fn, "fat") == 0u) ||
+               (fs_buf_has(pfsb, fn, "ext2") == 0u) ||
+               (fs_buf_has(pfsb, fn, "lfs") == 0u))
+            {
+                ok = 0u;
+            }
         }
     }
 

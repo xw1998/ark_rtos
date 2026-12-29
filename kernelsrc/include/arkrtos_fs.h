@@ -98,6 +98,35 @@ int32 arkrtos_fs_stat(uint32 *total, uint32 *used);
  */
 int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir);
 
+/**
+ * @brief Permission bits and mtime of one entry (littlefs custom attribute).
+ * @param path  absolute path inside the volume
+ * @param perm  receives the ARK_S_PERM permission bits (mode & 0x0FFF); may
+ *              be NULL.  An entry without a stored attribute reports the
+ *              defaults (0644 file / 0755 directory) the mount policy uses.
+ * @param mtime receives the stored modification time in seconds; may be
+ *              NULL.  Absent attribute reports 0 ("the volume keeps no
+ *              time" for this entry), not 1970-01-01.
+ * @return 0 on success, -1 on failure (nothing mounted, bad path, not found)
+ */
+int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mtime);
+
+/**
+ * @brief Replace the permission bits of one entry, keeping its mtime.
+ * @param perm  only the low 12 bits (ARK_S_PERM) are stored; the type bits
+ *              are implied by the entry itself.  The bits are reported by
+ *              stat/readdir; they are not enforced (no permission model).
+ * @return 0 on success, -1 on failure; arkrtos_fs_last_error() has the cause
+ */
+int32 arkrtos_fs_chmod(const char *path, uint32 perm);
+
+/**
+ * @brief Replace the stored modification time of one entry (seconds),
+ *        keeping its permission bits.
+ * @return 0 on success, -1 on failure; arkrtos_fs_last_error() has the cause
+ */
+int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec);
+
 int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len);
 
 /**

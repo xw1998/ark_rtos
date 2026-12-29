@@ -766,7 +766,7 @@ const ark_vfs_fsdrv_t ark_vfs_arkrtos_ldrvfs = {
     NULL,               /* chown: no ownership is modelled             */
     NULL,               /* truncate: a rendered attribute has no length */
     NULL,               /* utimes: a registry entry keeps no time      */
-    NULL                /* write_at: rendered attributes are read-only */
+    NULL                /* write_at: core falls back to open+lseek+write */
 };
 
 #endif  /* ARKRTOS_USE_VFS && ARKRTOS_USE_LDRVFS */

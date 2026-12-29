@@ -13,6 +13,8 @@ SRCS := \
   kernelsrc/src/arkrtos_vfs.c \
   kernelsrc/src/arkrtos_vfs_lfs.c \
   kernelsrc/components/ark_vfs/src/ark_vfs_core.c \
+  kernelsrc/components/ark_vfs/fsdrv/fat/ark_vfs_fat.c \
+  kernelsrc/components/ark_vfs/fsdrv/ext2/ark_vfs_ext2.c \
   kernelsrc/components/ark_vfs/src/ark_vfs_ramfs.c \
   kernelsrc/components/ark_vfs/port/ark_vfs_port_arkrtos.c \
   kernelsrc/components/ark_vfs/port/ark_vfs_devfs.c \

@@ -21,9 +21,10 @@ kernel knows what a mount table is.
 | `ark_vfs_port_arkrtos.h` | the port's public surface: one struct, three functions |
 | `ark_vfs_port_arkrtos.c` | block backend, hooks, `ark_vfs_port_init()` |
 | `ark_vfs_devfs.c` | the Ark RTOS device registry as a filesystem: `/dev/<name>` |
+| `ark_vfs_procfs.c` | kernel state as a read-only `/proc`: flat files plus `/proc/<pid>`, `/proc/self`, `/proc/net`, `/proc/sys/kernel` |
 | `tests/mock/*.h` | minimal stand-ins for six kernel headers, so the port builds on a PC |
 | `tests/mock/mock_arkrtos.c` | the same contracts implemented in memory |
-| `tests/test_port_arkrtos.c` | 70 checks over offsets, erase alignment, error mapping, `/dev`, hooks |
+| `tests/test_port_arkrtos.c` | 195 checks over offsets, erase alignment, error mapping, `/dev`, `/proc`, hooks |
 | `tests/run_port_tests.sh` | build + run the above (`-Wall -Wextra -Werror`) |
 
 Source files are shared between the board build and the host test. There is
@@ -105,6 +106,12 @@ The design choices worth copying:
   `ARK_E_NOENT`; a name in the registry whose driver refuses to open is
   `ARK_E_IO`. They are different stories and the caller is told which.
 
+`ark_vfs_procfs.c` shows the other half of the picture: a read-only tree whose
+content is generated from live kernel state on every read, with a pluggable
+process source (`ark_vfs_procfs_set_source()`) so a kernel with its own
+process model (for example the Linux ABI layer) can feed `/proc/<pid>` and
+`/proc/self` without the driver knowing that model.
+
 A real flash filesystem (littlefs, FAT, your own) plugs in the same way: copy
 `ark_vfs_devfs.c`, replace the callbacks with calls into that filesystem, and
 keep returning the negative `ARK_E_*` codes.
@@ -116,7 +123,7 @@ sh ports/arkrtos/tests/run_port_tests.sh
 ```
 
 ```text
-port tests: 70 checks, 0 failures
+port tests: 195 checks, 0 failures
 ```
 
 The fake chip is deliberately strict: writing a byte that is not `0xFF`
@@ -145,9 +152,6 @@ gcc -c -Wall -Wextra -Werror -std=c99 -DARKRTOS_USE_VFS=0 \
 
 ## What is not covered here
 
-- **littlefs over ark_vfs.** The kernel already has `arkrtos_fs`, and a second
-  littlefs binding would be two implementations of one thing. When a
-  filesystem driver is written here, it belongs next to this file.
 - **Concurrency.** The lock is exercised for nesting balance, not for real
   contention: a single-threaded host test cannot prove a two-task race.
   That needs the board.

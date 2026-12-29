@@ -302,17 +302,63 @@ static int32_t lfs_stat(struct ark_vfs_mnt *mnt, const char *rel,
     rc = p_abs(rel, abs, (uint32_t)sizeof(abs));
     if (rc != ARK_VFS_OK) { return rc; }
     if (arkrtos_fs_stat_path(abs, &size, &is_dir) != 0) { return ARK_E_NOENT; }
-    /* littlefs 不存访问位，也不存属主。这里报告的是本挂载点生效的默认值
-     * （目录 0755 / 文件 0644、属主 0:0），不是「量到的」值；改不了它们，
-     * 所以本驱动没有 chmod/chown 回调：chmod 会拿到 NOSYS；chown 由 VFS
-     * 核心按单身份内核处理（uid/gid ∈ {0, -1} 是 no-op 成功，别的属主回
-     * ARK_E_PERM），不再把「同一个属主」说成 NOSYS（T123）。 */
-    st->mode  = (uint32_t)((is_dir != 0u) ? (ARK_S_IFDIR | ARK_S_DEFAULT_DIR)
-                                          : (ARK_S_IFREG | ARK_S_DEFAULT_FILE));
+    {
+        uint32 perm = 0u;
+        uint32 mt   = 0u;
+
+        /* 权限位与 mtime 存在卷内一条自定义属性里（T133）；条目没有属性
+         * 时门面给出本挂载点的默认权限（目录 0755 / 文件 0644）与 mtime 0。
+         * 属主不存，固定报告 0:0；chown 由 VFS 核心按单身份内核处理。 */
+        if (arkrtos_fs_stat_meta(abs, &perm, &mt) != 0)
+        {
+            perm = (is_dir != 0u) ? (uint32)ARK_S_DEFAULT_DIR
+                                  : (uint32)ARK_S_DEFAULT_FILE;
+            mt = 0u;
+        }
+        st->mode  = (uint32_t)((is_dir != 0u) ? ARK_S_IFDIR : ARK_S_IFREG) |
+                    (perm & (uint32_t)ARK_S_PERM);
+        st->mtime = mt;
+    }
     st->size  = (ark_off_t)size;
-    st->mtime = 0u;                     /* 卷里不存时间 */
     st->uid   = 0u;
     st->gid   = 0u;
+    return ARK_VFS_OK;
+}
+
+/* chmod / utimes：一条共享属性，门面做读改写，改权限保留 mtime、改时间
+ * 保留权限。权限位只报告不执法（VFS 层没有权限检查，与既有口径一致）。 */
+static int32_t lfs_chmod(struct ark_vfs_mnt *mnt, const char *rel, uint32_t mode)
+{
+    char abs[LFS_PATH_MAX];
+    int32_t rc;
+
+    (void)mnt;
+    rc = p_abs(rel, abs, (uint32_t)sizeof(abs));
+    if (rc != ARK_VFS_OK) { return rc; }
+    if (rel[0] == '\0') { return ARK_E_INVAL; }
+    if (arkrtos_fs_stat_path(abs, NULL, NULL) != 0) { return ARK_E_NOENT; }
+    if (arkrtos_fs_chmod(abs, mode & (uint32_t)ARK_S_PERM) != 0)
+    {
+        return p_io("chmod", abs);
+    }
+    return ARK_VFS_OK;
+}
+
+static int32_t lfs_utimes(struct ark_vfs_mnt *mnt, const char *rel,
+                          uint32_t mtime)
+{
+    char abs[LFS_PATH_MAX];
+    int32_t rc;
+
+    (void)mnt;
+    rc = p_abs(rel, abs, (uint32_t)sizeof(abs));
+    if (rc != ARK_VFS_OK) { return rc; }
+    if (rel[0] == '\0') { return ARK_E_INVAL; }
+    if (arkrtos_fs_stat_path(abs, NULL, NULL) != 0) { return ARK_E_NOENT; }
+    if (arkrtos_fs_utimes(abs, mtime) != 0)
+    {
+        return p_io("utimes", abs);
+    }
     return ARK_VFS_OK;
 }
 
@@ -444,6 +490,37 @@ static int32_t lfs_readdir(struct ark_vfs_file *d, struct ark_vfs_dirent *ent)
     }
     if (ctx.found == 0) { return ARK_E_NOENT; }     /* 没有了 */
     if (ctx.too_long != 0) { return ARK_E_NAMETOOLONG; }
+    {
+        /* 目录项也带权限位/mtime（stat 同一个来源）。littlefs 的目录列举
+         * 在锁内回调，不能回调内再调门面（会重复拿锁），所以列完再问一次
+         * 选中条目的元数据；属性缺失时门面回默认值。 */
+        char full[LFS_PATH_MAX];
+        uint32 perm = 0u;
+        uint32 is_dir = ((ent->mode & (uint32_t)ARK_S_IFDIR) != 0u) ? 1u : 0u;
+
+        if ((d->path[1] == '\0') && (ark_p_strlen(ent->name) + 2u <= (ark_size_t)sizeof(full)))
+        {
+            full[0] = '/';
+            (void)ark_p_strcpy(full + 1u, (uint32_t)sizeof(full) - 1u, ent->name);
+        }
+        else if ((ark_p_strlen(d->path) + ark_p_strlen(ent->name) + 2u) <= (ark_size_t)sizeof(full))
+        {
+            (void)ark_p_strcpy(full, (uint32_t)sizeof(full), d->path);
+            (void)ark_p_strcpy(full + ark_p_strlen(full),
+                               (uint32_t)sizeof(full) - (uint32_t)ark_p_strlen(full), "/");
+            (void)ark_p_strcpy(full + ark_p_strlen(full),
+                               (uint32_t)sizeof(full) - (uint32_t)ark_p_strlen(full), ent->name);
+        }
+        else
+        {
+            full[0] = '\0';
+        }
+        if ((full[0] != '\0') && (arkrtos_fs_stat_meta(full, &perm, NULL) == 0))
+        {
+            ent->mode = (uint32_t)((is_dir != 0u) ? ARK_S_IFDIR : ARK_S_IFREG) |
+                        (perm & (uint32_t)ARK_S_PERM);
+        }
+    }
     d->pos++;
     return ARK_VFS_OK;
 }
@@ -541,10 +618,10 @@ const ark_vfs_fsdrv_t arkrtos_vfs_lfs_fsdrv = {
     lfs_opendir,
     lfs_readdir,
     lfs_closedir,
-    NULL,               /* chmod: littlefs 没有访问位可改           */
-    NULL,               /* chown: 也没有属主可改                    */
+    lfs_chmod,          /* 访问位存卷内属性（T133）                  */
+    NULL,               /* chown: 不存属主，核心按单身份内核处理     */
     lfs_truncate,       /* 改长度：见上面的理由                      */
-    NULL,               /* utimes: littlefs 不存时间戳              */
+    lfs_utimes,         /* mtime 存卷内属性（T133）                  */
     lfs_write_at        /* 按偏移写：见上面的理由                    */
 };
 

@@ -382,7 +382,7 @@ const ark_vfs_fsdrv_t ark_vfs_arkrtos_devfs = {
     NULL,               /* chown: and no owner to change                */
     NULL,               /* truncate: a device has no length to set      */
     NULL,               /* utimes: a device node keeps no time          */
-    NULL                /* write_at: devices have no byte offset to write */
+    NULL                /* write_at: core falls back to open+lseek+write */
 };
 
 #endif  /* ARKRTOS_USE_VFS */

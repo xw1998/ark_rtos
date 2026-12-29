@@ -412,6 +412,24 @@ config ARKRTOS_USE_VFS_LFS
 	default y
 	depends on ARKRTOS_USE_VFS && ARKRTOS_USE_FS
 
+config ARKRTOS_USE_VFS_FAT
+	bool "FAT12/16/32 backend for /mnt (read/write)"
+	default n
+	depends on ARKRTOS_USE_VFS
+	help
+	  FAT12/16/32 volume driver (components/ark_vfs/fsdrv/fat) behind the
+	  arkrtos_vfs facade: mount_fat / format_fat.  Off by default; with it
+	  off those calls return NOSYS and no FAT code is referenced.
+
+config ARKRTOS_USE_VFS_EXT2
+	bool "ext2 backend for /mnt (read-only)"
+	default n
+	depends on ARKRTOS_USE_VFS
+	help
+	  Read-only ext2 volume driver (components/ark_vfs/fsdrv/ext2) behind
+	  the arkrtos_vfs facade: mount_ext2.  Off by default; with it off the
+	  call returns NOSYS.
+
 config ARKRTOS_USE_MINIAPP
 	bool "MiniApps"
 	default y

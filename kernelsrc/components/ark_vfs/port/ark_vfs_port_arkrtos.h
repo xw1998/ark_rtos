@@ -93,11 +93,56 @@ int32_t ark_vfs_port_init(void);
 /** @brief The Ark RTOS device registry as a flat /dev: /dev/<name>. */
 extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_devfs;
 
-/** @brief Kernel state as a flat read-only /proc: /proc/<name>.
+/** @brief Kernel state as a read-only /proc tree.
+ *
  *  Content is generated from the live kernel on every read; see
  *  ark_vfs_procfs.c for the file list.  Mounted read-only by
- *  ark_vfs_port_init() so a stray write is refused at the core. */
+ *  ark_vfs_port_init() so a stray write is refused at the core.
+ *
+ *  The tree keeps the original flat files (/proc/version, /proc/uptime,
+ *  /proc/meminfo, /proc/cpuinfo, /proc/tasks) and adds the hierarchical
+ *  shape Linux tools expect: /proc/<pid>/, /proc/self/, /proc/net/ and
+ *  /proc/sys/kernel/.
+ *
+ *  Where processes come from is not fixed here: by default the driver
+ *  presents the task table (pid = task index + 1).  A kernel with its own
+ *  process model (e.g. the Linux ABI layer) registers a source through
+ *  ark_vfs_procfs_set_source() and the tree then reports its processes. */
 extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_procfs;
+
+/** @brief Maximum length of a process comm string, NUL included. */
+#define ARK_VFS_PROC_COMM_MAX  (16u)
+
+/** @brief One process as the /proc tree reports it. */
+typedef struct ark_vfs_proc_info {
+    uint32_t pid;
+    uint32_t ppid;
+    char     state;      /**< one-letter state: R, S, D, Z, T or I          */
+    uint32_t threads;    /**< number of threads (0 is treated as 1)         */
+    uint32_t rss_kb;     /**< resident memory estimate, KiB                */
+    char     comm[ARK_VFS_PROC_COMM_MAX]; /**< NUL-terminated short name      */
+} ark_vfs_proc_info_t;
+
+/** @brief Visit every live process; @p visit is called once per process. */
+typedef void (*ark_vfs_proc_iter_fn_t)(void (*visit)(const ark_vfs_proc_info_t *info,
+                                                     void *arg), void *arg);
+
+/** @brief Return the pid of the calling process, 0 if there is none. */
+typedef uint32_t (*ark_vfs_proc_self_fn_t)(void);
+
+/** @brief Where /proc gets its process list.  Both members are required. */
+typedef struct ark_vfs_proc_source {
+    ark_vfs_proc_iter_fn_t iter;
+    ark_vfs_proc_self_fn_t self_pid;
+} ark_vfs_proc_source_t;
+
+/**
+* @brief Install the process source used by /proc/<pid>, /proc/self and the
+*        process counts in /proc/stat and /proc/loadavg.
+* @param src  caller-owned; copied.  NULL restores the default task-table view.
+* @note Call before or after mounting /proc; the next read sees the change.
+*/
+void ark_vfs_procfs_set_source(const ark_vfs_proc_source_t *src);
 
 /** @brief The driver shim's sysfs/debugfs registries as /sys.
  *

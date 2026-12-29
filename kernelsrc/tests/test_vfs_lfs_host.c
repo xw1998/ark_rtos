@@ -69,6 +69,8 @@ typedef struct
     uint8  used;
     uint8  is_dir;
     uint32 size;
+    uint32 perm;            /* 0 = 未设，按默认权限报 */
+    uint32 mtime;
     char   path[ARKRTOS_FS_PATH_MAX];
     uint8  data[FS_DATA_MAX];
 } fs_node_t;
@@ -250,6 +252,69 @@ int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
     }
     if (size != NULL) { *size = g_nodes[i].size; }
     if (is_dir != NULL) { *is_dir = (uint32)g_nodes[i].is_dir; }
+    return 0;
+}
+
+int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mtime)
+{
+    int i;
+
+    if ((g_mounted == 0u) || (path == NULL))
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
+    i = fs_find(path);
+    if (i < 0)
+    {
+        fs_fail(FS_ERR_NOENT, 1u, 0u);
+        return -1;
+    }
+    if (perm != NULL)
+    {
+        *perm = (g_nodes[i].perm != 0u) ? g_nodes[i].perm
+                : ((g_nodes[i].is_dir != 0u) ? (uint32)ARK_S_DEFAULT_DIR
+                                             : (uint32)ARK_S_DEFAULT_FILE);
+    }
+    if (mtime != NULL) { *mtime = g_nodes[i].mtime; }
+    return 0;
+}
+
+int32 arkrtos_fs_chmod(const char *path, uint32 perm)
+{
+    int i;
+
+    if ((g_mounted == 0u) || (path == NULL))
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
+    i = fs_find(path);
+    if (i < 0)
+    {
+        fs_fail(FS_ERR_NOENT, 1u, 0u);
+        return -1;
+    }
+    g_nodes[i].perm = perm & (uint32)ARK_S_PERM;
+    return 0;
+}
+
+int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec)
+{
+    int i;
+
+    if ((g_mounted == 0u) || (path == NULL))
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
+    i = fs_find(path);
+    if (i < 0)
+    {
+        fs_fail(FS_ERR_NOENT, 1u, 0u);
+        return -1;
+    }
+    g_nodes[i].mtime = mtime_sec;
     return 0;
 }
 
@@ -579,8 +644,10 @@ static void test_driver_table(void)
     CK((arkrtos_vfs_lfs_fsdrv.caps & ARK_FS_CAP_DIR) != 0u);
     CK((arkrtos_vfs_lfs_fsdrv.caps & ARK_FS_CAP_STAT) != 0u);
     CK((arkrtos_vfs_lfs_fsdrv.caps & ARK_FS_CAP_TRUNC) != 0u);
-    CK(arkrtos_vfs_lfs_fsdrv.chmod == NULL);
+    /* T133：权限位与 mtime 存卷内属性，chmod/utimes 有了回调；属主仍不存 */
+    CK(arkrtos_vfs_lfs_fsdrv.chmod != NULL);
     CK(arkrtos_vfs_lfs_fsdrv.chown == NULL);
+    CK(arkrtos_vfs_lfs_fsdrv.utimes != NULL);
     CK(arkrtos_vfs_lfs_fsdrv.truncate != NULL);
     CK(arkrtos_vfs_lfs_fsdrv.write_at != NULL);
     CK(arkrtos_vfs_lfs_fsdrv.opendir != NULL);
@@ -933,6 +1000,76 @@ static void test_stat(void)
     CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, longname, &st), ARK_E_NAMETOOLONG);
 }
 
+static void test_meta(void)
+{
+    struct ark_vfs_stat st;
+    struct ark_vfs_dirent ent;
+
+    mnt_reset();
+    fs_reset();
+    (void)fs_seed_file("/m.bin", "xy");
+    CK(arkrtos_fs_mkdir("/md") == 0);
+
+    /* 没写过属性：默认权限位、mtime=0 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "m.bin", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFREG | ARK_S_DEFAULT_FILE);
+    CK_I(st.mtime, 0u);
+
+    /* chmod 只改权限位，保留 mtime；重复设定同样生效 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "m.bin", 0x600u), ARK_VFS_OK);
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "m.bin", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFREG | 0x600u);
+    CK_I(st.mtime, 0u);
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "m.bin", 0x644u), ARK_VFS_OK);
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "m.bin", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFREG | 0x644u);
+
+    /* utimes 只改 mtime，保留权限位 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "m.bin", 0x12345678u),
+         ARK_VFS_OK);
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "m.bin", &st), ARK_VFS_OK);
+    CK_I(st.mtime, 0x12345678u);
+    CK_I(st.mode, ARK_S_IFREG | 0x644u);
+
+    /* 目录同样生效，且两类字段互不覆盖 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "md", 0x700u), ARK_VFS_OK);
+    CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "md", 77u), ARK_VFS_OK);
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "md", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFDIR | 0x700u);
+    CK_I(st.mtime, 77u);
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "md", 0x755u), ARK_VFS_OK);
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "md", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFDIR | 0x755u);
+    CK_I(st.mtime, 77u);
+
+    /* readdir 报告的权限位与 stat 同源 */
+    {
+        struct ark_vfs_file *d = NULL;
+        int seen = 0;
+        int32_t rc = arkrtos_vfs_lfs_fsdrv.opendir(&g_mnt, "", &d);
+
+        CK_I(rc, ARK_VFS_OK);
+        while ((d != NULL) &&
+               (arkrtos_vfs_lfs_fsdrv.readdir(d, &ent) == ARK_VFS_OK))
+        {
+            if (strcmp(ent.name, "m.bin") == 0)
+            {
+                CK_I(ent.mode, ARK_S_IFREG | 0x644u);
+                seen++;
+                break;
+            }
+        }
+        CK(seen == 1);
+        if (d != NULL) { CK_I(arkrtos_vfs_lfs_fsdrv.closedir(&g_mnt, d), ARK_VFS_OK); }
+    }
+
+    /* 失败面：不存在 -> NOENT，空路径 -> INVAL，长路径 -> NAMETOOLONG */
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "nope", 0x600u), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "nope", 1u), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "", 0x600u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "", 1u), ARK_E_INVAL);
+}
+
 static void test_unlink_mkdir_rename(void)
 {
     struct ark_vfs_stat st;
@@ -1223,6 +1360,7 @@ int main(void)
     test_write();
     test_seek();
     test_stat();
+    test_meta();
     test_unlink_mkdir_rename();
     test_opendir_readdir();
     test_truncate();

@@ -31,6 +31,10 @@ COPY_MAP = [
     ("include", "include"),
     ("src", "src"),
     ("ports/arkrtos", "port"),
+    # fsdrv/fat 与 fsdrv/ext2 是独立块后端驱动，复制进内核可编译路径；
+    # fsdrv/littlefs 不复制：主仓 littlefs 走 kernelsrc/fs/littlefs + arkrtos_vfs_lfs 桥。
+    ("fsdrv/fat", "fsdrv/fat"),
+    ("fsdrv/ext2", "fsdrv/ext2"),
 ]
 # 目标目录内不允许出现的文件（测试与构建产物）
 EXCLUDE_NAMES = {"Makefile", "run_port_tests.sh", "run_host_tests.sh"}
@@ -177,7 +181,8 @@ def main():
         "| 文件数 | %d |" % len(want),
         "",
         "复制范围：`include/` → `include/`、`src/` → `src/`、",
-        "`ports/arkrtos/` → `port/`。",
+        "`ports/arkrtos/` → `port/`、`fsdrv/fat/` → `fsdrv/fat/`、",
+        "`fsdrv/ext2/` → `fsdrv/ext2/`（`fsdrv/littlefs` 不进内核，主仓走自己的 littlefs 桥）。",
         "**不含** `tests/`：其中的 mock 头与真内核头同名，进构建路径会把真头挡掉。",
         "",
         "## 内核侧依赖",

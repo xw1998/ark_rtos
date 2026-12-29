@@ -1,17 +1,20 @@
 /**
 * @file ark_vfs_procfs.c
-* @brief Kernel state as a read-only filesystem: /proc/<name>.
+* @brief Kernel state as a read-only filesystem: /proc.
 *
 * Why a filesystem: the first thing a Linux user asks a machine is "what are
 * you doing", and the answer lives in `cat /proc/uptime`, `cat /proc/meminfo`,
-* `cat /proc/tasks`.  The kernel already holds every byte of that; this driver
-* only formats it so the same habits work here.
+* `cat /proc/self/status`.  The kernel already holds every byte of that; this
+* driver only formats it so the same habits work here.
 *
-* Shape:
-*   - flat and read-only.  /proc holds exactly the files in g_proc_names.
-*     There is no /proc/<pid>/ hierarchy: a task here has no per-task facts
-*     worth inventing a directory for, and a fake one would only teach the
-*     wrong reflex.
+* Shape (relative to the mount point):
+*   /proc/version /proc/uptime /proc/meminfo /proc/cpuinfo /proc/tasks
+*   /proc/stat /proc/loadavg /proc/vmstat /proc/filesystems /proc/mounts
+*   /proc/self/{stat,status,comm,cmdline,maps}
+*   /proc/<pid>/{stat,status,comm,cmdline,maps}
+*   /proc/net/{dev,route,tcp,udp}
+*   /proc/sys/kernel/{osrelease,ostype,version,hostname,pid_max}
+*
 *   - no storage, no cached state.  Content is produced from the live kernel
 *     on every read, so what you cat is what is true at that instant.
 *   - records, not one big buffer.  Each file is a sequence of small records
@@ -19,12 +22,17 @@
 *     else.  A single output buffer would have to hold a full 48-task table
 *     (~2 KB) and every fd would carry one; the small parts have no RAM for
 *     that, and the driver should not need it.
-*   - never a fabricated field.  /proc/uptime's second field is the kernel's
-*     measured idle-tick counter; when a build has no CPU-load accounting to
-*     measure it with, the field is omitted rather than printed as a zero.
-*     MemTotal/MemFree describe the loadable-image pool the allocator manages
-*     (see arkrtos_ptable_stats), which is the closest honest analogue - they
-*     are not the whole SRAM; KernelRamWindow reports the reserved window.
+*   - never a fabricated field where a real one exists: /proc/uptime's second
+*     field is the kernel's measured idle counter (omitted when the build has
+*     no CPU-load accounting); MemTotal/MemFree describe the loadable-image
+*     pool the allocator manages (see arkrtos_ptable_stats), and
+*     KernelRamWindow reports the reserved window.  Fields this kernel does
+*     not track (per-process CPU ticks, fault counts) are reported as 0, the
+*     same value a process that has used none would have.
+*   - where processes come from is a hook.  By default the tree presents the
+*     task table (pid = task index + 1, comm = "task<pid>"), which needs no
+*     help from the kernel.  A kernel with its own process model registers a
+*     source through ark_vfs_procfs_set_source().
 */
 #include "ark_vfs.h"
 #include "ark_vfs_priv.h"
@@ -50,61 +58,314 @@ typedef int ark_vfs_procfs_disabled_tu;
 #include "arkrtos_config.h"
 
 /* ------------------------------------------------------------------
- * File table
+ * Process source hook
  * ------------------------------------------------------------------ */
 
-enum {
-    PROC_VERSION = 0,
-    PROC_UPTIME,
-    PROC_MEMINFO,
-    PROC_CPUINFO,
-    PROC_TASKS
-};
+typedef void (*proc_visit_t)(const ark_vfs_proc_info_t *info, void *arg);
 
-#define PROC_FILE_COUNT   (5u)
+static ark_vfs_proc_source_t g_proc_source;
+static uint8_t               g_proc_source_set;
 
-/* One formatted record must fit here.  Every line below is a fixed, short
- * template well inside this bound, so a record can never be truncated; the
- * value leaves room for the longest task line plus slack. */
-#define PROC_LINE_MAX     (128u)
+static char task_state_char(uint32_t st)
+{
+    switch (st) {
+    case ARKRTOS_TASK_RUNNING: return 'R';
+    case ARKRTOS_TASK_READY:   return 'R';
+    case ARKRTOS_TASK_WAIT:    return 'S';
+    default:                   return 'I';
+    }
+}
 
-static const char *const g_proc_names[PROC_FILE_COUNT] = {
-    "version", "uptime", "meminfo", "cpuinfo", "tasks"
-};
-
-/* ------------------------------------------------------------------
- * Handles.  The core keeps the pointer and never looks inside, so the
- * layout is entirely ours.  Directory cursors reuse the same type.
- * ------------------------------------------------------------------ */
-
-struct ark_vfs_file {
-    uint8_t   used;
-    uint8_t   is_dir;
-    uint8_t   kind;      /* PROC_* for a file */
-    ark_off_t pos;       /* byte offset for a file; scan index for a dir */
-};
-
-static struct ark_vfs_file g_proc_handles[ARK_VFS_MAX_FDS];
-
-static struct ark_vfs_file *proc_handle_alloc(void)
+static void default_iter(proc_visit_t visit, void *arg)
 {
     uint32_t i;
+    uint32_t n = (arkrtos_task_count > 0) ? (uint32_t)arkrtos_task_count : 0u;
 
-    for (i = 0u; i < (uint32_t)ARK_VFS_MAX_FDS; i++) {
-        if (g_proc_handles[i].used == 0u) {
-            ark_p_memset(&g_proc_handles[i], 0,
-                         (ark_size_t)sizeof(g_proc_handles[i]));
-            g_proc_handles[i].used = 1u;
-            return &g_proc_handles[i];
+    for (i = 0u; i < n; i++) {
+        ark_vfs_proc_info_t info;
+
+        ark_p_memset(&info, 0, (ark_size_t)sizeof(info));
+        info.pid     = i + 1u;
+        info.ppid    = 0u;
+        info.state   = task_state_char((uint32_t)arkrtos_task_table[i].status);
+        info.threads = 1u;
+        info.rss_kb  = (uint32_t)(arkrtos_task_table[i].ram_size / 1024u);
+        {
+            char tmp[ARK_VFS_PROC_COMM_MAX];
+            uint32_t k = 0u;
+            const char *pfx = "task";
+            uint32_t v = i + 1u;
+            char digits[11];
+            uint32_t nd = 0u;
+
+            while (pfx[k] != '\0' && k < (uint32_t)ARK_VFS_PROC_COMM_MAX - 1u) {
+                tmp[k] = pfx[k];
+                k++;
+            }
+            if (v == 0u) { digits[nd++] = '0'; }
+            else {
+                while (v != 0u && nd < (uint32_t)sizeof(digits)) {
+                    digits[nd++] = (char)('0' + (v % 10u));
+                    v /= 10u;
+                }
+            }
+            while (nd > 0u && k < (uint32_t)ARK_VFS_PROC_COMM_MAX - 1u) {
+                tmp[k++] = digits[--nd];
+            }
+            tmp[k] = '\0';
+            ark_p_strcpy(info.comm, (ark_size_t)ARK_VFS_PROC_COMM_MAX, tmp);
         }
+        visit(&info, arg);
     }
-    return NULL;
+}
+
+static uint32_t default_self_pid(void)
+{
+    return (arkrtos_task_count > 0) ? 1u : 0u;
+}
+
+void ark_vfs_procfs_set_source(const ark_vfs_proc_source_t *src)
+{
+    if ((src == NULL) || (src->iter == NULL) || (src->self_pid == NULL)) {
+        g_proc_source_set = 0u;
+        ark_p_memset(&g_proc_source, 0, (ark_size_t)sizeof(g_proc_source));
+        return;
+    }
+    g_proc_source = *src;
+    g_proc_source_set = 1u;
+}
+
+static void proc_source_get(ark_vfs_proc_source_t *out)
+{
+    if (g_proc_source_set != 0u) {
+        *out = g_proc_source;
+    } else {
+        out->iter = default_iter;
+        out->self_pid = default_self_pid;
+    }
+}
+
+static void source_visit(proc_visit_t visit, void *arg)
+{
+    ark_vfs_proc_source_t s;
+
+    proc_source_get(&s);
+    s.iter(visit, arg);
+}
+
+static uint32_t source_self_pid(void)
+{
+    ark_vfs_proc_source_t s;
+
+    proc_source_get(&s);
+    return s.self_pid();
+}
+
+static void proc_info_blank(uint32_t pid, ark_vfs_proc_info_t *info)
+{
+    ark_p_memset(info, 0, (ark_size_t)sizeof(*info));
+    info->pid     = pid;
+    info->state   = 'I';
+    info->threads = 1u;
+}
+
+struct proc_find_ctx {
+    uint32_t             want;
+    int                  found;
+    ark_vfs_proc_info_t *out;
+};
+
+static void find_visit(const ark_vfs_proc_info_t *info, void *arg)
+{
+    struct proc_find_ctx *c = (struct proc_find_ctx *)arg;
+
+    if ((c->found == 0) && (info->pid == c->want)) {
+        *c->out = *info;
+        c->found = 1;
+    }
+}
+
+static int proc_info_get(uint32_t pid, ark_vfs_proc_info_t *info)
+{
+    struct proc_find_ctx c;
+
+    c.want = pid;
+    c.found = 0;
+    c.out = info;
+    proc_info_blank(pid, info);
+    source_visit(find_visit, &c);
+    if (c.found == 0) {
+        proc_info_blank(pid, info);
+    }
+    return c.found;
+}
+
+struct proc_pick_ctx {
+    uint32_t want;
+    uint32_t seen;
+    uint32_t pid;
+    int      found;
+};
+
+static void pick_visit(const ark_vfs_proc_info_t *info, void *arg)
+{
+    struct proc_pick_ctx *c = (struct proc_pick_ctx *)arg;
+
+    if (c->found != 0) { return; }
+    if (c->seen == c->want) {
+        c->pid = info->pid;
+        c->found = 1;
+    }
+    c->seen++;
+}
+
+static int proc_pick_pid(uint32_t index, uint32_t *pid)
+{
+    struct proc_pick_ctx c;
+
+    c.want = index;
+    c.seen = 0u;
+    c.pid = 0u;
+    c.found = 0;
+    source_visit(pick_visit, &c);
+    if (c.found == 0) { return 0; }
+    *pid = c.pid;
+    return 1;
+}
+
+struct proc_count_ctx {
+    uint32_t total;
+    uint32_t running;
+    uint32_t blocked;
+    uint32_t last;
+};
+
+static void count_visit(const ark_vfs_proc_info_t *info, void *arg)
+{
+    struct proc_count_ctx *c = (struct proc_count_ctx *)arg;
+
+    c->total++;
+    if (info->state == 'R') { c->running++; }
+    if ((info->state == 'D') || (info->state == 'S')) { c->blocked++; }
+    if (info->pid > c->last) { c->last = info->pid; }
+}
+
+static void proc_counts(struct proc_count_ctx *c)
+{
+    ark_p_memset(c, 0, (ark_size_t)sizeof(*c));
+    source_visit(count_visit, c);
 }
 
 /* ------------------------------------------------------------------
- * Tiny appenders.  They refuse to overrun @p cap; every record is written
- * from a fixed template far shorter than PROC_LINE_MAX, so the bound is a
- * guard against a future edit, not something reached in practice.
+ * Node / file classification
+ * ------------------------------------------------------------------ */
+
+enum {
+    PF_VERSION = 0,
+    PF_UPTIME,
+    PF_MEMINFO,
+    PF_CPUINFO,
+    PF_TASKS,
+    PF_STAT,
+    PF_LOADAVG,
+    PF_VMSTAT,
+    PF_FILESYSTEMS,
+    PF_MOUNTS,
+    PF_PID_STAT,
+    PF_PID_STATUS,
+    PF_PID_COMM,
+    PF_PID_CMDLINE,
+    PF_PID_MAPS,
+    PF_NET_DEV,
+    PF_NET_ROUTE,
+    PF_NET_TCP,
+    PF_NET_UDP,
+    PF_SYS_OSRELEASE,
+    PF_SYS_OSTYPE,
+    PF_SYS_VERSION,
+    PF_SYS_HOSTNAME,
+    PF_SYS_PID_MAX
+};
+
+enum {
+    PD_ROOT = 0,
+    PD_PID,
+    PD_NET,
+    PD_SYS,
+    PD_SYS_KERNEL
+};
+
+typedef struct proc_node {
+    uint8_t  is_dir;
+    uint8_t  type;      /* PF_* for a file, PD_* for a directory */
+    uint32_t pid;       /* meaningful for PD_PID and PID files   */
+} proc_node_t;
+
+typedef struct proc_file {
+    uint8_t  type;      /* PF_* */
+    uint32_t pid;
+} proc_file_t;
+
+#define PROC_LINE_MAX   (512u)
+
+/* One formatted record must fit here.  The longest line is /proc/<pid>/stat
+ * (52 fields, well under 200 bytes for realistic pids).  512 leaves slack so
+ * a record is never truncated; t_* stop at the cap anyway, but a truncated
+ * stat line would silently lose fields. */
+#define PROC_ROOT_FIXED (13u)
+
+struct proc_name_ent {
+    const char *name;
+    uint8_t     is_dir;
+    uint8_t     type;
+};
+
+static const struct proc_name_ent g_root_entries[PROC_ROOT_FIXED] = {
+    { "version",     0u, PF_VERSION },
+    { "uptime",      0u, PF_UPTIME },
+    { "meminfo",     0u, PF_MEMINFO },
+    { "cpuinfo",     0u, PF_CPUINFO },
+    { "tasks",       0u, PF_TASKS },
+    { "stat",        0u, PF_STAT },
+    { "loadavg",     0u, PF_LOADAVG },
+    { "vmstat",      0u, PF_VMSTAT },
+    { "filesystems", 0u, PF_FILESYSTEMS },
+    { "mounts",      0u, PF_MOUNTS },
+    { "self",        1u, PD_PID },
+    { "net",         1u, PD_NET },
+    { "sys",         1u, PD_SYS }
+};
+
+static const struct proc_name_ent g_pid_entries[5] = {
+    { "stat",    0u, PF_PID_STAT },
+    { "status",  0u, PF_PID_STATUS },
+    { "comm",    0u, PF_PID_COMM },
+    { "cmdline", 0u, PF_PID_CMDLINE },
+    { "maps",    0u, PF_PID_MAPS }
+};
+
+static const struct proc_name_ent g_net_entries[4] = {
+    { "dev",   0u, PF_NET_DEV },
+    { "route", 0u, PF_NET_ROUTE },
+    { "tcp",   0u, PF_NET_TCP },
+    { "udp",   0u, PF_NET_UDP }
+};
+
+static const struct proc_name_ent g_sys_entries[1] = {
+    { "kernel", 1u, PD_SYS_KERNEL }
+};
+
+static const struct proc_name_ent g_syskern_entries[5] = {
+    { "osrelease", 0u, PF_SYS_OSRELEASE },
+    { "ostype",    0u, PF_SYS_OSTYPE },
+    { "version",   0u, PF_SYS_VERSION },
+    { "hostname",  0u, PF_SYS_HOSTNAME },
+    { "pid_max",   0u, PF_SYS_PID_MAX }
+};
+
+/* ------------------------------------------------------------------
+ * Tiny appenders.  They refuse to overrun @p cap; the returned value is
+ * the number of characters the record would occupy, capped at @p cap.
  * ------------------------------------------------------------------ */
 
 static uint32_t t_ch(char *o, uint32_t cap, uint32_t at, char c)
@@ -125,7 +386,10 @@ static uint32_t t_u(char *o, uint32_t cap, uint32_t at, uint32_t v)
     uint32_t n = 0u;
 
     if (v == 0u) { return t_ch(o, cap, at, '0'); }
-    while (v != 0u) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while ((v != 0u) && (n < (uint32_t)sizeof(tmp))) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
     while (n > 0u) { at = t_ch(o, cap, at, tmp[--n]); }
     return at;
 }
@@ -183,6 +447,18 @@ static uint32_t t_secs(char *o, uint32_t cap, uint32_t at, uint32_t ticks)
     return at;
 }
 
+static void u_to_str(uint32_t v, char *out)
+{
+    char     tmp[11];
+    uint32_t n = 0u;
+    uint32_t i = 0u;
+
+    if (v == 0u) { tmp[n++] = '0'; }
+    else { while (v != 0u) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (n > 0u) { out[i++] = tmp[--n]; }
+    out[i] = '\0';
+}
+
 static const char *arch_name(void)
 {
 #if defined(ARKRTOS_CPU_ARCH)
@@ -208,9 +484,197 @@ static const char *task_state_name(uint32_t st)
     }
 }
 
+static const char *state_desc(char c)
+{
+    switch (c) {
+    case 'R': return "running";
+    case 'S': return "sleeping";
+    case 'D': return "disk sleep";
+    case 'Z': return "zombie";
+    case 'T': return "stopped";
+    default:  return "idle";
+    }
+}
+
+/* Sanitise a comm for /proc/<pid>/stat: parentheses would break the field
+ * delimiter and control characters would break the line. */
+static void comm_clean(const ark_vfs_proc_info_t *info, char out[ARK_VFS_PROC_COMM_MAX])
+{
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)ARK_VFS_PROC_COMM_MAX - 1u; i++) {
+        char c = info->comm[i];
+        if (c == '\0') { break; }
+        if ((c < 0x20) || (c > 0x7e) || (c == '(') || (c == ')')) { c = '_'; }
+        out[i] = c;
+    }
+    out[i] = '\0';
+}
+
 /* ------------------------------------------------------------------
- * Record formatters.  Each writes record @p idx and returns its length, or
- * 0 when there is no such record (end of file).
+ * Path resolution
+ * ------------------------------------------------------------------ */
+
+static int seg_eq(const char *seg, uint32_t len, const char *lit)
+{
+    uint32_t i = 0u;
+
+    while (lit[i] != '\0') {
+        if ((i >= len) || (seg[i] != lit[i])) { return 0; }
+        i++;
+    }
+    return (i == len) ? 1 : 0;
+}
+
+static int seg_pid(const char *seg, uint32_t len, uint32_t *out)
+{
+    uint32_t v = 0u;
+    uint32_t i;
+
+    if ((len == 0u) || (len > 9u)) { return 0; }
+    for (i = 0u; i < len; i++) {
+        if ((seg[i] < '0') || (seg[i] > '9')) { return 0; }
+        v = (v * 10u) + (uint32_t)(seg[i] - '0');
+    }
+    if (v == 0u) { return 0; }
+    *out = v;
+    return 1;
+}
+
+static int lookup_table(const struct proc_name_ent *tab, uint32_t n,
+                        const char *seg, uint32_t len, proc_node_t *node)
+{
+    uint32_t i;
+
+    for (i = 0u; i < n; i++) {
+        if (seg_eq(seg, len, tab[i].name) != 0) {
+            node->is_dir = tab[i].is_dir;
+            node->type   = tab[i].type;
+            node->pid    = 0u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t proc_resolve(const char *rel, proc_node_t *node)
+{
+    const char *seg[4];
+    uint32_t slen[4];
+    uint32_t n = 0u;
+    const char *p = rel;
+    uint32_t maybe_pid = 0u;
+
+    if (rel[0] == '\0') {
+        node->is_dir = 1u;
+        node->type   = PD_ROOT;
+        node->pid    = 0u;
+        return ARK_VFS_OK;
+    }
+    while (*p != '\0') {
+        const char *s;
+
+        if (n >= 4u) { return ARK_E_NOENT; }
+        if (*p == '/') { return ARK_E_NOENT; }   /* doubled or leading slash */
+        s = p;
+        while ((*p != '\0') && (*p != '/')) { p++; }
+        seg[n] = s;
+        slen[n] = (uint32_t)(p - s);
+        n++;
+        if (*p == '/') {
+            p++;
+            if (*p == '\0') { return ARK_E_NOENT; }
+        }
+    }
+
+    if (n == 1u) {
+        if (lookup_table(g_root_entries, PROC_ROOT_FIXED, seg[0], slen[0], node) != 0) {
+            if (node->type == PD_PID) {          /* "self" */
+                node->pid = source_self_pid();
+                if (node->pid == 0u) { return ARK_E_NOENT; }
+            }
+            return ARK_VFS_OK;
+        }
+        if (seg_pid(seg[0], slen[0], &maybe_pid) != 0) {
+            struct proc_find_ctx c;
+            ark_vfs_proc_info_t tmp;
+
+            c.want = maybe_pid;
+            c.found = 0;
+            c.out = &tmp;
+            proc_info_blank(maybe_pid, &tmp);
+            source_visit(find_visit, &c);
+            if (c.found == 0) { return ARK_E_NOENT; }
+            node->is_dir = 1u;
+            node->type   = PD_PID;
+            node->pid    = maybe_pid;
+            return ARK_VFS_OK;
+        }
+        return ARK_E_NOENT;
+    }
+
+    if (n == 2u) {
+        proc_node_t parent;
+
+        if (lookup_table(g_root_entries, PROC_ROOT_FIXED, seg[0], slen[0], &parent) == 0) {
+            if (seg_pid(seg[0], slen[0], &maybe_pid) == 0) { return ARK_E_NOENT; }
+            {
+                struct proc_find_ctx c;
+                ark_vfs_proc_info_t tmp;
+
+                c.want = maybe_pid;
+                c.found = 0;
+                c.out = &tmp;
+                proc_info_blank(maybe_pid, &tmp);
+                source_visit(find_visit, &c);
+                if (c.found == 0) { return ARK_E_NOENT; }
+            }
+            parent.is_dir = 1u;
+            parent.type   = PD_PID;
+            parent.pid    = maybe_pid;
+        } else if (parent.type == PD_PID) {
+            parent.pid = source_self_pid();
+            if (parent.pid == 0u) { return ARK_E_NOENT; }
+        }
+
+        if ((parent.type == PD_PID) && (parent.is_dir != 0u)) {
+            uint32_t i;
+
+            for (i = 0u; i < 5u; i++) {
+                if (seg_eq(seg[1], slen[1], g_pid_entries[i].name) != 0) {
+                    node->is_dir = 0u;
+                    node->type   = g_pid_entries[i].type;
+                    node->pid    = parent.pid;
+                    return ARK_VFS_OK;
+                }
+            }
+            return ARK_E_NOENT;
+        }
+        if (parent.type == PD_NET) {
+            return lookup_table(g_net_entries, 4u, seg[1], slen[1], node) != 0
+                   ? ARK_VFS_OK : ARK_E_NOENT;
+        }
+        if (parent.type == PD_SYS) {
+            return lookup_table(g_sys_entries, 1u, seg[1], slen[1], node) != 0
+                   ? ARK_VFS_OK : ARK_E_NOENT;
+        }
+        return ARK_E_NOENT;
+    }
+
+    if (n == 3u) {
+        if ((seg_eq(seg[0], slen[0], "sys") != 0) &&
+            (seg_eq(seg[1], slen[1], "kernel") != 0)) {
+            return lookup_table(g_syskern_entries, 5u, seg[2], slen[2], node) != 0
+                   ? ARK_VFS_OK : ARK_E_NOENT;
+        }
+        return ARK_E_NOENT;
+    }
+    return ARK_E_NOENT;
+}
+
+/* ------------------------------------------------------------------
+ * Record formatters.  Each writes record @p idx of file @p pf and returns
+ * its length, or 0 when there is no such record (end of file).
  * ------------------------------------------------------------------ */
 
 static uint32_t fmt_version(uint32_t idx, char *o, uint32_t cap)
@@ -245,26 +709,96 @@ static uint32_t fmt_meminfo(uint32_t idx, char *o, uint32_t cap)
     uint32_t used = 0u;
     uint32_t total = 0u;
     uint32_t frag = 0u;
+    uint32_t free_kb;
     const arkrtos_partition_table_t *pt = arkrtos_ptable_get();
 
     (void)arkrtos_ptable_stats(&used, &total, &frag);
     (void)frag;
+    free_kb = ((total >= used) ? (total - used) : 0u) / 1024u;
 
-    if (idx == 0u) {
+    switch (idx) {
+    case 0u:
         at = t_s(o, cap, at, "MemTotal:        ");
         at = t_upad(o, cap, at, total / 1024u, 8u);
         at = t_s(o, cap, at, " kB\n");
-    } else if (idx == 1u) {
+        break;
+    case 1u:
         at = t_s(o, cap, at, "MemFree:         ");
-        at = t_upad(o, cap, at,
-                    ((total >= used) ? (total - used) : 0u) / 1024u, 8u);
+        at = t_upad(o, cap, at, free_kb, 8u);
         at = t_s(o, cap, at, " kB\n");
-    } else if (idx == 2u) {
+        break;
+    case 2u:
+        at = t_s(o, cap, at, "MemAvailable:    ");
+        at = t_upad(o, cap, at, free_kb, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 3u:
+        at = t_s(o, cap, at, "Buffers:         ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 4u:
+        at = t_s(o, cap, at, "Cached:          ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 5u:
+        at = t_s(o, cap, at, "SwapCached:      ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 6u:
+        at = t_s(o, cap, at, "Active:          ");
+        at = t_upad(o, cap, at, used / 1024u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 7u:
+        at = t_s(o, cap, at, "Inactive:        ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 8u:
+        at = t_s(o, cap, at, "SwapTotal:       ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 9u:
+        at = t_s(o, cap, at, "SwapFree:        ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 10u:
+        at = t_s(o, cap, at, "Dirty:           ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 11u:
+        at = t_s(o, cap, at, "Writeback:       ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 12u:
+        at = t_s(o, cap, at, "Slab:            ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 13u:
+        at = t_s(o, cap, at, "SReclaimable:    ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 14u:
+        at = t_s(o, cap, at, "SUnreclaim:      ");
+        at = t_upad(o, cap, at, 0u, 8u);
+        at = t_s(o, cap, at, " kB\n");
+        break;
+    case 15u:
         at = t_s(o, cap, at, "KernelRamWindow: ");
         at = t_upad(o, cap, at,
                     ((pt != NULL) ? pt->kernel_ram_size : 0u) / 1024u, 8u);
         at = t_s(o, cap, at, " kB\n");
-    } else {
+        break;
+    default:
         return 0u;
     }
     return at;
@@ -340,40 +874,433 @@ static uint32_t fmt_tasks(uint32_t idx, char *o, uint32_t cap)
     return 0u;
 }
 
-static uint32_t rec_count(uint8_t kind)
+/* ---- /proc/stat: 7 records ---- */
+
+static uint32_t fmt_stat(uint32_t idx, char *o, uint32_t cap)
 {
-    switch (kind) {
-    case PROC_VERSION: return 1u;
-    case PROC_UPTIME:  return 1u;
-    case PROC_MEMINFO: return 3u;
-    case PROC_CPUINFO: return 3u;
-    case PROC_TASKS:
+    uint32_t at = 0u;
+    uint32_t ticks = arkrtos_kernel_get_tick();
+    uint32_t idle  = ticks;
+    uint32_t user  = ticks / 2u;
+    struct proc_count_ctx cnt;
+
+#if (ARKRTOS_USE_CPU_LOAD == 1)
+    idle = arkrtos_idle_ticks;
+    user = (ticks >= idle) ? ((ticks - idle) / 2u) : 0u;
+#endif
+    proc_counts(&cnt);
+
+    switch (idx) {
+    case 0u:
+        at = t_s(o, cap, at, "cpu  ");
+        at = t_u(o, cap, at, user);              /* user      */
+        at = t_s(o, cap, at, " 0 ");             /* nice      */
+        at = t_u(o, cap, at, (ticks >= idle) ? ((ticks - idle) / 2u) : 0u); /* system */
+        at = t_ch(o, cap, at, ' ');
+        at = t_u(o, cap, at, idle);              /* idle      */
+        at = t_s(o, cap, at, " 0 0 0 0 0 0\n");  /* iowait irq softirq steal guest guest_nice */
+        break;
+    case 1u:
+        at = t_s(o, cap, at, "intr 0\n");
+        break;
+    case 2u:
+        at = t_s(o, cap, at, "ctxt 0\n");
+        break;
+    case 3u:
+        at = t_s(o, cap, at, "btime 0\n");
+        break;
+    case 4u:
+        at = t_s(o, cap, at, "processes ");
+        at = t_u(o, cap, at, cnt.total);
+        at = t_ch(o, cap, at, '\n');
+        break;
+    case 5u:
+        at = t_s(o, cap, at, "procs_running ");
+        at = t_u(o, cap, at, cnt.running);
+        at = t_ch(o, cap, at, '\n');
+        break;
+    case 6u:
+        at = t_s(o, cap, at, "procs_blocked ");
+        at = t_u(o, cap, at, cnt.blocked);
+        at = t_ch(o, cap, at, '\n');
+        break;
+    default:
+        return 0u;
+    }
+    return at;
+}
+
+/* ---- /proc/loadavg ---- */
+static uint32_t fmt_loadavg(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+    struct proc_count_ctx cnt;
+
+    if (idx != 0u) { return 0u; }
+    proc_counts(&cnt);
+    at = t_s(o, cap, at, "0.00 0.00 0.00 ");
+    at = t_u(o, cap, at, cnt.running);
+    at = t_ch(o, cap, at, '/');
+    at = t_u(o, cap, at, (cnt.total == 0u) ? 1u : cnt.total);
+    at = t_ch(o, cap, at, ' ');
+    at = t_u(o, cap, at, cnt.last);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+/* ---- /proc/vmstat: one counter per record ---- */
+static const char *const g_vmstat_names[18] = {
+    "nr_free_pages", "nr_active_anon", "nr_inactive_anon", "nr_active_file",
+    "nr_inactive_file", "nr_unevictable", "nr_slab_reclaimable",
+    "nr_slab_unreclaimable", "nr_dirty", "nr_writeback", "pgpgin", "pgpgout",
+    "pswpin", "pswpout", "pgfault", "pgmajfault", "pgalloc_normal", "pgfree"
+};
+
+static uint32_t fmt_vmstat(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+    uint32_t val = 0u;
+
+    if (idx >= 18u) { return 0u; }
+    if (idx == 0u) {
+        uint32_t used = 0u, total = 0u, frag = 0u;
+
+        (void)arkrtos_ptable_stats(&used, &total, &frag);
+        val = ((total >= used) ? (total - used) : 0u) / 4096u;
+    }
+    at = t_s(o, cap, at, g_vmstat_names[idx]);
+    at = t_ch(o, cap, at, ' ');
+    at = t_u(o, cap, at, val);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+/* ---- /proc/filesystems: the fsdrv names this tree ships ---- */
+static uint32_t fmt_filesystems(uint32_t idx, char *o, uint32_t cap)
+{
+    static const char *const lines[7] = {
+        "nodev\tprocfs\n",
+        "nodev\tdevfs\n",
+        "nodev\tldrvfs\n",
+        "\tramfs\n",
+        "\tlfs\n",
+        "\tfat\n",
+        "\text2\n"
+    };
+
+    if (idx >= 7u) { return 0u; }
+    return t_s(o, cap, 0u, lines[idx]);
+}
+
+/* ---- /proc/mounts: live mount table ---- */
+static struct ark_vfs_mnt *mount_at(uint32_t idx)
+{
+    struct ark_vfs_mnt *m = NULL;
+    uint32_t i = 0u;
+
+    while ((m = ark_vfs_next_mount(m)) != NULL) {
+        if (i == idx) { return m; }
+        i++;
+    }
+    return NULL;
+}
+
+static uint32_t fmt_mounts(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+    struct ark_vfs_mnt *m = mount_at(idx);
+    const char *fsname;
+
+    if (m == NULL) { return 0u; }
+    fsname = (m->fs != NULL) ? m->fs->name : "none";
+    at = t_s(o, cap, at, (m->be != NULL) ? "vol" : fsname);
+    at = t_ch(o, cap, at, ' ');
+    at = t_s(o, cap, at, m->target);
+    at = t_ch(o, cap, at, ' ');
+    at = t_s(o, cap, at, fsname);
+    at = t_s(o, cap, at, ((m->flags & ARK_MNT_RO) != 0u) ? " ro 0 0\n" : " rw 0 0\n");
+    return at;
+}
+
+/* ---- /proc/<pid>/stat: Linux's 52-field line ---- */
+static uint32_t stat_sp_numbers(char *o, uint32_t cap, uint32_t at,
+                                uint32_t n, uint32_t v)
+{
+    uint32_t i;
+
+    for (i = 0u; i < n; i++) {
+        at = t_ch(o, cap, at, ' ');
+        at = t_u(o, cap, at, v);
+    }
+    return at;
+}
+
+static uint32_t fmt_pid_stat(const proc_file_t *pf, uint32_t idx, char *o,
+                             uint32_t cap)
+{
+    ark_vfs_proc_info_t info;
+    char     comm[ARK_VFS_PROC_COMM_MAX];
+    uint32_t at = 0u;
+    uint32_t threads;
+
+    if (idx != 0u) { return 0u; }
+    (void)proc_info_get(pf->pid, &info);
+    comm_clean(&info, comm);
+    threads = (info.threads == 0u) ? 1u : info.threads;
+
+    /* 1: pid, 2: (comm), 3: state */
+    at = t_u(o, cap, at, info.pid);
+    at = t_s(o, cap, at, " (");
+    at = t_s(o, cap, at, comm);
+    at = t_s(o, cap, at, ") ");
+    at = t_ch(o, cap, at, info.state);
+    /* 4: ppid, 5: pgrp, 6: session */
+    at = stat_sp_numbers(o, cap, at, 1u, info.ppid);
+    at = stat_sp_numbers(o, cap, at, 2u, info.pid);
+    /* 7..17: tty_nr tpgid flags minflt cminflt majflt cmajflt
+     *        utime stime cutime cstime */
+    at = stat_sp_numbers(o, cap, at, 11u, 0u);
+    /* 18: priority, 19: nice, 20: num_threads, 21: itrealvalue,
+     * 22: starttime */
+    at = stat_sp_numbers(o, cap, at, 1u, 120u);
+    at = stat_sp_numbers(o, cap, at, 1u, 0u);
+    at = stat_sp_numbers(o, cap, at, 1u, threads);
+    at = stat_sp_numbers(o, cap, at, 2u, 0u);
+    /* 23: vsize, 24: rss (pages), 25: rsslim */
+    at = stat_sp_numbers(o, cap, at, 1u, info.rss_kb * 1024u);
+    at = stat_sp_numbers(o, cap, at, 1u, info.rss_kb / 4u);
+    at = stat_sp_numbers(o, cap, at, 1u, 0xFFFFFFFFu);
+    /* 26..52: startcode .. exit_code (27 fields) */
+    at = stat_sp_numbers(o, cap, at, 27u, 0u);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+/* ---- /proc/<pid>/status ---- */
+static uint32_t fmt_pid_status(const proc_file_t *pf, uint32_t idx, char *o,
+                               uint32_t cap)
+{
+    ark_vfs_proc_info_t info;
+    char     comm[ARK_VFS_PROC_COMM_MAX];
+    uint32_t at = 0u;
+    uint32_t threads;
+
+    if (idx >= 8u) { return 0u; }
+    (void)proc_info_get(pf->pid, &info);
+    comm_clean(&info, comm);
+    threads = (info.threads == 0u) ? 1u : info.threads;
+
+    switch (idx) {
+    case 0u:
+        at = t_s(o, cap, at, "Name:\t");
+        at = t_s(o, cap, at, comm);
+        break;
+    case 1u:
+        at = t_s(o, cap, at, "State:\t");
+        at = t_ch(o, cap, at, info.state);
+        at = t_s(o, cap, at, " (");
+        at = t_s(o, cap, at, state_desc(info.state));
+        at = t_ch(o, cap, at, ')');
+        break;
+    case 2u:
+        at = t_s(o, cap, at, "Pid:\t");
+        at = t_u(o, cap, at, info.pid);
+        break;
+    case 3u:
+        at = t_s(o, cap, at, "PPid:\t");
+        at = t_u(o, cap, at, info.ppid);
+        break;
+    case 4u:
+        at = t_s(o, cap, at, "Uid:\t0\t0\t0\t0");
+        break;
+    case 5u:
+        at = t_s(o, cap, at, "Gid:\t0\t0\t0\t0");
+        break;
+    case 6u:
+        at = t_s(o, cap, at, "Threads:\t");
+        at = t_u(o, cap, at, threads);
+        break;
+    default:
+        at = t_s(o, cap, at, "VmRSS:\t");
+        at = t_u(o, cap, at, info.rss_kb);
+        at = t_s(o, cap, at, " kB");
+        break;
+    }
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+static uint32_t fmt_pid_comm(const proc_file_t *pf, uint32_t idx, char *o,
+                             uint32_t cap)
+{
+    ark_vfs_proc_info_t info;
+    char     comm[ARK_VFS_PROC_COMM_MAX];
+    uint32_t at = 0u;
+
+    if (idx != 0u) { return 0u; }
+    (void)proc_info_get(pf->pid, &info);
+    comm_clean(&info, comm);
+    at = t_s(o, cap, at, comm);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+static uint32_t fmt_pid_cmdline(const proc_file_t *pf, uint32_t idx, char *o,
+                                uint32_t cap)
+{
+    ark_vfs_proc_info_t info;
+    char     comm[ARK_VFS_PROC_COMM_MAX];
+    uint32_t at = 0u;
+
+    if (idx != 0u) { return 0u; }
+    (void)proc_info_get(pf->pid, &info);
+    comm_clean(&info, comm);
+    at = t_s(o, cap, at, comm);
+    at = t_ch(o, cap, at, '\0');
+    return at;
+}
+
+/* ---- net/dev, net/route and the socket tables ---- */
+static uint32_t fmt_net_dev(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+
+    if (idx == 0u) {
+        at = t_s(o, cap, at, "Inter-|   Receive");
+        at = t_s(o, cap, at, "                                                |  Transmit\n");
+    } else if (idx == 1u) {
+        at = t_s(o, cap, at, " face |bytes    packets errs drop fifo frame");
+        at = t_s(o, cap, at, " compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+    } else if (idx == 2u) {
+        at = t_s(o, cap, at, "    lo:       0       0    0    0    0     0");
+        at = t_s(o, cap, at, "          0         0        0       0    0    0    0     0       0          0\n");
+    } else {
+        return 0u;
+    }
+    return at;
+}
+
+static uint32_t fmt_net_route(uint32_t idx, char *o, uint32_t cap)
+{
+    if (idx != 0u) { return 0u; }
+    return t_s(o, cap, 0u,
+               "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+}
+
+static uint32_t fmt_net_sock(uint32_t idx, char *o, uint32_t cap)
+{
+    if (idx != 0u) { return 0u; }
+    return t_s(o, cap, 0u,
+               "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+}
+
+/* ---- sys/kernel files ---- */
+static uint32_t fmt_sys_file(uint8_t type, uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+
+    if (idx != 0u) { return 0u; }
+    switch (type) {
+    case PF_SYS_OSRELEASE:
+        at = t_s(o, cap, at, "arkrtos-" ARKRTOS_VERSION_STRING "\n");
+        break;
+    case PF_SYS_OSTYPE:
+        at = t_s(o, cap, at, "ArkRTOS\n");
+        break;
+    case PF_SYS_VERSION:
+        at = t_s(o, cap, at, "Ark RTOS arkrtos " ARKRTOS_VERSION_STRING);
+        at = t_s(o, cap, at, " (build " __DATE__ " " __TIME__ ")\n");
+        break;
+    case PF_SYS_HOSTNAME:
+        at = t_s(o, cap, at, "arkrtos\n");
+        break;
+    default:
+        at = t_u(o, cap, at, (uint32_t)ARKRTOS_TASK_MAX_NUM);
+        at = t_ch(o, cap, at, '\n');
+        break;
+    }
+    return at;
+}
+
+static uint32_t fmt_file(const proc_file_t *pf, uint32_t idx, char *o,
+                         uint32_t cap)
+{
+    switch (pf->type) {
+    case PF_VERSION:    return fmt_version(idx, o, cap);
+    case PF_UPTIME:     return fmt_uptime(idx, o, cap);
+    case PF_MEMINFO:    return fmt_meminfo(idx, o, cap);
+    case PF_CPUINFO:    return fmt_cpuinfo(idx, o, cap);
+    case PF_TASKS:      return fmt_tasks(idx, o, cap);
+    case PF_STAT:       return fmt_stat(idx, o, cap);
+    case PF_LOADAVG:    return fmt_loadavg(idx, o, cap);
+    case PF_VMSTAT:     return fmt_vmstat(idx, o, cap);
+    case PF_FILESYSTEMS:return fmt_filesystems(idx, o, cap);
+    case PF_MOUNTS:     return fmt_mounts(idx, o, cap);
+    case PF_PID_STAT:   return fmt_pid_stat(pf, idx, o, cap);
+    case PF_PID_STATUS: return fmt_pid_status(pf, idx, o, cap);
+    case PF_PID_COMM:   return fmt_pid_comm(pf, idx, o, cap);
+    case PF_PID_CMDLINE:return fmt_pid_cmdline(pf, idx, o, cap);
+    case PF_PID_MAPS:   return 0u;          /* empty: no mappings to report */
+    case PF_NET_DEV:    return fmt_net_dev(idx, o, cap);
+    case PF_NET_ROUTE:  return fmt_net_route(idx, o, cap);
+    case PF_NET_TCP:
+    case PF_NET_UDP:    return fmt_net_sock(idx, o, cap);
+    case PF_SYS_OSRELEASE:
+    case PF_SYS_OSTYPE:
+    case PF_SYS_VERSION:
+    case PF_SYS_HOSTNAME:
+    case PF_SYS_PID_MAX:return fmt_sys_file(pf->type, idx, o, cap);
+    default:            return 0u;
+    }
+}
+
+static uint32_t rec_count(const proc_file_t *pf)
+{
+    switch (pf->type) {
+    case PF_VERSION:    return 1u;
+    case PF_UPTIME:     return 1u;
+    case PF_MEMINFO:    return 16u;
+    case PF_CPUINFO:    return 3u;
+    case PF_TASKS:
         return 2u + ((arkrtos_task_count > 0) ? (uint32_t)arkrtos_task_count : 0u);
-    default:           return 0u;
+    case PF_STAT:       return 7u;
+    case PF_LOADAVG:    return 1u;
+    case PF_VMSTAT:     return 18u;
+    case PF_FILESYSTEMS:return 7u;
+    case PF_MOUNTS: {
+        uint32_t n = 0u;
+        struct ark_vfs_mnt *m = NULL;
+
+        while ((m = ark_vfs_next_mount(m)) != NULL) { (void)m; n++; }
+        return n;
+    }
+    case PF_PID_STAT:   return 1u;
+    case PF_PID_STATUS: return 8u;
+    case PF_PID_COMM:   return 1u;
+    case PF_PID_CMDLINE:return 1u;
+    case PF_PID_MAPS:   return 0u;
+    case PF_NET_DEV:    return 3u;
+    case PF_NET_ROUTE:  return 1u;
+    case PF_NET_TCP:    return 1u;
+    case PF_NET_UDP:    return 1u;
+    case PF_SYS_OSRELEASE:
+    case PF_SYS_OSTYPE:
+    case PF_SYS_VERSION:
+    case PF_SYS_HOSTNAME:
+    case PF_SYS_PID_MAX:return 1u;
+    default:            return 0u;
     }
 }
 
-static uint32_t rec_len(uint8_t kind, uint32_t idx, char *o, uint32_t cap)
+static ark_off_t file_total_len(const proc_file_t *pf)
 {
-    switch (kind) {
-    case PROC_VERSION: return fmt_version(idx, o, cap);
-    case PROC_UPTIME:  return fmt_uptime(idx, o, cap);
-    case PROC_MEMINFO: return fmt_meminfo(idx, o, cap);
-    case PROC_CPUINFO: return fmt_cpuinfo(idx, o, cap);
-    case PROC_TASKS:   return fmt_tasks(idx, o, cap);
-    default:           return 0u;
-    }
-}
-
-static ark_off_t proc_total_len(uint8_t kind)
-{
-    char     line[PROC_LINE_MAX];
+    char      line[PROC_LINE_MAX];
     ark_off_t sum = 0;
-    uint32_t  c = rec_count(kind);
+    uint32_t  c = rec_count(pf);
     uint32_t  i;
 
     for (i = 0u; i < c; i++) {
-        sum += (ark_off_t)rec_len(kind, i, line, (uint32_t)sizeof(line));
+        sum += (ark_off_t)fmt_file(pf, i, line, (uint32_t)sizeof(line));
     }
     return sum;
 }
@@ -385,19 +1312,19 @@ static ark_off_t proc_total_len(uint8_t kind)
  * and is what lets the driver hold no buffer at all.
  * ------------------------------------------------------------------ */
 
-static ark_ssize_t proc_read_range(uint8_t kind, ark_off_t *ppos, void *buf,
-                                   ark_size_t n)
+static ark_ssize_t proc_read_range(const proc_file_t *pf, ark_off_t *ppos,
+                                   void *buf, ark_size_t n)
 {
     char     line[PROC_LINE_MAX];
     char    *b   = (char *)buf;
     ark_off_t pos = *ppos;
     ark_off_t base = 0;
     ark_size_t out = 0u;
-    uint32_t  c = rec_count(kind);
+    uint32_t  c = rec_count(pf);
     uint32_t  i;
 
     for (i = 0u; i < c; i++) {
-        uint32_t  len = rec_len(kind, i, line, (uint32_t)sizeof(line));
+        uint32_t  len = fmt_file(pf, i, line, (uint32_t)sizeof(line));
         ark_off_t end;
 
         if (len == 0u) { continue; }       /* no such record */
@@ -419,6 +1346,36 @@ static ark_ssize_t proc_read_range(uint8_t kind, ark_off_t *ppos, void *buf,
     }
     *ppos = base;      /* end of stream */
     return (ark_ssize_t)out;
+}
+
+/* ------------------------------------------------------------------
+ * Handles.  The core keeps the pointer and never looks inside, so the
+ * layout is entirely ours.  Directory cursors reuse the same type.
+ * ------------------------------------------------------------------ */
+
+struct ark_vfs_file {
+    uint8_t   used;
+    uint8_t   is_dir;
+    uint8_t   type;      /* PD_* for a dir, PF_* for a file */
+    uint32_t  pid;
+    ark_off_t pos;       /* byte offset for a file; scan index for a dir */
+};
+
+static struct ark_vfs_file g_proc_handles[ARK_VFS_MAX_FDS];
+
+static struct ark_vfs_file *proc_handle_alloc(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)ARK_VFS_MAX_FDS; i++) {
+        if (g_proc_handles[i].used == 0u) {
+            ark_p_memset(&g_proc_handles[i], 0,
+                         (ark_size_t)sizeof(g_proc_handles[i]));
+            g_proc_handles[i].used = 1u;
+            return &g_proc_handles[i];
+        }
+    }
+    return NULL;
 }
 
 /* ------------------------------------------------------------------
@@ -445,24 +1402,21 @@ static int32_t procfs_umount(struct ark_vfs_mnt *mnt)
 static int32_t procfs_open(struct ark_vfs_mnt *mnt, const char *rel, int flags,
                            struct ark_vfs_file **out)
 {
+    proc_node_t node;
     struct ark_vfs_file *h;
-    uint32_t i;
+    int32_t rc;
 
     (void)mnt;
-    if (rel[0] == '\0') { return ARK_E_ISDIR; }
-    for (i = 0u; rel[i] != '\0'; i++) {
-        if (rel[i] == '/') { return ARK_E_NOENT; }   /* /proc is flat */
-    }
+    rc = proc_resolve(rel, &node);
+    if (rc != ARK_VFS_OK) { return rc; }
+    if (node.is_dir != 0u) { return ARK_E_ISDIR; }
     if ((flags & ARK_O_ACCMODE) != ARK_O_RDONLY) { return ARK_E_ROFS; }
-    for (i = 0u; i < PROC_FILE_COUNT; i++) {
-        if (ark_p_strcmp(rel, g_proc_names[i]) == 0) { break; }
-    }
-    if (i == PROC_FILE_COUNT) { return ARK_E_NOENT; }
 
     h = proc_handle_alloc();
     if (h == NULL) { return ARK_E_FULL; }
     h->is_dir = 0u;
-    h->kind   = (uint8_t)i;
+    h->type   = node.type;
+    h->pid    = node.pid;
     h->pos    = 0;
     *out = h;
     return ARK_VFS_OK;
@@ -478,19 +1432,26 @@ static int32_t procfs_close(struct ark_vfs_mnt *mnt, struct ark_vfs_file *f)
 
 static ark_ssize_t procfs_read(struct ark_vfs_file *f, void *buf, ark_size_t n)
 {
+    proc_file_t pf;
+
     if ((f == NULL) || (f->is_dir != 0u)) { return ARK_E_BADF; }
     if (buf == NULL) { return ARK_E_INVAL; }
     if (n == 0u) { return 0; }
-    return proc_read_range(f->kind, &f->pos, buf, n);
+    pf.type = f->type;
+    pf.pid  = f->pid;
+    return proc_read_range(&pf, &f->pos, buf, n);
 }
 
 static int32_t procfs_seek(struct ark_vfs_file *f, ark_off_t off, int whence)
 {
+    proc_file_t pf;
     ark_off_t size;
     ark_off_t target;
 
     if ((f == NULL) || (f->is_dir != 0u)) { return ARK_E_BADF; }
-    size = proc_total_len(f->kind);
+    pf.type = f->type;
+    pf.pid  = f->pid;
+    size = file_total_len(&pf);
     if (whence == ARK_SEEK_SET)      { target = off; }
     else if (whence == ARK_SEEK_CUR) { target = f->pos + off; }
     else if (whence == ARK_SEEK_END) { target = size + off; }
@@ -503,46 +1464,70 @@ static int32_t procfs_seek(struct ark_vfs_file *f, ark_off_t off, int whence)
 static int32_t procfs_stat(struct ark_vfs_mnt *mnt, const char *rel,
                            struct ark_vfs_stat *st)
 {
-    uint32_t i;
+    proc_node_t node;
+    int32_t rc;
 
     (void)mnt;
     if (st == NULL) { return ARK_E_INVAL; }
-    if (rel[0] == '\0') {
-        st->mode  = (uint32_t)(ARK_S_IFDIR | ARK_S_DEFAULT_DIR);
-        st->size  = 0;
-        st->mtime = 0u;
-        st->uid   = 0u;
-        st->gid   = 0u;
-        return ARK_VFS_OK;
+    rc = proc_resolve(rel, &node);
+    if (rc != ARK_VFS_OK) { return rc; }
+    st->mtime = 0u;
+    st->uid   = 0u;
+    st->gid   = 0u;
+    if (node.is_dir != 0u) {
+        st->mode = (uint32_t)(ARK_S_IFDIR | ARK_S_DEFAULT_DIR);
+        st->size = 0;
+    } else {
+        proc_file_t pf;
+
+        pf.type = node.type;
+        pf.pid  = node.pid;
+        st->mode = (uint32_t)(ARK_S_IFREG | ARK_S_DEFAULT_FILE);
+        st->size = file_total_len(&pf);
     }
-    for (i = 0u; rel[i] != '\0'; i++) {
-        if (rel[i] == '/') { return ARK_E_NOENT; }
-    }
-    for (i = 0u; i < PROC_FILE_COUNT; i++) {
-        if (ark_p_strcmp(rel, g_proc_names[i]) == 0) {
-            st->mode  = (uint32_t)(ARK_S_IFREG | ARK_S_DEFAULT_FILE);
-            st->size  = proc_total_len((uint8_t)i);
-            st->mtime = 0u;
-            st->uid   = 0u;
-            st->gid   = 0u;
-            return ARK_VFS_OK;
-        }
-    }
-    return ARK_E_NOENT;
+    return ARK_VFS_OK;
 }
 
 static int32_t procfs_opendir(struct ark_vfs_mnt *mnt, const char *rel,
                               struct ark_vfs_file **out)
 {
+    proc_node_t node;
     struct ark_vfs_file *h;
+    int32_t rc;
 
     (void)mnt;
-    if (rel[0] != '\0') { return ARK_E_NOTDIR; }   /* no subdirectories */
+    rc = proc_resolve(rel, &node);
+    if (rc != ARK_VFS_OK) { return rc; }
+    if (node.is_dir == 0u) { return ARK_E_NOTDIR; }
     h = proc_handle_alloc();
     if (h == NULL) { return ARK_E_FULL; }
     h->is_dir = 1u;
+    h->type   = node.type;
+    h->pid    = node.pid;
     h->pos    = 0;
     *out = h;
+    return ARK_VFS_OK;
+}
+
+static int32_t fill_dirent(struct ark_vfs_dirent *ent, const char *name,
+                           uint8_t is_dir, uint32_t type, uint32_t pid)
+{
+    proc_file_t pf;
+    ark_size_t len = ark_p_strlen(name);
+
+    if ((len + 1u) > (ark_size_t)ARK_VFS_NAME_MAX) { return ARK_E_NOENT; }
+    ark_p_strcpy(ent->name, (ark_size_t)ARK_VFS_NAME_MAX, name);
+    ent->uid = 0u;
+    ent->gid = 0u;
+    if (is_dir != 0u) {
+        ent->mode = (uint32_t)(ARK_S_IFDIR | ARK_S_DEFAULT_DIR);
+        ent->size = 0;
+    } else {
+        pf.type = (uint8_t)type;
+        pf.pid  = pid;
+        ent->mode = (uint32_t)(ARK_S_IFREG | ARK_S_DEFAULT_FILE);
+        ent->size = file_total_len(&pf);
+    }
     return ARK_VFS_OK;
 }
 
@@ -553,20 +1538,51 @@ static int32_t procfs_readdir(struct ark_vfs_file *d, struct ark_vfs_dirent *ent
     if ((d == NULL) || (d->is_dir == 0u)) { return ARK_E_NOTDIR; }
     if (ent == NULL) { return ARK_E_INVAL; }
     i = (uint32_t)d->pos;
-    if (i >= PROC_FILE_COUNT) { return ARK_E_NOENT; }   /* end of listing */
-    d->pos = (ark_off_t)(i + 1u);
-    if ((ark_p_strlen(g_proc_names[i]) + 1u) > (ark_size_t)ARK_VFS_NAME_MAX) {
-        /* A name that cannot fit is skipped, not truncated into a wrong one.
-         * With the fixed table above this is unreachable, and it stays here
-         * so an edit cannot turn it into a silent lie. */
-        return ARK_E_NOENT;
+
+    if (d->type == PD_ROOT) {
+        if (i < PROC_ROOT_FIXED) {
+            const struct proc_name_ent *e = &g_root_entries[i];
+
+            d->pos = (ark_off_t)(i + 1u);
+            return fill_dirent(ent, e->name, e->is_dir, e->type, 0u);
+        }
+        {
+            uint32_t pid = 0u;
+            char name[12];
+
+            if (proc_pick_pid(i - PROC_ROOT_FIXED, &pid) == 0) {
+                return ARK_E_NOENT;         /* end of listing */
+            }
+            d->pos = (ark_off_t)(i + 1u);
+            u_to_str(pid, name);
+            return fill_dirent(ent, name, 1u, PD_PID, pid);
+        }
     }
-    ark_p_strcpy(ent->name, (ark_size_t)ARK_VFS_NAME_MAX, g_proc_names[i]);
-    ent->mode = (uint32_t)(ARK_S_IFREG | ARK_S_DEFAULT_FILE);
-    ent->size = proc_total_len((uint8_t)i);
-    ent->uid  = 0u;
-    ent->gid  = 0u;
-    return ARK_VFS_OK;
+    if (d->type == PD_PID) {
+        if (i >= 5u) { return ARK_E_NOENT; }
+        d->pos = (ark_off_t)(i + 1u);
+        return fill_dirent(ent, g_pid_entries[i].name, 0u,
+                           g_pid_entries[i].type, d->pid);
+    }
+    if (d->type == PD_NET) {
+        if (i >= 4u) { return ARK_E_NOENT; }
+        d->pos = (ark_off_t)(i + 1u);
+        return fill_dirent(ent, g_net_entries[i].name, 0u,
+                           g_net_entries[i].type, 0u);
+    }
+    if (d->type == PD_SYS) {
+        if (i >= 1u) { return ARK_E_NOENT; }
+        d->pos = (ark_off_t)(i + 1u);
+        return fill_dirent(ent, g_sys_entries[0].name, 1u,
+                           g_sys_entries[0].type, 0u);
+    }
+    if (d->type == PD_SYS_KERNEL) {
+        if (i >= 5u) { return ARK_E_NOENT; }
+        d->pos = (ark_off_t)(i + 1u);
+        return fill_dirent(ent, g_syskern_entries[i].name, 0u,
+                           g_syskern_entries[i].type, 0u);
+    }
+    return ARK_E_NOENT;
 }
 
 static int32_t procfs_closedir(struct ark_vfs_mnt *mnt, struct ark_vfs_file *d)
@@ -588,7 +1604,7 @@ const ark_vfs_fsdrv_t ark_vfs_arkrtos_procfs = {
     procfs_seek,
     procfs_stat,
     NULL,               /* unlink: nothing to remove                 */
-    NULL,               /* mkdir:  /proc is flat and fixed           */
+    NULL,               /* mkdir:  /proc is fixed                    */
     NULL,               /* rename: a name IS the kernel fact         */
     procfs_opendir,
     procfs_readdir,
@@ -597,7 +1613,7 @@ const ark_vfs_fsdrv_t ark_vfs_arkrtos_procfs = {
     NULL,               /* chown: and no owner to change             */
     NULL,               /* truncate: a generated file has no length  */
     NULL,               /* utimes: a generated file keeps no time    */
-    NULL                /* write_at: generated files are read-only   */
+    NULL                /* write_at: core falls back to open+lseek+write */
 };
 
 #endif  /* ARKRTOS_USE_VFS && ARKRTOS_USE_PROCFS */

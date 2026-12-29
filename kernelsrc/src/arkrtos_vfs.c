@@ -42,6 +42,27 @@ int32 arkrtos_vfs_mount_volume(const char *dev, uint32 offset, uint32 size,
     return ARKRTOS_VFS_ENOSYS;
 }
 
+int32 arkrtos_vfs_mount_fat(const char *dev, uint32 offset, uint32 size,
+                          const char *target)
+{
+    (void)dev; (void)offset; (void)size; (void)target;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_mount_ext2(const char *dev, uint32 offset, uint32 size,
+                           const char *target)
+{
+    (void)dev; (void)offset; (void)size; (void)target;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_format_fat(const char *dev, uint32 offset, uint32 size,
+                           uint8 fat_type, uint8 sectors_per_cluster)
+{
+    (void)dev; (void)offset; (void)size; (void)fat_type; (void)sectors_per_cluster;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
 int32 arkrtos_vfs_umount(const char *target)
 {
     (void)target;
@@ -302,6 +323,16 @@ void arkrtos_vfs_app_task_exit(uint32 task_id)
 #include "ark_vfs.h"
 #include "ark_vfs_ramfs.h"
 #include "ark_vfs_port_arkrtos.h"
+/* 两个新文件系统驱动的头在 ark_vfs/fsdrv/<名字>/ 下；宿主用例的包含面只到
+ * ark_vfs/include、src、port（T129 起的既有口径，不改门禁脚本），所以这里用
+ * 相对源文件的路径，目标构建下照样解析到同一份头。两个后端各有开关，默认关
+ * （新文件系统按需开）；关掉时对应的门面入口回 NOSYS、不引用驱动符号。 */
+#if (ARKRTOS_USE_VFS_FAT == 1)
+#include "../components/ark_vfs/fsdrv/fat/ark_vfs_fat.h"
+#endif
+#if (ARKRTOS_USE_VFS_EXT2 == 1)
+#include "../components/ark_vfs/fsdrv/ext2/ark_vfs_ext2.h"
+#endif
 
 #if (ARKRTOS_USE_VFS_LFS == 1)
 #include "arkrtos_fs.h"
@@ -360,6 +391,16 @@ typedef char arkrtos_vfs_seek_abi_check[((ARKRTOS_VFS_SEEK_SET == 0u) &&
 
 static uint8 g_vfs_ready;
 static char  g_vol_target[ARKRTOS_VFS_PATH_MAX];   /* 空串=没有持久卷 */
+/* FAT/ext2 各自只有一个静态卷状态（fsdrv 的限制），后端窗口也必须活到卸载，
+ * 所以放在静态存储里；target 记下来用于卸载时清槽，防止第二次挂载复用同一后端。 */
+#if (ARKRTOS_USE_VFS_FAT == 1)
+static ark_vfs_port_blk_t g_fat_vol;
+static char g_fat_target[ARKRTOS_VFS_PATH_MAX];   /* 空串=没有 FAT 卷 */
+#endif
+#if (ARKRTOS_USE_VFS_EXT2 == 1)
+static ark_vfs_port_blk_t g_ext2_vol;
+static char g_ext2_target[ARKRTOS_VFS_PATH_MAX];  /* 空串=没有 ext2 卷 */
+#endif
 
 /* ------------------------------------------------------------
  * 小工具
@@ -445,6 +486,12 @@ int32 arkrtos_vfs_init(void)
     }
 
     g_vol_target[0] = '\0';
+#if (ARKRTOS_USE_VFS_FAT == 1)
+    g_fat_target[0] = '\0';
+#endif
+#if (ARKRTOS_USE_VFS_EXT2 == 1)
+    g_ext2_target[0] = '\0';
+#endif
     g_vfs_ready = 1u;
     ARKRTOS_LOGI("vfs", "namespace up: / (ramfs) with /tmp /etc /home /mnt /media, /dev (devfs)");
     return 0;
@@ -559,6 +606,107 @@ int32 arkrtos_vfs_mount_volume(const char *dev, uint32 offset, uint32 size,
 #endif
 }
 
+/* 公共挂载路径：校验就绪/参数与单卷槽位，建块设备窗口后交给 ark_vfs。
+ * fsdrv 只有一个静态卷状态，槽位被占时直接 EXIST，不让第二次挂载复用同一后端。 */
+#if (ARKRTOS_USE_VFS_FAT == 1) || (ARKRTOS_USE_VFS_EXT2 == 1)
+static int32 vfs_mount_other(const char *dev, uint32 offset, uint32 size,
+                             const char *target, const ark_vfs_fsdrv_t *fs,
+                             ark_vfs_port_blk_t *vol, char *slot_target)
+{
+    int32 rc;
+
+    if ((g_vfs_ready == 0u) || (dev == NULL) || (target == NULL) ||
+        (target[0] == '\0') || (fs == NULL))
+    {
+        return ARK_E_INVAL;
+    }
+    if (slot_target[0] != '\0')
+    {
+        return ARK_E_EXIST;
+    }
+    rc = ark_vfs_port_blk_init(vol, dev, offset, size, dev);
+    if (rc != ARK_VFS_OK)
+    {
+        ARKRTOS_LOGE("vfs", "%s window rejected: %d (%s)", fs->name,
+                   (int)rc, ark_vfs_error_name(rc));
+        return rc;
+    }
+    rc = ark_vfs_mount(dev, target, fs, &vol->be, 0u, NULL);
+    if (rc != ARK_VFS_OK)
+    {
+        ARKRTOS_LOGE("vfs", "mount %s at %s failed: %d (%s)", fs->name,
+                   target, (int)rc, ark_vfs_error_name(rc));
+        return rc;
+    }
+    if (p_copy(slot_target, ARKRTOS_VFS_PATH_MAX, target) != 0)
+    {
+        (void)ark_vfs_umount(target);
+        slot_target[0] = '\0';
+        return ARK_E_NAMETOOLONG;
+    }
+    ARKRTOS_LOGI("vfs", "volume %s mounted at %s (%s)", dev, target, fs->name);
+    return ARK_VFS_OK;
+}
+#endif
+
+int32 arkrtos_vfs_mount_fat(const char *dev, uint32 offset, uint32 size,
+                          const char *target)
+{
+#if (ARKRTOS_USE_VFS_FAT == 1)
+    return vfs_mount_other(dev, offset, size, target, &ark_vfs_fat_fsdrv,
+                           &g_fat_vol, g_fat_target);
+#else
+    (void)dev; (void)offset; (void)size; (void)target;
+    return ARKRTOS_VFS_ENOSYS;
+#endif
+}
+
+int32 arkrtos_vfs_mount_ext2(const char *dev, uint32 offset, uint32 size,
+                           const char *target)
+{
+#if (ARKRTOS_USE_VFS_EXT2 == 1)
+    return vfs_mount_other(dev, offset, size, target, &ark_vfs_ext2_fsdrv,
+                           &g_ext2_vol, g_ext2_target);
+#else
+    (void)dev; (void)offset; (void)size; (void)target;
+    return ARKRTOS_VFS_ENOSYS;
+#endif
+}
+
+int32 arkrtos_vfs_format_fat(const char *dev, uint32 offset, uint32 size,
+                           uint8 fat_type, uint8 sectors_per_cluster)
+{
+#if (ARKRTOS_USE_VFS_FAT == 1)
+    ark_vfs_port_blk_t tmp;
+    int32 rc;
+
+    if ((g_vfs_ready == 0u) || (dev == NULL))
+    {
+        return ARK_E_INVAL;
+    }
+    if (g_fat_target[0] != '\0')
+    {
+        return ARK_E_BUSY;
+    }
+    rc = ark_vfs_port_blk_init(&tmp, dev, offset, size, dev);
+    if (rc != ARK_VFS_OK)
+    {
+        ARKRTOS_LOGE("vfs", "fat format window rejected: %d (%s)",
+                   (int)rc, ark_vfs_error_name(rc));
+        return rc;
+    }
+    rc = ark_vfs_fat_format(&tmp.be, fat_type, sectors_per_cluster);
+    if (rc != ARK_VFS_OK)
+    {
+        ARKRTOS_LOGE("vfs", "fat format failed: %d (%s)",
+                   (int)rc, ark_vfs_error_name(rc));
+    }
+    return rc;
+#else
+    (void)dev; (void)offset; (void)size; (void)fat_type; (void)sectors_per_cluster;
+    return ARKRTOS_VFS_ENOSYS;
+#endif
+}
 int32 arkrtos_vfs_umount(const char *target)
 {
     int32 rc;
@@ -579,6 +727,18 @@ int32 arkrtos_vfs_umount(const char *target)
         (void)arkrtos_fs_unmount();
 #endif
     }
+#if (ARKRTOS_USE_VFS_FAT == 1)
+    if ((g_fat_target[0] != '\0') && (p_eq(g_fat_target, target) != 0))
+    {
+        g_fat_target[0] = '\0';
+    }
+#endif
+#if (ARKRTOS_USE_VFS_EXT2 == 1)
+    if ((g_ext2_target[0] != '\0') && (p_eq(g_ext2_target, target) != 0))
+    {
+        g_ext2_target[0] = '\0';
+    }
+#endif
     return ARK_VFS_OK;
 }
 

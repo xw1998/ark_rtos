@@ -124,6 +124,44 @@ uint8 arkrtos_vfs_ready(void);
 int32 arkrtos_vfs_mount_volume(const char *dev, uint32 offset, uint32 size,
                              const char *target);
 
+/**
+* @brief 把一块设备窗口作为 FAT（12/16/32）卷挂到 target。
+* @param dev    已注册的块设备名
+* @param offset 卷在设备内的起始字节
+* @param size   卷长度，0=到设备末尾
+* @param target 挂载点，如 "/mnt/fat"
+* @return 0=成功；ARK_E_INVAL 参数/窗口非法；ARK_E_NOENT 设备不存在；
+*         ARK_E_IO 设备起不来或卷不是 FAT；ARK_E_EXIST 该点已挂或已有 FAT 卷占用；
+*         ARK_E_BUSY 后端被占用；ARK_E_NOSYS 本构建未启用 VFS
+* @note  必须先 arkrtos_vfs_init()。FAT 只有一个静态卷状态，同一时刻只挂一卷；
+*        挂载不格式化：未格式化的窗口返回 ARK_E_IO（或 ARK_E_INVAL）。
+*        该文件系统的 chmod/chown/utimes 无回调，返回 ARK_E_NOSYS。
+*/
+int32 arkrtos_vfs_mount_fat(const char *dev, uint32 offset, uint32 size,
+                          const char *target);
+
+/**
+* @brief 把一块设备窗口作为只读 ext2 卷挂到 target。
+* @return 同 arkrtos_vfs_mount_fat()；任何写/创建/删除返回 ARK_E_ROFS。
+* @note  ext2 只读且只有一个静态卷状态；同样要求先 arkrtos_vfs_init()。
+*/
+int32 arkrtos_vfs_mount_ext2(const char *dev, uint32 offset, uint32 size,
+                           const char *target);
+
+/**
+* @brief 把一块设备窗口格式化成 FAT 卷（破坏性；不留下挂载）。
+* @param dev                  已注册的块设备名
+* @param offset               卷窗口起始字节
+* @param size                 卷窗口长度（0=到设备末尾），至少 64 个 512 B 扇区
+* @param fat_type             0=按容量自动选，12/16/32=指定类型
+* @param sectors_per_cluster  1/2/4/.../128，0 当作 1
+* @return 0=成功；ARK_E_INVAL 参数/几何非法；ARK_E_NOENT 设备不存在；
+*         ARK_E_IO 写入被后端拒绝；ARK_E_BUSY 已有 FAT 卷在挂载；
+*         ARK_E_NOSYS 本构建未启用 VFS
+*/
+int32 arkrtos_vfs_format_fat(const char *dev, uint32 offset, uint32 size,
+                           uint8 fat_type, uint8 sectors_per_cluster);
+
 /** @brief 卸载 target 处的挂载点，并在它是持久卷时同步卸载 littlefs */
 int32 arkrtos_vfs_umount(const char *target);
 

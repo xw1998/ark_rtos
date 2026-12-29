@@ -131,9 +131,93 @@ static const arkrtos_blk_dev_t g_blk_ram =
     blk_ram_erase
 };
 
+
+/* ---- 第二块盘 ram1：RAM 语义（可覆盖写），4 MiB，FAT 卷演示用 ---- */
+static uint8 s_ram1[ARKRTOS_QEMU_BLK_RAM1_SIZE];
+
+static int32 blk_ram1_bringup(void)
+{
+    static uint8 s_one_shot;
+    uint32 i;
+
+    if(s_one_shot == 0u)
+    {
+        for(i = 0u; i < ARKRTOS_QEMU_BLK_RAM1_SIZE; i++)
+        {
+            s_ram1[i] = 0u;
+        }
+        s_one_shot = 1u;
+    }
+    return 0;
+}
+
+static int32 blk_ram1_read(uint32 off, uint8 *buf, uint32 len)
+{
+    uint32 i;
+
+    if((off > ARKRTOS_QEMU_BLK_RAM1_SIZE) || (len > (ARKRTOS_QEMU_BLK_RAM1_SIZE - off)))
+    {
+        return -1;
+    }
+    for(i = 0u; i < len; i++)
+    {
+        buf[i] = s_ram1[off + i];
+    }
+    return 0;
+}
+
+static int32 blk_ram1_write(uint32 off, const uint8 *buf, uint32 len)
+{
+    uint32 i;
+
+    if((off > ARKRTOS_QEMU_BLK_RAM1_SIZE) || (len > (ARKRTOS_QEMU_BLK_RAM1_SIZE - off)))
+    {
+        return -1;
+    }
+    /* RAM 语义：允许覆盖任意字节（FAT 更新 FAT 表与目录项就靠这个）。 */
+    for(i = 0u; i < len; i++)
+    {
+        s_ram1[off + i] = buf[i];
+    }
+    return 0;
+}
+
+static int32 blk_ram1_erase(uint32 off, uint32 len)
+{
+    uint32 i;
+
+    if((off > ARKRTOS_QEMU_BLK_RAM1_SIZE) || (len > (ARKRTOS_QEMU_BLK_RAM1_SIZE - off)))
+    {
+        return -1;
+    }
+    for(i = 0u; i < len; i++)
+    {
+        s_ram1[off + i] = 0xFFu;
+    }
+    return 0;
+}
+
+static const arkrtos_blk_dev_t g_blk_ram1 =
+{
+    ARKRTOS_QEMU_BLK_RAM1_NAME,
+    (uint32)ARKRTOS_QEMU_BLK_RAM1_SIZE,
+    1u,                     /* erase_unit=1：块层要求非 0 的 2 的幂；字节对齐 */
+    blk_ram1_bringup,
+    0,
+    blk_ram1_read,
+    blk_ram1_write,
+    blk_ram1_erase
+};
+
 int32 arkrtos_board_blk_init(void)
 {
-    return arkrtos_blk_register(&g_blk_ram);
+    int32 rc = arkrtos_blk_register(&g_blk_ram);
+
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return arkrtos_blk_register(&g_blk_ram1);
 }
 
 uint32 arkrtos_board_blk_bytes_written(void)

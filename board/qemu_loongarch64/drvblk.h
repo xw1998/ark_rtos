@@ -45,6 +45,12 @@
 /** 擦除单位（与 littlefs 的 block size 一致） */
 #define ARKRTOS_QEMU_BLK_ERASE       (4096u)
 
+/** 第二块盘 ram1：RAM 语义的字节可写块设备（FAT 卷），4 MiB。
+ *  与 ram0 的 NOR 语义不同，写允许覆盖任意字节；erase_unit=1（块层要求
+ *  擦除单位非 0 且为 2 的幂），erase 把区间填 0xFF。 */
+#define ARKRTOS_QEMU_BLK_RAM1_NAME   "ram1"
+#define ARKRTOS_QEMU_BLK_RAM1_SIZE   (4u * 1024u * 1024u)
+
 /**
  * @brief 注册 ram0 到块设备层。
  * @return 0 成功；-1 注册失败（表满 / 名字非法 / 描述符缺项）

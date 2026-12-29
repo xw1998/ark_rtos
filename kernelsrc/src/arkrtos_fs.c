@@ -26,6 +26,7 @@
 #endif
 #include "arkrtos_blk.h"
 #include "arkrtos_hal.h"           /* ARKRTOS_ENTER_CRITICAL / arkrtos_port_cpu_id */
+#include "arkrtos_task.h"          /* arkrtos_kernel_get_time(): 写路径盖 mtime */
 #include "arkrtos_smp_symmetric.h" /* ARKRTOS_SMP_KERNEL_LOCK：内核门面串行化 */
 #include "arkrtos_layout.h"    /* 默认卷三元组：布局层给，本模块不 include 分区头 */
 
@@ -65,6 +66,17 @@
 #define ARKRTOS_FS_NAME_MAX        (32u)
 #define ARKRTOS_FS_FILE_MAX        (8u * 1024u * 1024u)
 #define ARKRTOS_FS_ATTR_MAX        (64u)
+/* Per-entry metadata attribute (permission bits + mtime), same layout as the
+ * standalone littlefs driver in ark_vfs: type 0x41, 8 bytes =
+ * magic(2) + mode(2, little endian) + mtime(4, little endian).  No attribute
+ * on an entry means default permissions and mtime 0. */
+#define ARKRTOS_FS_ATTR_META       (0x41u)
+#define ARKRTOS_FS_META_LEN        (8u)
+#define ARKRTOS_FS_META_MAGIC0     (0x4Du)   /* 'M' */
+#define ARKRTOS_FS_META_MAGIC1     (0x56u)   /* 'V' */
+#define ARKRTOS_FS_PERM_MASK       (0x0FFFu)
+#define ARKRTOS_FS_DEFAULT_FILE_PERM (0x01A4u)  /* 0644 */
+#define ARKRTOS_FS_DEFAULT_DIR_PERM  (0x01EDu)  /* 0755 */
 #define ARKRTOS_FS_BLOCK_CYCLES    (500)   /* wear levelling period, in erases */
 
 
@@ -708,6 +720,165 @@ static int32 fs_impl_stat_path(const char *path, uint32 *size, uint32 *is_dir)
     return 0;
 }
 
+/* Read the metadata attribute of @p path.  Absent/malformed -> default perm
+ * (by entry type) and mtime 0.  Returns 0/-1 (only lfs_stat failure fails). */
+static int32 fs_meta_load(const char *path, uint16 *perm, uint32 *mtime)
+{
+    struct lfs_info info;
+    uint8           v[ARKRTOS_FS_META_LEN];
+    lfs_ssize_t     n;
+    int             err;
+
+    err = lfs_stat(&g_fs.lfs, path, &info);
+
+    if(err != 0)
+    {
+        FS_ERR = err;
+        return ARKRTOS_FS_FAIL;
+    }
+
+    *perm  = (uint16)((info.type == LFS_TYPE_DIR) ? ARKRTOS_FS_DEFAULT_DIR_PERM
+                                                  : ARKRTOS_FS_DEFAULT_FILE_PERM);
+    *mtime = 0u;
+
+    n = lfs_getattr(&g_fs.lfs, path, (uint8)ARKRTOS_FS_ATTR_META, v,
+                    (lfs_size_t)ARKRTOS_FS_META_LEN);
+
+    if((n == (lfs_ssize_t)ARKRTOS_FS_META_LEN) &&
+       (v[0] == ARKRTOS_FS_META_MAGIC0) && (v[1] == ARKRTOS_FS_META_MAGIC1))
+    {
+        *perm  = (uint16)((uint16)v[2] | ((uint16)v[3] << 8));
+        *mtime = (uint32)v[4] | ((uint32)v[5] << 8) |
+                 ((uint32)v[6] << 16) | ((uint32)v[7] << 24);
+    }
+
+    return 0;
+}
+
+/* Write the metadata attribute of @p path (create if absent). */
+static int32 fs_meta_store(const char *path, uint16 perm, uint32 mtime)
+{
+    uint8 v[ARKRTOS_FS_META_LEN];
+    int   err;
+
+    v[0] = ARKRTOS_FS_META_MAGIC0;
+    v[1] = ARKRTOS_FS_META_MAGIC1;
+    v[2] = (uint8)(perm & 0xFFu);
+    v[3] = (uint8)((perm >> 8) & 0xFFu);
+    v[4] = (uint8)(mtime & 0xFFu);
+    v[5] = (uint8)((mtime >> 8) & 0xFFu);
+    v[6] = (uint8)((mtime >> 16) & 0xFFu);
+    v[7] = (uint8)((mtime >> 24) & 0xFFu);
+
+    err = lfs_setattr(&g_fs.lfs, path, (uint8)ARKRTOS_FS_ATTR_META, v,
+                      (lfs_size_t)ARKRTOS_FS_META_LEN);
+
+    if(err != 0)
+    {
+        FS_ERR = err;
+        return ARKRTOS_FS_FAIL;
+    }
+
+    return 0;
+}
+
+/* 写路径盖 mtime（T133）：新建/改写后的文件时间戳取当前开机秒数。
+ * gzip 1.12 对 mtime == 0 报 "file timestamp out of range for gzip format"
+ * 并退 2（WSL 上实测只有 0 会触发），所以看到未盖章的 0 时至少从 1 起。
+ * 尽力而为：盖章失败（例如卸载过程中）不改变写操作本身的成功返回，
+ * 本核错误槽也恢复原值，不把一次成功写污染成一个说不清的失败原因。 */
+static void fs_touch_mtime(const char *path)
+{
+    uint16 p = 0u;
+    uint32 m = 0u;
+    uint32 s;
+    int32  saved_err;
+
+    if((g_fs.mounted == 0u) || (path == 0))
+    {
+        return;
+    }
+    saved_err = FS_ERR;
+    if(fs_meta_load(path, &p, &m) == 0)
+    {
+        s = arkrtos_kernel_get_time() / 1000u;
+        if(s == 0u)
+        {
+            s = 1u;
+        }
+        (void)fs_meta_store(path, p, s);
+    }
+    FS_ERR = saved_err;
+}
+
+static int32 fs_impl_stat_meta(const char *path, uint32 *perm, uint32 *mtime)
+{
+    uint16 p = 0u;
+    uint32 m = 0u;
+
+    if((g_fs.mounted == 0u) || (fs_check_path(path) != 0))
+    {
+        return ARKRTOS_FS_FAIL;
+    }
+
+    if(fs_meta_load(path, &p, &m) != 0)
+    {
+        return ARKRTOS_FS_FAIL;
+    }
+
+    if(perm != 0)
+    {
+        *perm = (uint32)p & ARKRTOS_FS_PERM_MASK;
+    }
+
+    if(mtime != 0)
+    {
+        *mtime = m;
+    }
+
+    return 0;
+}
+
+static int32 fs_impl_chmod(const char *path, uint32 perm)
+{
+    uint16 p = 0u;
+    uint32 m = 0u;
+
+    if((g_fs.mounted == 0u) || (fs_check_path(path) != 0))
+    {
+        return ARKRTOS_FS_FAIL;
+    }
+
+    if(fs_meta_load(path, &p, &m) != 0)
+    {
+        return ARKRTOS_FS_FAIL;
+    }
+
+    /* Keep the stored mtime; only the permission bits change.  The attribute
+     * magic marks presence, so mode 0000 is stored and read back as 0000. */
+    p = (uint16)(perm & ARKRTOS_FS_PERM_MASK);
+    return fs_meta_store(path, p, m);
+}
+
+static int32 fs_impl_utimes(const char *path, uint32 mtime_sec)
+{
+    uint16 p = 0u;
+    uint32 m = 0u;
+
+    if((g_fs.mounted == 0u) || (fs_check_path(path) != 0))
+    {
+        return ARKRTOS_FS_FAIL;
+    }
+
+    if(fs_meta_load(path, &p, &m) != 0)
+    {
+        return ARKRTOS_FS_FAIL;
+    }
+
+    /* Keep the permission bits (defaults are already in p when absent). */
+    return fs_meta_store(path, p, mtime_sec);
+}
+
 static int32 fs_impl_write_file(const char *path, const uint8 *data, uint32 len)
 {
     struct lfs_file_config fcfg;
@@ -754,6 +925,7 @@ static int32 fs_impl_write_file(const char *path, const uint8 *data, uint32 len)
         return ARKRTOS_FS_FAIL;
     }
 
+    fs_touch_mtime(path);
     return 0;
 }
 
@@ -820,14 +992,22 @@ static int32 fs_impl_read_file(const char *path, uint8 *buf, uint32 max, uint32 
  * ============================================================ */
 static int32 fs_stream_close(void)
 {
-    int err;
+    int   err;
+    uint8 was_write;
 
     if(g_fs.stream_mode == ARKRTOS_FS_STREAM_NONE)
     {
         return 0;
     }
 
+    was_write = (g_fs.stream_mode == ARKRTOS_FS_STREAM_WRITE) ? 1u : 0u;
     err = lfs_file_close(&g_fs.lfs, &g_fs.stream);
+    if((err == 0) && (was_write != 0u))
+    {
+        /* 写流盖 mtime 必须在清空 stream_path 之前、关闭之后（属性提交需要
+         * 文件已落盘）。读流不动 mtime。 */
+        fs_touch_mtime(g_fs.stream_path);
+    }
     g_fs.stream_mode = ARKRTOS_FS_STREAM_NONE;
     g_fs.stream_path[0] = '\0';
 
@@ -1012,6 +1192,7 @@ static int32 fs_impl_truncate(const char *path, uint32 size)
         return ARKRTOS_FS_FAIL;
     }
 
+    fs_touch_mtime(path);
     return 0;
 }
 
@@ -1204,6 +1385,7 @@ static int32 fs_impl_write_at(const char *path, const uint8 *buf, uint32 len, ui
         return ARKRTOS_FS_FAIL;
     }
 
+    fs_touch_mtime(path);
     return 0;
 }
 
@@ -1451,6 +1633,33 @@ int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
     return rc;
 }
 
+int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mtime)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_stat_meta(path, perm, mtime);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_chmod(const char *path, uint32 perm)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_chmod(path, perm);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_utimes(path, mtime_sec);
+
+    fs_exit(irq);
+    return rc;
+}
+
 int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len)
 {
     uint32 irq = fs_enter();
@@ -1655,6 +1864,28 @@ int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
     (void)path;
     (void)size;
     (void)is_dir;
+    return ARKRTOS_FS_FAIL;
+}
+
+int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mtime)
+{
+    (void)path;
+    (void)perm;
+    (void)mtime;
+    return ARKRTOS_FS_FAIL;
+}
+
+int32 arkrtos_fs_chmod(const char *path, uint32 perm)
+{
+    (void)path;
+    (void)perm;
+    return ARKRTOS_FS_FAIL;
+}
+
+int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec)
+{
+    (void)path;
+    (void)mtime_sec;
     return ARKRTOS_FS_FAIL;
 }
 

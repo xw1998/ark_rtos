@@ -73,6 +73,15 @@ uint32 arkrtos_port_cpu_id(void)
     return 0u;
 }
 
+/* 写路径盖 mtime 用的内核毫秒计数（T133）：宿主恒报 1 秒（非 0，落在
+ * 文件时间戳的合法范围内），固定值让盖章结果可预测。 */
+uint32 arkrtos_kernel_get_time(void);
+
+uint32 arkrtos_kernel_get_time(void)
+{
+    return 1000u;
+}
+
 /* ------------------------------------------------------------
  * RAM 闪存：一块数组 + NOR 的编程规则
  *
