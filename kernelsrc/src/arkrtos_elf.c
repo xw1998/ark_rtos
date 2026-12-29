@@ -644,6 +644,37 @@ static uint32 elf_space_capacity(void)
 #endif
 }
 
+#if (ARKRTOS_USE_PAGING == 1)
+/* 回收「已经没有活任务绑定」的空间帧（T132 帧池耗尽根因）。
+ *
+ * fork 出来的子进程退出后空间会变死，但帧只在「这个空间下一次被选中去装
+ * 新程序」时才还（见 exec_space_env / elf_fork_common 里的 release）。板级
+ * 有 4 个空间时，一次 flex 并发 3 个子进程会在池里留下死亡空间占着上千帧；
+ * bison 再 fork 时池只剩 730 帧，子进程 execve 的 COW 复制与后续按需装载
+ * 直接吃空池子 -> la_pg_cow_break 失败 -> 致命。
+ * 因此在 fork/exec 要新空间之前，把所有没有活任务绑定的空间都还掉。
+ * 退出码与台账不受影响：release 只动端口帧账本，s_elf_task/s_elf_info 原样，
+ * 所以「等待退出码宽限期」里的空间也可以还帧（槽位不会被提前征用）。
+ * 跳过 keep：fork 的父空间此刻正被使用（也必然被 task_live 判成活，双保险）。 */
+static void elf_release_dead_spaces(uint32 keep)
+{
+    uint32 i;
+
+    for(i = 0u; i < elf_space_capacity(); i++)
+    {
+        if(i == keep)
+        {
+            continue;
+        }
+        if(arkrtos_paging_space_task_live(i) != 0u)
+        {
+            continue;
+        }
+        (void)arkrtos_paging_space_release(i);
+    }
+}
+#endif
+
 /* ---------------------------------------------------------------- 内部 */
 
 static int32 elf_read_exact(const char *path, uint8 *buf, uint32 len, uint32 off)
@@ -747,6 +778,7 @@ static int32 elf_copy_to_window(uint32 space, const char *path,
             (void)arc_;
         }
         elf_memcpy((uint8 *)(unsigned long)(va + done), stage, n);
+        arkrtos_port_paging_exec_keep(va + done, n);
         ARKRTOS_EXIT_CRITICAL(crit_);
         done += n;
     }
@@ -767,6 +799,7 @@ static void elf_zero_window(uint32 space, unsigned long va, uint32 len)
         if(arkrtos_paging_space_activate(space) == 0)
         {
             elf_memzero((uint8 *)(unsigned long)va, len);
+            arkrtos_port_paging_exec_keep(va, len);
         }
         ARKRTOS_EXIT_CRITICAL(crit_);
     }
@@ -778,9 +811,12 @@ static void elf_zero_window(uint32 space, unsigned long va, uint32 len)
  * —— 实测 xargs fork 后子进程 exec tree，ld.so 在 dl_main 断言
  * `_dl_rtld_map.l_prev->l_next == _dl_rtld_map.l_next` 上炸（exit 123）。
  * 所以在真正落笔之前先把可执行区（[win_base, stack_bottom)，含堆/mmap 区）里
- * 所有已驻留的页就地清零（arkrtos_port_paging_discard，与 MAP_FIXED 同一套
+ * 所有已驻留的页就地清零（arkrtos_port_paging_exec_clear，与 MAP_FIXED 同一套
  * 语义）：COW 共享的对先拷一份再清，父空间不受影响；不还帧，也不碰
- * [stack_bottom, argv_start) 的用户栈/trap 帧区（内核正跑在那上面）。
+ * [stack_bottom, argv_start) 的用户栈/trap 帧区。
+ * T132：clone/vfork 子任务的 child_stack 可以落在可执行区里（trap 帧与内核
+ * C 栈也在那里），port 会把当前内核栈活区那几页跳过并延迟到 trap 出口再清
+ * （见 arkrtos_port.c 的延迟清零注释），不会把正跑着的内核栈抹成 0。
  * 不能用 arkrtos_paging_space_release：本 port 在「当前空间 + sp 在窗口内」时
  * 直接回 -3（execve 正跑在窗口里的内核栈上），那会是一次空操作。
  * 调用点必须放在校验（量镜像、判范围）之后、第一次写窗口之前：校验不过时旧
@@ -804,7 +840,7 @@ static void elf_reset_space(uint32 space, unsigned long win_base,
     {
         return;
     }
-    (void)arkrtos_port_paging_discard(win_base, len);
+    (void)arkrtos_port_paging_exec_clear(win_base, len);
 }
 #endif /* ARKRTOS_USE_PAGING */
 
@@ -2803,6 +2839,12 @@ int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[],
         *p_space = 0u;
     }
 
+    /* 先把死亡空间（没有活任务绑定）的帧还回池子，再挑空空间：
+     * 否则上一轮 fork 的子进程占着的帧还在，装载新程序会撞上帧池空。 */
+#if (ARKRTOS_USE_PAGING == 1)
+    elf_release_dead_spaces(elf_space_capacity());
+#endif
+
     /* 空间全占着时返回 BUSY —— 与 U-1 之前"窗口被占"是同一个语义，
      * 只是判据从"有没有一个实例"变成"还有没有空空间"。 */
     for(space = 0u; space < elf_space_capacity(); space++)
@@ -2894,26 +2936,35 @@ int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[],
 static uint32 s_elf_fork_scratch[ELF_FORK_SCRATCH_WORDS];
 
 /**
-* @brief 复制当前任务（U-19：Linux clone/fork 的内核落地）
+* @brief fork / vfork 共用实现（U-19 + T132）
+* @param p_svc_ctx    当前任务这次系统调用的 trap 帧（同时是子空间里的同一 VA）
+* @param child_stack  0 = 子帧落在父帧的同一 VA（fork）；非 0 = 子帧造在
+*                     child_stack 顶下（CLONE_VM|CLONE_VFORK，vfork 形态）
+* @param p_child_task  可为 0；成功时写回子任务号
+* @param p_child_space 可为 0；成功时写回子任务绑定的空间号
 * @details 实现顺序刻意是「先复制、后注册」：
 *            1) 挑一个没有活实例、且不是父自己的空间；
 *            2) 先释放它上一轮的帧（一定没有活实例），再整份复制父空间；
-*            3) 把父这次系统调用的 trap 帧写成子空间里的同一 VA，a0 = 0；
-*            4) 最后才在一个临界区里注册任务、把 TCB 的窗口/栈/入口全部
-*               改成父的值、绑定空间。
+*            3) 把父这次系统调用的 trap 帧写成子空间里的同一 VA（a0 = 0），
+*               或按 child_stack 在子栈顶下造帧（SP = child_stack、a0 = 0）；
+*            4) 最后才在一个临界区里注册任务、把 TCB 的窗口/栈/入口改成
+*               子任务自己的值、绑定空间。
 *          顺序不能反：register 会把任务直接挂进就绪集，而「降权 / 窗口
 *          写回 / 绑定」是它之后的事 —— 被 tick 切走就会得到一个跑在错帧
 *          上的半配置任务（与装载器那条路径同一个坑，见 elf_start_task）。
 *          前三步都可回滚（失败就把子空间还回池子）；第四步之后不再失败。
+*          child_stack 非 0 时栈字段沿用线程写法（只给栈顶、栈大小记 0、
+*          不布防栈底保护字），并在 bind_task 之后再写 stack_ptr（帧 VA）。
 */
-int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
-                       uint32 *p_child_space)
+static int32 elf_fork_common(void *p_svc_ctx, unsigned long child_stack,
+                             int32 *p_child_task, uint32 *p_child_space)
 {
     uint32 parent_space;
     uint32 space;
     uint32 crit;
     int32  parent_id = arkrtos_current_task_id;
     arkrtos_task_t *p_parent;
+    unsigned long frame_va = 0ul;
     int32  rc;
     int32  id;
 
@@ -2953,6 +3004,11 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
     return ARKRTOS_ELF_ERR_PARAM;
 #endif
 
+#if (ARKRTOS_USE_PAGING == 1)
+    /* 同 exec_space_env：先把死亡空间的帧还回池子，新子空间才有帧可复制。 */
+    elf_release_dead_spaces(parent_space);
+#endif
+
     for(space = 0u; space < elf_space_capacity(); space++)
     {
         if((space != parent_space) && (elf_slot_live(space) == 0)
@@ -2979,7 +3035,15 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
         return (rc == -2) ? ARKRTOS_ELF_ERR_BUSY : ARKRTOS_ELF_ERR_NOMEM;
     }
 
-    rc = arkrtos_port_paging_clone_frame(p_svc_ctx, space);
+    if(child_stack == 0ul)
+    {
+        rc = arkrtos_port_paging_clone_frame(p_svc_ctx, space);
+    }
+    else
+    {
+        rc = arkrtos_port_paging_thread_frame(p_svc_ctx, space, child_stack,
+                                              0ul, &frame_va);
+    }
     if(rc != 0)
     {
         (void)arkrtos_paging_space_release(space);
@@ -3013,21 +3077,40 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
 #if (ARKRTOS_USE_APP_QUOTA == 1)
         p_child->app_owner    = p_parent->app_owner;   /* 同一个 App 的额度 */
 #endif
-        p_child->stack_bottom = p_parent->stack_bottom;
-        p_child->stack_top    = p_parent->stack_top;
-        p_child->stack_size   = p_parent->stack_size;
         p_child->entry        = p_parent->entry;
-        /* 子任务恢复的现场就是那一帧：同一个 VA 在子空间里指向子自己的
-         * 拷贝（clone_frame 已经把 a0 改成 0）。 */
-        p_child->stack_ptr    = (unsigned long)p_svc_ctx;
+        if(child_stack == 0ul)
+        {
+            p_child->stack_bottom = p_parent->stack_bottom;
+            p_child->stack_top    = p_parent->stack_top;
+            p_child->stack_size   = p_parent->stack_size;
+            /* 子任务恢复的现场就是那一帧：同一个 VA 在子空间里指向子自己的
+             * 拷贝（clone_frame 已经把 a0 改成 0）。 */
+            p_child->stack_ptr    = (unsigned long)p_svc_ctx;
 #if (ARKRTOS_USE_STACK_USAGE == 1)
-        p_child->stack_peak_low = p_parent->stack_peak_low;
+            p_child->stack_peak_low = p_parent->stack_peak_low;
 #endif
 #if (ARKRTOS_USE_STACK_GUARD == 1)
-        /* 栈底保护字在窗口里，复制空间时一起带过来了；这里只登记「可查」。 */
-        p_child->stack_guard_armed    = 1u;
-        p_child->stack_guard_reported = 0u;
+            /* 栈底保护字在窗口里，复制空间时一起带过来了；这里只登记「可查」。 */
+            p_child->stack_guard_armed    = 1u;
+            p_child->stack_guard_reported = 0u;
 #endif
+        }
+        else
+        {
+            /* vfork 形态：调用方另给了一条栈（与线程同口径 —— 只知道栈顶，
+             * 不知道栈底），帧造在那条栈顶下（thread_frame 负责）。 */
+            p_child->stack_top    = child_stack;
+            p_child->stack_bottom = (uint32 *)0;
+            p_child->stack_size   = 0u;
+            p_child->stack_ptr    = (unsigned long)p_svc_ctx;
+#if (ARKRTOS_USE_STACK_USAGE == 1)
+            p_child->stack_peak_low = child_stack;
+#endif
+#if (ARKRTOS_USE_STACK_GUARD == 1)
+            p_child->stack_guard_armed    = 0u;
+            p_child->stack_guard_reported = 0u;
+#endif
+        }
 #if (ARKRTOS_USE_EXIT_CODE == 1)
         p_child->exit_code     = 0;
         p_child->exit_code_set = 0u;
@@ -3036,6 +3119,12 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
         arkrtos_mpu_build_task(p_child);
 #endif
         (void)arkrtos_paging_bind_task(p_child, space);
+        if(child_stack != 0ul)
+        {
+            /* 与线程同一理由：bind_task 可能按初始帧重造现场，帧 VA 在它
+             * 之后才写进 stack_ptr。 */
+            p_child->stack_ptr = frame_va;
+        }
     }
 
     /* 台账：子空间如实登记。s_elf_last **不动** —— 「上一次装载读数」问的
@@ -3087,6 +3176,40 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
     }
 
     return ARKRTOS_ELF_OK;
+}
+
+/**
+* @brief 复制当前任务（U-19：Linux clone/fork 的内核落地）
+* @details 见 elf_fork_common；child_stack == 0，子帧与父帧同一 VA。
+* @note 只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。
+*/
+int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
+                       uint32 *p_child_space)
+{
+    return elf_fork_common(p_svc_ctx, 0ul, p_child_task, p_child_space);
+}
+
+/**
+* @brief 复制当前任务并让子任务从指定的用户栈起跑（T132：CLONE_VM|CLONE_VFORK）
+* @param p_svc_ctx    当前任务这次系统调用的 trap 帧（模板）
+* @param child_stack  子任务的用户栈顶（非 0、16 字节对齐）
+* @param p_child_task  可为 0；成功时写回子任务号
+* @param p_child_space 可为 0；成功时写回子任务绑定的空间号
+* @return 同 arkrtos_elf_fork；child_stack 为 0 或未对齐时 PARAM
+* @details 与 arkrtos_elf_fork 走同一条「挑空间 / 复制 / 登记 / 台账」路径，
+*          唯一差别是子初始帧造在子空间里 child_stack - 帧长（SP =
+*          child_stack、a0 = 0、其余寄存器继承父）。这是 fork 复制语义，
+*          不是真正共享地址空间的 vfork（父子各一份空间，边界见 T132 判据）。
+* @note 只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。
+*/
+int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stack,
+                             int32 *p_child_task, uint32 *p_child_space)
+{
+    if((child_stack == 0ul) || ((child_stack & 15ul) != 0ul))
+    {
+        return ARKRTOS_ELF_ERR_PARAM;
+    }
+    return elf_fork_common(p_svc_ctx, child_stack, p_child_task, p_child_space);
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 

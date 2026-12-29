@@ -1823,6 +1823,34 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
     }
     return ARKRTOS_ELF_OK;
 }
+
+/* T132：成对 CLONE_VM|CLONE_VFORK 的装载入口（另给一条子栈）。 */
+int32   g_elf_fork_stack_calls;
+int32   g_elf_fork_stack_rc = ARKRTOS_ELF_OK;
+int32   g_elf_fork_stack_child = 2;
+uint32  g_elf_fork_stack_space;
+unsigned long g_elf_fork_stack_arg;
+
+int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stack,
+                             int32 *p_child_task, uint32 *p_child_space)
+{
+    (void)p_svc_ctx;
+    g_elf_fork_stack_calls++;
+    g_elf_fork_stack_arg = child_stack;
+    if(g_elf_fork_stack_rc != ARKRTOS_ELF_OK)
+    {
+        return g_elf_fork_stack_rc;
+    }
+    if(p_child_task != 0)
+    {
+        *p_child_task = g_elf_fork_stack_child;
+    }
+    if(p_child_space != 0)
+    {
+        *p_child_space = g_elf_fork_stack_space;
+    }
+    return ARKRTOS_ELF_OK;
+}
 #endif
 
 #if (ARKRTOS_USE_LINUX_SCHED == 1)
@@ -26370,6 +26398,111 @@ static void t_t13(t_ctx *c)
     (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL,
            "T13: clone3 线程形态（本档没线程）-> EINVAL");
+
+    /* ================= T132：clone / clone3 的 CLONE_VM|CLONE_VFORK ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_stack_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_stack_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    g_elf_fork_stack_child = 2;
+    g_elf_fork_stack_space = 4u;
+    g_elf_fork_stack_arg = 0ul;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+
+    (void)call5(c, T_NR_CLONE, 0x4111UL, 0x10000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T132: clone(SIGCHLD|VM|VFORK, 对齐 child_stack) 回子任务号");
+    ck_u((unsigned long)g_elf_fork_stack_calls, 1u,
+         "T132: VM|VFORK 走 fork_stack 入口");
+    ck_u((unsigned long)g_elf_fork_calls, 0u, "T132: 不调 fork 入口");
+    ck_u(g_elf_fork_stack_arg, 0x10000UL, "T132: child_stack 原样传给入口");
+    (void)call5(c, T_NR_CLONE, 0x4111UL, 0x10008UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T132: child_stack 未 16 对齐 -> EINVAL");
+    ck_u((unsigned long)g_elf_fork_stack_calls, 1u,
+         "T132: 未对齐不调入口");
+    (void)call5(c, T_NR_CLONE, 0x4111UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T132: VM|VFORK 且 child_stack==0 走原 fork 路径");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T132: 调 fork 入口");
+    ck_u((unsigned long)g_elf_fork_stack_calls, 1u, "T132: 不调 fork_stack");
+    (void)call5(c, T_NR_CLONE, 0x4000UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T132: 只带 CLONE_VFORK -> EINVAL");
+    (void)call5(c, T_NR_CLONE, 0x4000UL, 0x10000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T132: 只带 CLONE_VFORK + 栈 -> EINVAL");
+    {
+        static const int32 t132_rcs[3] =
+        {
+            (int32)ARKRTOS_ELF_ERR_BUSY,
+            (int32)ARKRTOS_ELF_ERR_NOMEM,
+            (int32)ARKRTOS_ELF_ERR_PARAM
+        };
+        static const int32 t132_want[3] = { -T_EAGAIN, -T_ENOMEM, -T_EINVAL };
+        uint32 k;
+
+        for(k = 0u; k < 3u; k++)
+        {
+            g_elf_fork_stack_rc = t132_rcs[k];
+            (void)call5(c, T_NR_CLONE, 0x4111UL, 0x10000UL, 0UL, 0UL, 0UL);
+            ck_ret(c, t132_want[k], "T132: fork_stack 失败映射沿用 lx_fork_errno");
+        }
+        g_elf_fork_stack_rc = ARKRTOS_ELF_OK;
+    }
+
+    /* clone3 非线程 VM|VFORK 的 stack/stack_size 语义。
+     * 前一段已成功占掉 2 个子进程槽，clone3 还要再成功 2 次，
+     * 先重建上下文把 s_child[] 清空（reset 会清记账槽）。 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_stack_calls = 0;
+    g_elf_fork_child = 2;
+    g_elf_fork_stack_child = 2;
+    g_elf_fork_stack_space = 4u;
+    g_elf_fork_stack_arg = 0ul;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    for(i = 0u; i < 88u; i++)
+    {
+        g_user[T13_CLONE3_OFF + i] = 0u;
+    }
+    u_put64(T13_CLONE3_OFF + 0u, 0x4100ull);       /* CLONE_VM|CLONE_VFORK */
+    u_put64(T13_CLONE3_OFF + 32u, 17ull);          /* exit_signal = SIGCHLD */
+    u_put64(T13_CLONE3_OFF + 40u, 0x22000000ull);  /* stack */
+    u_put64(T13_CLONE3_OFF + 48u, 0x2000ull);      /* stack_size */
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, 2, "T132: clone3 VM|VFORK stack+size 回子任务号");
+    ck_u(g_elf_fork_stack_arg, 0x22002000UL, "T132: clone3 子栈顶 = stack+size");
+    u_put64(T13_CLONE3_OFF + 48u, 0ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, 2, "T132: clone3 VM|VFORK 仅 stack 回子任务号");
+    ck_u(g_elf_fork_stack_arg, 0x22000000UL, "T132: clone3 仅 stack 视作栈顶");
+    u_put64(T13_CLONE3_OFF + 40u, 0ull);
+    u_put64(T13_CLONE3_OFF + 48u, 0x2000ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T132: clone3 VM|VFORK stack==0 size!=0 -> EINVAL");
+    u_put64(T13_CLONE3_OFF + 40u, 0xFFFFFFFFFFFFF000ull);
+    u_put64(T13_CLONE3_OFF + 48u, 0x2000ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T132: clone3 VM|VFORK stack+size 回绕 -> EINVAL");
+    u_put64(T13_CLONE3_OFF + 40u, 0ull);
+    u_put64(T13_CLONE3_OFF + 48u, 0ull);
+    g_elf_fork_calls = 0;
+    g_elf_fork_stack_calls = 0;
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, 2, "T132: clone3 VM|VFORK 无栈走 fork 路径");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T132: clone3 无栈调 fork 入口");
+    ck_u((unsigned long)g_elf_fork_stack_calls, 0u,
+         "T132: clone3 无栈不调 fork_stack");
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "T132: clone3 VM|VFORK size=64 同样可用");
 
     /* ---------------- wait4 ---------------- */
     fresh(c);

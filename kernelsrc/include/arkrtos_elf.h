@@ -238,6 +238,21 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
 * @note 只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。 */
 int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
                        uint32 *p_child_space);
+
+/**
+* @brief 复制当前任务并让子任务从指定用户栈起跑（T132：CLONE_VM|CLONE_VFORK）
+* @param p_svc_ctx    当前任务这次系统调用的 trap 帧（模板）
+* @param child_stack  子任务用户栈顶（非 0、16 字节对齐）
+* @param p_child_task  可为 0；成功时写回子任务号
+* @param p_child_space 可为 0；成功时写回子任务绑定的空间号
+* @return 同 arkrtos_elf_fork；child_stack 为 0 或未对齐时 PARAM
+* @details 走与 arkrtos_elf_fork 同一条「挑空间 / 复制 / 登记 / 台账」路径，
+*          差别只在子初始帧：造在子空间里 child_stack - 帧长（SP = child_stack、
+*          a0 = 0、其余寄存器继承父）。这是 fork 复制语义，不共享地址空间，
+*          也不挂起父进程（边界见 T132 判据）。
+* @note 只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。 */
+int32 arkrtos_elf_fork_stack(void *p_svc_ctx, unsigned long child_stack,
+                             int32 *p_child_task, uint32 *p_child_space);
 #endif
 
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
@@ -360,6 +375,7 @@ void arkrtos_elf_note_task_exit(int32 task_id, int32 code);
 #define arkrtos_elf_last_space()                ((int32)(-1))
 #define arkrtos_elf_exec_replace(p, c, v, en, ev, i, t)  ((int32)(-1))
 #define arkrtos_elf_fork(ctx, t, sp)            ((int32)(-1))
+#define arkrtos_elf_fork_stack(ctx, cs, t, sp)  ((int32)(-1))
 #define arkrtos_elf_thread(ctx, cs, ct, t)      ((int32)(-1))
 #define arkrtos_elf_info(out)                   ((int32)(-1))
 #define arkrtos_elf_info_space(space, out)      ((int32)(-1))

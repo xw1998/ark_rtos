@@ -1160,6 +1160,9 @@ static uint32 lx_nr_norm(uint32 nr)
  * （CLONE_VM / VFORK / NEW* / SETTLS 等）出现仍然 -EINVAL。 */
 #define LX_CLONE_FORK_OK    (LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | \
                              LX_CLONE_CHILD_CLEARTID)
+/* T132：成对的 CLONE_VM|CLONE_VFORK（glibc posix_spawn 的 vfork 形态）走
+ * 「复制空间 + 子栈顶造帧」；只给其中一位仍 -EINVAL（见 lx_clone_core）。 */
+#define LX_CLONE_VFORK_OK   (LX_CLONE_VM | LX_CLONE_VFORK)
 #define LX_WNOHANG                  (1u)
 #define LX_WUNTRACED                (2u)
 #define LX_WSTOPPED                 (2u)        /* waitid：与 WUNTRACED 同值 */
@@ -26149,13 +26152,18 @@ static void lx_thread_group_exit(int32 code)
 #endif /* ARKRTOS_USE_LINUX_THREAD == 1 */
 
 /**
-* @brief clone(2)：只做 fork，不做线程
+* @brief clone(2)：fork 与成对 CLONE_VM|CLONE_VFORK，不做线程
 * @details 接受 CSIGNAL 为 0 或 SIGCHLD，以及 CLONE_PARENT_SETTID /
 *          CLONE_CHILD_SETTID / CLONE_CHILD_CLEARTID（glibc 的 fork 发
-*          SIGCHLD|CHILD_SETTID|CHILD_CLEARTID）；child_stack == 0。
+*          SIGCHLD|CHILD_SETTID|CHILD_CLEARTID）。
+*          T132 起另接受成对的 CLONE_VM|CLONE_VFORK：此时 child_stack 必须
+*          非 0 且 16 字节对齐，子初始帧造在 child_stack 顶下（走
+*          arkrtos_elf_fork_stack；按 fork 复制语义，不共享地址空间）；
+*          child_stack == 0 的 fork 形态保持原路径。只给 CLONE_VM 或只给
+*          CLONE_VFORK 仍 -EINVAL；CLONE_THREAD / CLONE_SETTLS / CLONE_FILES
+*          等一律 -EINVAL。
 *          CHILD_SETTID 写的是**子空间**那一份（fork 的副本），父内存不动；
-*          CLEARTID 登记到子任务退出时清零。CLONE_VM / CLONE_THREAD /
-*          CLONE_VFORK / CLONE_SETTLS / CLONE_FILES 等一律 -EINVAL。
+*          CLEARTID 登记到子任务退出时清零。
 *          成功时父返回子 pid（任务号），子返回 0（那一格已经在子帧里改好）。
 */
 static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
@@ -26184,11 +26192,20 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
         return lx_clone_thread(p_ctx, flags, child_stack, ptid, ctid, tls);
     }
 #endif
-    if((child_stack != 0ul) ||
-       ((flags & ~((uint32)0xFFu | (uint32)LX_CLONE_FORK_OK)) != 0u) ||
+    if(((flags & ~((uint32)0xFFu | (uint32)LX_CLONE_FORK_OK |
+                   (uint32)LX_CLONE_VM | (uint32)LX_CLONE_VFORK)) != 0u) ||
        (((flags & 0xFFu) != 0u) &&
-        ((flags & 0xFFu) != (uint32)LX_SIGCHLD_FLAG)))
+        ((flags & 0xFFu) != (uint32)LX_SIGCHLD_FLAG)) ||
+       (((flags & (uint32)LX_CLONE_VM) != 0u) !=
+        ((flags & (uint32)LX_CLONE_VFORK) != 0u)))
     {
+        return -LX_EINVAL;      /* 未实现的位 / 只给 VM 或只给 VFORK */
+    }
+    if((child_stack != 0ul) &&
+       (((flags & (uint32)LX_CLONE_VM) == 0u) ||
+        ((child_stack & 15ul) != 0ul)))
+    {
+        /* 没有 VM|VFORK 就不许另给栈（fork 继承父栈）；给了栈必须 16 对齐。 */
         return -LX_EINVAL;
     }
 
@@ -26239,7 +26256,14 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     }
 #endif
 
-    rc = arkrtos_elf_fork(p_ctx, &child, &space);
+    if(child_stack != 0ul)
+    {
+        rc = arkrtos_elf_fork_stack(p_ctx, child_stack, &child, &space);
+    }
+    else
+    {
+        rc = arkrtos_elf_fork(p_ctx, &child, &space);
+    }
     if(rc != ARKRTOS_ELF_OK)
     {
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -26312,10 +26336,12 @@ static int32 lx_clone(void *p_ctx)
  * 摆放方式：exit_signal 是独立字段（不是 flags 里的一位）、栈是「基址 + 长度」。
  * 支持：size ≥ 64（短读按 -EINVAL 拒，与 Linux 同）、flags 只认低 32 位与
  *       lx_clone_core 认得的那几个位、exit_signal 只认 0 / SIGCHLD、
- *       stack + stack_size（线程形态）、tls、child_tid/parent_tid。
+ *       stack + stack_size（线程形态；T132 起成对的 CLONE_VM|CLONE_VFORK
+ *       非线程形态也认，stack!=0 时按栈顶语义）、tls、child_tid/parent_tid。
  * 如实拒绝（-EINVAL）：size < 64、flags 高 32 位非 0、CLONE_PIDFD（本层没有
  *       pidfd 与 clone 的联动）、set_tid / set_tid_size、cgroup、
- *       非线程形态下 stack/stack_size 非 0。
+ *       非 VM|VFORK 非线程形态下 stack/stack_size 非 0、VM|VFORK 下
+ *       stack==0 但 stack_size!=0。
  * ------------------------------------------------------------------------- */
 #define LX_CLONE_ARGS_VER0              (64u)
 #define LX_CLONE_ARGS_MAX               (88u)
@@ -26410,11 +26436,39 @@ static int32 lx_clone3(void *p_ctx)
     }
     else
     {
-        /* 非线程形态（fork 那一档）：clone3 要求栈是 0 —— 子进程继承父的
-         * 全部映射，没有「另给一条栈」这回事。 */
-        if((stack != 0ull) || (stack_size != 0ull))
+        if((f & (uint32)LX_CLONE_VM) != 0u || (f & (uint32)LX_CLONE_VFORK) != 0u)
         {
-            return -LX_EINVAL;
+            /* T132：成对 VM|VFORK（未成对时 lx_clone_core 回 EINVAL）按
+             * glibc 口径取子栈顶：stack+stack_size / 仅 stack / 皆 0 视同
+             * 未给栈；stack==0 但给了长度是无意义参数。 */
+            if(stack == 0ull)
+            {
+                if(stack_size != 0ull)
+                {
+                    return -LX_EINVAL;
+                }
+            }
+            else if(stack_size == 0ull)
+            {
+                child_stack = (unsigned long)stack;
+            }
+            else
+            {
+                if((stack + stack_size) < stack)
+                {
+                    return -LX_EINVAL;     /* 回绕 */
+                }
+                child_stack = (unsigned long)(stack + stack_size);
+            }
+        }
+        else
+        {
+            /* 非线程形态（fork 那一档）：clone3 要求栈是 0 —— 子进程继承父的
+             * 全部映射，没有「另给一条栈」这回事。 */
+            if((stack != 0ull) || (stack_size != 0ull))
+            {
+                return -LX_EINVAL;
+            }
         }
         if(exit_signal == (lx_u64)LX_SIGCHLD_FLAG)
         {

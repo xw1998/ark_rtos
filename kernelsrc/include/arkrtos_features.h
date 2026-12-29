@@ -493,8 +493,10 @@
  * 与打开本开关之前逐字节相同），1 = 给 Linux ABI 用户任务补上「复制一份
  * 地址空间继续跑」这件事：
  *
- *   - clone(220) 只接受 flags == 0 或 flags == SIGCHLD(17)，且 child_stack
- *     必须为 0 —— 这不是线程库，CLONE_VM / CLONE_THREAD / CLONE_VFORK /
+ *   - clone(220) 接受 flags == 0 或 flags == SIGCHLD(17)、child_stack 为 0；
+ *     T132 起另接受成对的 CLONE_VM|CLONE_VFORK（只给其一仍 -EINVAL），
+ *     child_stack 非 0 时须 16 字节对齐、子初始帧造在 child_stack 顶下
+ *     （按 fork 复制语义实现，不共享地址空间、不挂起父进程）；CLONE_THREAD /
  *     CLONE_SETTLS 等一律 -EINVAL；
  *   - 子进程拿到**父进程地址空间的逐字副本**（8 KB 对级拷贝），trap 帧里的
  *     a0 改成 0，于是父返回子 pid、子返回 0；
@@ -544,8 +546,9 @@
  *
  * 硬边界（文档里逐条写死，不假装修好了）：
  *   1) 必须同时给 CLONE_VM 与 CLONE_THREAD，且 child_stack 非 0 且 16 字节
- *      对齐；CLONE_VFORK 一律 -EINVAL；只给 CLONE_VM 不给 CLONE_THREAD 也
- *      是 -EINVAL（本内核没有「共享内存但独立进程状态」这一档）；
+ *      对齐；T132 起成对的 CLONE_VM|CLONE_VFORK（不带 CLONE_THREAD）走
+ *      fork 复制 + 子栈造帧那一支（不是真 vfork 共享写，见 T132 判据）；
+ *      只给 CLONE_VM 不给任一配对位仍是 -EINVAL；
  *   2) CLONE_SETTLS 接受：a2 就是新线程的 $tp，写进它的初始帧（LA64 有 tp
  *      寄存器；不做 TLS 模块分配，那是 libc 的事）；
  *   3) CLONE_PARENT_SETTID / CLONE_CHILD_SETTID / CLONE_CHILD_CLEARTID 接受：
@@ -985,7 +988,10 @@
  * 关档每次切换要 512 次 invtlb + 重铺整窗条目。
  * 要求 ARKRTOS_USE_PAGING_PAGES == 1（PS=20 的静态窗口没有「每空间一组
  * 条目」可复用）且 ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS <= 6（way 6/7
- * 留给两条 UART 页）。默认几何 4 MB 窗口 = 2 条 way，APPS_MAX 最多 3。
+ * 留给两条 UART 页）。默认几何 4 MB 窗口 = 2 条 way，APPS_MAX 最多 3；
+ * T132 起 qemu_loongarch64 板板级 APPS_MAX=4（flex 三次 fork 需父 + 3 个
+ * 子），该板因此不与本档并用（4 × 2 way = 8 > 6，会触发编译断言；本档
+ * 默认关）。
  * 由 Kconfig 选择（config ARKRTOS_USE_PAGING_ASID）。
  *
  * 这一档改的是**切换的代价与条目的归属**，不是隔离强度：关档下切空间会

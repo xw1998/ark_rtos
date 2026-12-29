@@ -1558,7 +1558,8 @@ static uint32 s_pg_app_space;       /* 当前装进 App 窗口的空间号 */
  * 两个空间共用一条 way 时后写的会把先写的顶掉，所以路必须切开。
  * way 6/7 留给两条 UART 页（全局条目），窗口只能用 0..5：
  *   APPS_MAX * LA_PG_WIN_WAYS <= 6
- * 默认几何（APPS_MAX=2、窗口 4 MB = 2 条 way）正好用满 0..3。 */
+ * 窗口 4 MB = 2 条 way、APPS_MAX=3 时正好用满 0..5；T132 起 qemu_loongarch64
+ * 板 APPS_MAX=4 只在 ASID 档（默认关）关闭时成立。 */
 #if ((ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS_N) > (LA_PG_KUART_WAY - 1u))
 #error "ASID per-space way block: ARKRTOS_PAGING_APPS_MAX * window ways must be <= 6 (way 6/7 are the UART pages)"
 #endif
@@ -3063,7 +3064,6 @@ int32 arkrtos_port_paging_clone_frame(void *p_exc_ctx, uint32 space)
     return arkrtos_port_paging_write_space(space, va, s_fork_frame, LA_FR_WORDS);
 }
 
-#if (ARKRTOS_USE_LINUX_THREAD == 1)
 #if (ARKRTOS_USE_LASX == 1)
 /* 定义在本文件后部（与信号帧路径共用同一选槽算式）；这里先声明。 */
 static uint32 la_lasx_slot_word(const void *p_frame);
@@ -3090,7 +3090,8 @@ static uint32 la_lasx_slot_word(const void *p_frame);
 *          刚还回来的，线程不能从一个装着别人内容的窗口上起跑。
 *          非 SWAP 档帧池刚起来是干净的，但换出/换入一旦发生这个前提就不
 *          成立，所以清零是无条件的。
-*  @note 只在 ARKRTOS_USE_LINUX_THREAD == 1 时存在。 */
+*  @note 只在 ARKRTOS_USE_LINUX_FORK == 1 时存在（T132 起线程档与
+ *        vfork 形态共用它）。 */
 int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space,
                                        unsigned long child_sp,
                                        unsigned long child_tls,
@@ -3230,7 +3231,6 @@ int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space,
     }
     return 0;
 }
-#endif /* ARKRTOS_USE_LINUX_THREAD == 1 */
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
 /* ============================================================
@@ -3717,6 +3717,199 @@ int32 arkrtos_port_paging_discard(unsigned long va, unsigned long len)
     }
 
     return 0;
+}
+
+/* ---- execve 原地换镜像：活内核栈页的延迟清零（T132 bison vfork 根因） ----
+ *
+ * elf_reset_space() 要把可执行区 [win_base, stack_bottom) 的驻留页全部清零，
+ * 但 clone/vfork 出来的子任务把 trap 帧与内核 C 栈放在调用方给的 child_stack
+ * 上，而那块栈可以落在可执行区里（glibc posix_spawn 就是这样）。当场清零会
+ * 把正跑着的内核栈连同 trap 帧抹成 0，返回后跳 0 取指 0x00000000（INE）。
+ *
+ * 处理：清零时跳过「当前内核栈活区」那几页（sp 下方留一页余量，上界到本次
+ * trap 帧顶），其余页立即按原语义 discard；跳过的页登记进延迟表。装载器
+ * 每次往窗口落字节/清零（elf_copy_to_window / elf_zero_window）就调用
+ * exec_keep() 把命中的延迟页标成 protected——新镜像的数据不许再清。
+ * trap 出口（la_switch_prepare）已经站到内核静态栈上、且窗口已装成目标
+ * 任务的空间，这时才逐页 discard 未受保护的延迟页；如果待恢复的帧本身
+ * 压在要清的页里，先把整帧拷进静态缓冲再把那个指针交回汇编恢复序列。
+ */
+#define LA_EXEC_DEFER_MAX    (32u)
+#define LA_EXEC_DEFER_MARGIN (4096ul)
+
+typedef struct
+{
+    unsigned long va;
+    uint32        prot;
+} la_exec_defer_t;
+
+static la_exec_defer_t s_exec_defer[ARKRTOS_CPU_NUM][LA_EXEC_DEFER_MAX];
+static uint32 s_exec_defer_n[ARKRTOS_CPU_NUM];
+static unsigned long s_la_trap_top[ARKRTOS_CPU_NUM];
+static unsigned long s_exec_frame_copy[ARKRTOS_CPU_NUM][LA_FR_WORDS]
+    __attribute__((aligned(16)));
+
+static uint32 la_exec_defer_cpu(void)
+{
+    uint32 cpu = arkrtos_port_cpu_id();
+
+    if(cpu >= (uint32)ARKRTOS_CPU_NUM)
+    {
+        cpu = 0u;
+    }
+    return cpu;
+}
+
+/** 记下本次 trap 帧的顶端（= 异常发生时的原始 sp）：延迟清零的上界。
+ *  只有最外层 trap 的帧才是 execve 要保护的那一帧：内核里嵌进来的 COW/缺页
+ *  trap 帧比它更低，拿嵌套帧当上界会把外层帧留在延迟表之外、被当场清零。 */
+static void la_exec_note_trap(void *p_frame)
+{
+    uint32 cpu = la_exec_defer_cpu();
+
+    if(s_in_trap != 1u)
+    {
+        return;
+    }
+    s_la_trap_top[cpu] = (unsigned long)p_frame + (unsigned long)LA_FR_SIZE;
+}
+
+int32 arkrtos_port_paging_exec_clear(unsigned long va, unsigned long len)
+{
+    uint32 cpu = la_exec_defer_cpu();
+    unsigned long sp_cur;
+    unsigned long top;
+    unsigned long end;
+    unsigned long skip_lo;
+    unsigned long skip_hi;
+    unsigned long p;
+
+    s_exec_defer_n[cpu] = 0u;
+
+    if((len == 0ul) || ((va & 0xFFFul) != 0ul) || ((len & 0xFFFul) != 0ul))
+    {
+        return -1;
+    }
+    if((va < LA_WIN_VA) || ((va + len) < va) ||
+       ((va + len) > (LA_WIN_VA + (unsigned long)ARKRTOS_QEMU_APP_SIZE)))
+    {
+        return -1;
+    }
+
+    __asm__ volatile("move %0, $sp" : "=r"(sp_cur));
+    top = s_la_trap_top[cpu];
+    if((top == 0ul) || (top <= sp_cur))
+    {
+        top = sp_cur + 0x1000ul;
+    }
+    skip_lo = (sp_cur > LA_EXEC_DEFER_MARGIN) ?
+              ((sp_cur - LA_EXEC_DEFER_MARGIN) & ~0xFFFul) : 0ul;
+    skip_hi = (top + 0xFFFul) & ~0xFFFul;
+    end = va + len;
+    if(skip_lo < va)
+    {
+        skip_lo = va;
+    }
+    if(skip_hi > end)
+    {
+        skip_hi = end;
+    }
+
+    if(skip_hi <= skip_lo)
+    {
+        (void)arkrtos_port_paging_discard(va, len);
+        return 0;
+    }
+    if(skip_lo > va)
+    {
+        (void)arkrtos_port_paging_discard(va, skip_lo - va);
+    }
+    if(skip_hi < end)
+    {
+        (void)arkrtos_port_paging_discard(skip_hi, end - skip_hi);
+    }
+
+    for(p = skip_lo; (p < skip_hi) && (p < end); p += 0x1000ul)
+    {
+        if(s_exec_defer_n[cpu] >= LA_EXEC_DEFER_MAX)
+        {
+            break;              /* 表满：剩下的页留在原处，不误清新镜像 */
+        }
+        s_exec_defer[cpu][s_exec_defer_n[cpu]].va   = p;
+        s_exec_defer[cpu][s_exec_defer_n[cpu]].prot = 0u;
+        s_exec_defer_n[cpu]++;
+    }
+    return 0;
+}
+
+void arkrtos_port_paging_exec_keep(unsigned long va, unsigned long len)
+{
+    uint32 cpu = la_exec_defer_cpu();
+    uint32 n = s_exec_defer_n[cpu];
+    unsigned long end = va + len;
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        unsigned long p = s_exec_defer[cpu][i].va;
+
+        if((p < end) && ((p + 0x1000ul) > va))
+        {
+            s_exec_defer[cpu][i].prot = 1u;
+        }
+    }
+}
+
+/** trap 出口：清掉未受保护的延迟页；帧压在待清页里就先拷进静态缓冲 */
+static la_frame_word *la_exec_deferred_finish(la_frame_word *f)
+{
+    uint32 cpu = la_exec_defer_cpu();
+    uint32 n = s_exec_defer_n[cpu];
+    uint32 i;
+    uint32 copy = 0u;
+    unsigned long fa;
+    unsigned long fend;
+
+    if(n == 0u)
+    {
+        return f;
+    }
+    fa   = (unsigned long)f;
+    fend = fa + (unsigned long)LA_FR_SIZE;
+    for(i = 0u; i < n; i++)
+    {
+        unsigned long p;
+
+        if(s_exec_defer[cpu][i].prot != 0u)
+        {
+            continue;
+        }
+        p = s_exec_defer[cpu][i].va;
+        if((p < fend) && ((p + 0x1000ul) > fa))
+        {
+            copy = 1u;
+            break;
+        }
+    }
+    if(copy != 0u)
+    {
+        uint32 w;
+
+        for(w = 0u; w < (uint32)LA_FR_WORDS; w++)
+        {
+            s_exec_frame_copy[cpu][w] = ((const unsigned long *)f)[w];
+        }
+        f = (la_frame_word *)(unsigned long)s_exec_frame_copy[cpu];
+    }
+    for(i = 0u; i < n; i++)
+    {
+        if(s_exec_defer[cpu][i].prot == 0u)
+        {
+            (void)arkrtos_port_paging_discard(s_exec_defer[cpu][i].va, 0x1000ul);
+        }
+    }
+    s_exec_defer_n[cpu] = 0u;
+    return f;
 }
 
 #endif /* ARKRTOS_USE_PAGING_DEMAND == 1 */
@@ -4795,6 +4988,17 @@ la_frame_word *la_switch_prepare(la_frame_word *new_frame, la_frame_word *old_fr
     {
         /* 调度器把帧原样交回来（或栈帧闸门拦下）：这不是切换，帧就是本任务
          * 自己的现场，PRMD 一个字节都不要动。 */
+#if (ARKRTOS_USE_PAGING_PAGES == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1)
+        /* 只有最外层 trap 才结算延迟清零。内核还在 SVC/装载里跑时，写窗口的
+         * COW 故障会嵌进来一层 trap：那层出口若也结算，会把外层 trap 的帧和
+         * 仍在使用的内核 C 栈（就在被延迟的页里）当场清零丢弃，外层恢复后
+         * 拿着全 0 的局部变量跳到 0（实测 INE ecode=0xD era=0 crmd=0x10）。
+         * la_trap_c 在返回前已 s_in_trap--：最外层此刻是 0，嵌套层 >= 1。 */
+        if(s_in_trap == 0u)
+        {
+            new_frame = la_exec_deferred_finish(new_frame);
+        }
+#endif
         return new_frame;
     }
 
@@ -4849,6 +5053,13 @@ la_frame_word *la_switch_prepare(la_frame_word *new_frame, la_frame_word *old_fr
 
 #if (ARKRTOS_USE_PRIV != 1)
     (void)want_user;
+#endif
+
+#if (ARKRTOS_USE_PAGING_PAGES == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1)
+    if(s_in_trap == 0u)
+    {
+        new_frame = la_exec_deferred_finish(new_frame);
+    }
 #endif
 
     return new_frame;
@@ -7477,6 +7688,10 @@ la_frame_word *la_trap_c(la_frame_word *frame)
     uint32 ecode;
 
     s_in_trap++;
+#if (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_PRIV == 1) && \
+    (ARKRTOS_USE_PAGING_PAGES == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1)
+    la_exec_note_trap((void *)frame);
+#endif
 
 #if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
     /* 内核入口：先拿全局内核锁。此刻硬件已经清掉 CRMD.IE（进异常时），

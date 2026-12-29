@@ -976,8 +976,8 @@ int32 arkrtos_port_paging_write_space(uint32 space, unsigned long va,
  *  @note 只在 ARKRTOS_USE_LINUX_FORK == 1 时存在。 */
 int32 arkrtos_port_paging_clone_frame(void *p_exc_ctx, uint32 space);
 
-#if (ARKRTOS_USE_LINUX_THREAD == 1)
-/** @brief Build a new thread's first trap frame on its own user stack (U-25)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/** @brief Build a child's first trap frame on its own user stack (U-25 / T132)
  *  @param p_exc_ctx  parent's syscall trap frame (the template)
  *  @param space      the (shared) space the thread is bound to
  *  @param child_sp   the child's user stack top (16-byte aligned, non-zero)
@@ -996,7 +996,8 @@ int32 arkrtos_port_paging_clone_frame(void *p_exc_ctx, uint32 space);
  *           a fresh pair may carry someone else's bytes, and a thread must not
  *           start on a window into another task's memory.  Pages the child
  *           spills below the frame are demand-faulted as usual.
- *  @note Only exists when ARKRTOS_USE_LINUX_THREAD == 1. */
+ *  @note Only exists when ARKRTOS_USE_LINUX_FORK == 1 (thread profile T132
+ *        reuses it for CLONE_VM|CLONE_VFORK on a separate stack). */
 int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space,
                                        unsigned long child_sp,
                                        unsigned long child_tls,
@@ -1119,8 +1120,28 @@ uint32 arkrtos_port_paging_swap_stat(uint32 which);
  *  @note 只在 ARKRTOS_USE_PAGING_DEMAND == 1 时存在；关档时 mmap 对 MAP_FIXED
  *        仍回 -ENOSYS（不偷偷降级成「在别处分配」）。 */
 int32 arkrtos_port_paging_discard(unsigned long va, unsigned long len);
+
+/** @brief execve 可执行区清零（跳过当前内核栈活区，余下延迟到 trap 出口）
+ *  @param va  window VA, 4 KB aligned
+ *  @param len byte count (> 0, 4 KB aligned)
+ *  @return 0 = done; -1 = bad argument / outside the window
+ *  @details 与 arkrtos_port_paging_discard 同一套清零语义，区别只有一条：
+ *           当前内核正跑在被清范围里的页（clone/vfork 子任务的 child_stack
+ *           落在可执行区时，trap 帧与内核 C 栈就在那里）不能当场清。那几页
+ *           登记为延迟页，等 trap 出口站到内核静态栈上再清；装载器写过的
+ *           延迟页由 arkrtos_port_paging_exec_keep() 标成保留。
+ *  @note 只在 ARKRTOS_USE_PAGING_DEMAND == 1 时存在；关档时宏回 -1。 */
+int32 arkrtos_port_paging_exec_clear(unsigned long va, unsigned long len);
+
+/** @brief 把 [va, va+len) 命中的延迟页标成「新镜像内容，不许再清」
+ *  @param va 起始 VA
+ *  @param len 字节数（不要求对齐，按页取交集）
+ *  @details 装载器每次往窗口拷入/清零后调用；当前没有延迟页时为无害空操作。 */
+void arkrtos_port_paging_exec_keep(unsigned long va, unsigned long len);
 #else
 #define arkrtos_port_paging_discard(va, len)           (-1)
+#define arkrtos_port_paging_exec_clear(va, len)        (-1)
+#define arkrtos_port_paging_exec_keep(va, len)         ((void)(va), (void)(len))
 #endif
 
 /** @brief Virtual base of the App window (same VA for every address space)
@@ -1195,6 +1216,8 @@ void arkrtos_port_paging_inval_va(unsigned long va);
 #define arkrtos_port_paging_protect(va, len, wr)        (-1)
 #define arkrtos_port_paging_mprotect_stat(which)        (0u)
 #define arkrtos_port_paging_discard(va, len)           (-1)
+#define arkrtos_port_paging_exec_clear(va, len)        (-1)
+#define arkrtos_port_paging_exec_keep(va, len)         ((void)(va), (void)(len))
 #define arkrtos_port_paging_window_va()                 (0u)
 #define arkrtos_port_paging_asid_current()              (0UL)
 #define arkrtos_port_paging_asid_of(space)              (0u)
