@@ -272,13 +272,44 @@ def main():
             failures.append("V 页替换档：%s 带 SWAP=1 编不过：\n%s" % (rel, out[-600:]))
 
     # --- W. ASID 档必须真编得过（U-7） -----------------------------------
-    asid_flags = board_flags("qemu_loongarch64") + \
-        ["-DARKRTOS_USE_PAGING_ASID=1"]
-    for rel in ("kernelsrc/port/loongarch/la64/arkrtos_port.c",
-                "kernelsrc/src/arkrtos_paging.c"):
-        rc, out = _run(la64, LA64_ARCH + COMMON + asid_flags + [rel])
-        if rc != 0:
-            failures.append("W ASID 档：%s 带 ASID=1 编不过：\n%s" % (rel, out[-600:]))
+    # ASID 档下每个空间独占一段连续 STLB way（4 MB 窗口 = 2 条 way），way 6/7
+    # 留给两条 UART 页 ⇒ APPS_MAX 最多 3（3 * 2 = 6）。T132 起 qemu_loongarch64
+    # 板 APPS_MAX=4 只在 ASID 关档（默认）时成立，所以 W 正向用 APPS_MAX=3 的
+    # 板级副本编译；真板 APPS_MAX=4 + ASID=1 必须在下面被 way 段守卫拦住。
+    if "#define ARKRTOS_PAGING_APPS_MAX      4u" not in board_text:
+        failures.append("W 正向：板级里找不到 APPS_MAX=4 那行，判据已过期")
+    else:
+        asid_dir = os.path.join(tmp, "asid")
+        os.makedirs(asid_dir)
+        asid_board = board_text.replace(
+            "#define ARKRTOS_PAGING_APPS_MAX      4u",
+            "#define ARKRTOS_PAGING_APPS_MAX      3u", 1)
+        with open(os.path.join(asid_dir, "asid_board.h"), "w",
+                  encoding="utf-8", newline="\n") as f:
+            f.write(asid_board)
+        asid_flags = ["-DARKRTOS_BOARD_CONFIG=\"asid_board.h\"",
+                      "-include", "asid_board.h",
+                      "-I" + key_dir,
+                      "-I" + asid_dir,
+                      "-DARKRTOS_USE_PAGING_ASID=1"] + \
+            _includes("qemu_loongarch64", "loongarch/la64")
+        for rel in ("kernelsrc/port/loongarch/la64/arkrtos_port.c",
+                    "kernelsrc/src/arkrtos_paging.c"):
+            rc, out = _run(la64, LA64_ARCH + COMMON + asid_flags + [rel])
+            if rc != 0:
+                failures.append("W ASID 档（APPS_MAX=3）：%s 带 ASID=1 编不过：\n%s"
+                                % (rel, out[-600:]))
+
+    # W 反向：真板 APPS_MAX=4（4 空间 * 2 路 > 6）配 ASID=1 必须被 way 段那条
+    # #error 拦住——否则 3/4 号空间的窗口会踩到 UART 的 way 6/7
+    if "#define ARKRTOS_PAGING_APPS_MAX      4u" in board_text:
+        rc, out = _run(la64, LA64_ARCH + COMMON + board_flags("qemu_loongarch64") +
+                       ["-DARKRTOS_USE_PAGING_ASID=1",
+                        "kernelsrc/port/loongarch/la64/arkrtos_port.c"])
+        if rc == 0:
+            failures.append("W 反向：APPS_MAX=4 配 ASID=1 竟然编过了（way 段守卫没生效）")
+        elif "ASID per-space way block" not in out:
+            failures.append("W 反向：编不过但不是 way 段那条 #error：\n%s" % out[-400:])
 
     # W 负向：PAGES=0 时 ASID=1 必须被那条 #error 拦住（否则「每空间一路 way」
     # 的假设不成立，却会静默编过、在板上跑成共享条目）

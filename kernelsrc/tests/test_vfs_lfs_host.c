@@ -71,7 +71,7 @@ typedef struct
     uint32 size;
     uint32 perm;            /* 0 = 未设，按默认权限报 */
     uint32 mtime;
-    char   path[ARKRTOS_FS_PATH_MAX];
+    char   path[160];       /* 比驱动本地缓冲宽：用来造「长目录」形态 */
     uint8  data[FS_DATA_MAX];
 } fs_node_t;
 
@@ -86,6 +86,9 @@ static uint32    g_writer_pos;
 
 /* 失败注入 */
 static uint8 g_f_stat_io;
+static uint8 g_f_stat_meta;
+static uint8 g_f_chmod;
+static uint8 g_f_utimes;
 static uint8 g_f_open_write;
 static uint8 g_f_open_write_noent;
 static uint8 g_f_write_next;
@@ -131,8 +134,8 @@ static int fs_create(const char *path, uint8 is_dir)
             memset(&g_nodes[i], 0, sizeof(g_nodes[i]));
             g_nodes[i].used   = 1u;
             g_nodes[i].is_dir = is_dir;
-            strncpy(g_nodes[i].path, path, ARKRTOS_FS_PATH_MAX - 1u);
-            g_nodes[i].path[ARKRTOS_FS_PATH_MAX - 1u] = '\0';
+            strncpy(g_nodes[i].path, path, sizeof(g_nodes[i].path) - 1u);
+            g_nodes[i].path[sizeof(g_nodes[i].path) - 1u] = '\0';
             return i;
         }
     }
@@ -172,6 +175,9 @@ static void fs_reset(void)
     g_writer_pos  = 0u;
 
     g_f_stat_io = 0u;
+    g_f_stat_meta = 0u;
+    g_f_chmod = 0u;
+    g_f_utimes = 0u;
     g_f_open_write = 0u;
     g_f_write_at = 0u;
     g_f_open_write_noent = 0u;
@@ -259,6 +265,11 @@ int32 arkrtos_fs_stat_meta(const char *path, uint32 *perm, uint32 *mtime)
 {
     int i;
 
+    if (g_f_stat_meta != 0u)
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
     if ((g_mounted == 0u) || (path == NULL))
     {
         fs_fail(-5, 0u, 0u);
@@ -284,6 +295,11 @@ int32 arkrtos_fs_chmod(const char *path, uint32 perm)
 {
     int i;
 
+    if (g_f_chmod != 0u)
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
     if ((g_mounted == 0u) || (path == NULL))
     {
         fs_fail(-5, 0u, 0u);
@@ -303,6 +319,11 @@ int32 arkrtos_fs_utimes(const char *path, uint32 mtime_sec)
 {
     int i;
 
+    if (g_f_utimes != 0u)
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
     if ((g_mounted == 0u) || (path == NULL))
     {
         fs_fail(-5, 0u, 0u);
@@ -478,8 +499,8 @@ int32 arkrtos_fs_rename(const char *old_path, const char *new_path)
         fs_fail(-6, 0u, 0u);
         return -1;
     }
-    strncpy(g_nodes[i].path, new_path, ARKRTOS_FS_PATH_MAX - 1u);
-    g_nodes[i].path[ARKRTOS_FS_PATH_MAX - 1u] = '\0';
+    strncpy(g_nodes[i].path, new_path, sizeof(g_nodes[i].path) - 1u);
+    g_nodes[i].path[sizeof(g_nodes[i].path) - 1u] = '\0';
     return 0;
 }
 
@@ -1068,6 +1089,25 @@ static void test_meta(void)
     CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "nope", 1u), ARK_E_NOENT);
     CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "", 0x600u), ARK_E_INVAL);
     CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "", 1u), ARK_E_INVAL);
+
+    /* 属性读失败：stat 本身仍成功（条目存在），权限退回本挂载点默认值、
+     * mtime 报 0，不把「没有属性」升级成「没有这个条目」 */
+    g_f_stat_meta = 1u;
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "m.bin", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFREG | ARK_S_DEFAULT_FILE);
+    CK_I(st.mtime, 0u);
+    CK_I(arkrtos_vfs_lfs_fsdrv.stat(&g_mnt, "md", &st), ARK_VFS_OK);
+    CK_I(st.mode, ARK_S_IFDIR | ARK_S_DEFAULT_DIR);
+    CK_I(st.mtime, 0u);
+    g_f_stat_meta = 0u;
+
+    /* 属性写失败：chmod / utimes 报 IO，不谎报成功 */
+    g_f_chmod = 1u;
+    CK_I(arkrtos_vfs_lfs_fsdrv.chmod(&g_mnt, "m.bin", 0x600u), ARK_E_IO);
+    g_f_chmod = 0u;
+    g_f_utimes = 1u;
+    CK_I(arkrtos_vfs_lfs_fsdrv.utimes(&g_mnt, "m.bin", 99u), ARK_E_IO);
+    g_f_utimes = 0u;
 }
 
 static void test_unlink_mkdir_rename(void)
@@ -1194,6 +1234,33 @@ static void test_opendir_readdir(void)
                 CK_I(arkrtos_vfs_lfs_fsdrv.closedir(&g_mnt, h[i]), ARK_VFS_OK);
             }
         }
+    }
+
+    /* 长目录：条目的绝对路径拼起来装不进驱动的本地缓冲（64）。条目仍要
+     * 正常返回并带默认权限位，不能把整个 readdir 判失败。 */
+    {
+        char dirrel[64];
+        char lpath[160];
+        struct ark_vfs_file *d2 = NULL;
+        int seen = 0;
+
+        memset(dirrel, 'D', sizeof(dirrel));
+        dirrel[52] = '\0';            /* 卷内绝对路径 53 字符 */
+        snprintf(lpath, sizeof(lpath), "/%s", dirrel);
+        CK(arkrtos_fs_mkdir(lpath) == 0);
+        snprintf(lpath, sizeof(lpath), "/%s/longentryname.txt", dirrel);
+        (void)fs_seed_file(lpath, "z");
+        rc = arkrtos_vfs_lfs_fsdrv.opendir(&g_mnt, dirrel, &d2);
+        CK_I(rc, ARK_VFS_OK);
+        if (d2 != NULL)
+        {
+            CK_I(arkrtos_vfs_lfs_fsdrv.readdir(d2, &ent), ARK_VFS_OK);
+            CK(strcmp(ent.name, "longentryname.txt") == 0);
+            CK_I(ent.mode, ARK_S_IFREG | ARK_S_DEFAULT_FILE);
+            seen = 1;
+            CK_I(arkrtos_vfs_lfs_fsdrv.closedir(&g_mnt, d2), ARK_VFS_OK);
+        }
+        CK(seen == 1);
     }
 
     /* 文件句柄走 readdir -> NOTDIR */

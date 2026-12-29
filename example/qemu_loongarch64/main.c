@@ -1923,7 +1923,8 @@ static void arkrtos_sysv_shm_prim_self_test(void)
     m0 = arkrtos_port_paging_map_foreign(0u, SX_VA0, SX_LEN, pa);
     m1 = arkrtos_port_paging_map_foreign(1u, SX_VA1, SX_LEN, pa);
 
-    neg |= (arkrtos_port_paging_map_foreign(2u, SX_VA0, SX_LEN, pa) == -1) ? 2u : 0u;
+    /* 越界空间号取板级上限本身（T132 APPS_MAX 2→4 后写死 2 会变成合法空间）。 */
+    neg |= (arkrtos_port_paging_map_foreign((uint32)ARKRTOS_PAGING_APPS_MAX, SX_VA0, SX_LEN, pa) == -1) ? 2u : 0u;
     neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0 + 0x1000ul, SX_LEN, pa) == -1) ? 4u : 0u;
     neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0, 0x1000ul, pa) == -1) ? 8u : 0u;
     neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0, SX_LEN, pa + 4u) == -1) ? 16u : 0u;

@@ -3786,11 +3786,7 @@ static uint32 la_exec_defer_cpu(void)
 {
     uint32 cpu = arkrtos_port_cpu_id();
 
-    if(cpu >= (uint32)ARKRTOS_CPU_NUM)
-    {
-        cpu = 0u;
-    }
-    return cpu;
+    return (cpu < (uint32)ARKRTOS_CPU_NUM) ? cpu : 0u;
 }
 
 /** 记下本次 trap 帧的顶端（= 异常发生时的原始 sp）：延迟清零的上界。

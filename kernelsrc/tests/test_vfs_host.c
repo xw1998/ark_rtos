@@ -1506,6 +1506,22 @@ static void test_socket_nodes(void)
 }
 
 /* ============================================================
+ * x. FAT / ext2 挂载门面：本档（宿主默认配置）没编进这两个后端，
+ *    三个入口都必须明说 ENOSYS —— 不是成功，也不是别的错误码。
+ *    真后端的挂载 / 格式化路径在 QEMU 门禁里验。
+ * ============================================================ */
+static void test_other_fs(void)
+{
+#if (ARKRTOS_USE_VFS_FAT == 0)
+    CK_I(arkrtos_vfs_mount_fat("blk0", 0u, 0u, "/mnt/fat"), ARKRTOS_VFS_ENOSYS);
+    CK_I(arkrtos_vfs_format_fat("blk0", 0u, 0u, 12u, 1u), ARKRTOS_VFS_ENOSYS);
+#endif
+#if (ARKRTOS_USE_VFS_EXT2 == 0)
+    CK_I(arkrtos_vfs_mount_ext2("blk0", 0u, 0u, "/mnt/ext2"), ARKRTOS_VFS_ENOSYS);
+#endif
+}
+
+/* ============================================================
  * main
  * ============================================================ */
 int main(void)
@@ -1528,6 +1544,7 @@ int main(void)
     test_app_dirs();
     test_task_exit();
     test_socket_nodes();
+    test_other_fs();
 
     if (g_fails == 0)
     {

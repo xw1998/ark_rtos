@@ -73,13 +73,16 @@ uint32 arkrtos_port_cpu_id(void)
     return 0u;
 }
 
-/* 写路径盖 mtime 用的内核毫秒计数（T133）：宿主恒报 1 秒（非 0，落在
- * 文件时间戳的合法范围内），固定值让盖章结果可预测。 */
+/* 写路径盖 mtime 用的内核毫秒计数（T133）：默认报 1000 ms（盖成 1 秒，
+ * 落在文件时间戳的合法范围内），固定值让盖章结果可预测；用例可以把
+ * g_time_ms 置 0 来走「时间还是 0，至少盖成 1」那条分支。 */
+static uint32 g_time_ms = 1000u;
+
 uint32 arkrtos_kernel_get_time(void);
 
 uint32 arkrtos_kernel_get_time(void)
 {
-    return 1000u;
+    return g_time_ms;
 }
 
 /* ------------------------------------------------------------
@@ -1039,6 +1042,80 @@ static void test_failures(void)
 }
 
 /* ------------------------------------------------------------
+ * 7b. 权限位与 mtime 元数据（stat_meta / chmod / utimes，T133）
+ *
+ * 属性存在卷内一条自定义属性里；没写过属性的条目按类型报默认权限
+ * （文件 0644 = 0x1A4 / 目录 0755 = 0x1ED）。写路径给文件盖当前秒，
+ * 时间还是 0 时至少盖成 1（gzip 不认 mtime 0）。
+ * ------------------------------------------------------------ */
+static void test_meta(void)
+{
+    uint8  data[4] = { 'a', 'b', 'c', 'd' };
+    uint32 perm = 0u;
+    uint32 mt = 0u;
+
+    fresh_volume();
+    CK_I(arkrtos_fs_mkdir("/d"), 0);
+    CK_I(arkrtos_fs_write_file("/m.txt", data, sizeof(data)), 0);
+
+    /* 没有属性的条目：按类型报默认权限；文件刚被写过，mtime 已盖章 */
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), 0);
+    CK_I(perm, 0x1A4);
+    CK_I(mt, 1);
+    CK_I(arkrtos_fs_stat_meta("/d", &perm, &mt), 0);
+    CK_I(perm, 0x1ED);
+    CK_I(mt, 0);
+    CK_I(arkrtos_fs_stat_meta("/m.txt", 0, 0), 0);   /* 两个输出都可不要 */
+
+    /* chmod 只改权限位并保留 mtime；超出的高位被掩到 12 位 */
+    CK_I(arkrtos_fs_chmod("/m.txt", 0x1234u), 0);
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), 0);
+    CK_I(perm, 0x234);
+    CK_I(mt, 1);
+    CK_I(arkrtos_fs_chmod("/m.txt", 0u), 0);
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), 0);
+    CK_I(perm, 0);
+    CK_I(mt, 1);
+
+    /* utimes 只改时间并保留权限 */
+    CK_I(arkrtos_fs_utimes("/m.txt", 0x12345678u), 0);
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), 0);
+    CK_I(perm, 0);
+    CK_I(mt, 0x12345678u);
+
+    /* 时钟还是 0：写路径至少盖成 1，并保留既有权限 */
+    CK_I(arkrtos_fs_chmod("/m.txt", 0x1A0u), 0);
+    g_time_ms = 0u;
+    CK_I(arkrtos_fs_write_file("/m.txt", data, sizeof(data)), 0);
+    g_time_ms = 1000u;
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), 0);
+    CK_I(perm, 0x1A0);
+    CK_I(mt, 1);
+
+    /* 属性跨卸载/重挂保留 */
+    CK_I(arkrtos_fs_unmount(), 0);
+    CK_I(arkrtos_fs_mount("ram0", 0u, 0u), 0);
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), 0);
+    CK_I(perm, 0x1A0);
+    CK_I(mt, 1);
+
+    /* 失败面：不存在 -> littlefs 的 NOENT；路径不对 / 未挂载 -> FAIL */
+    CK_I(arkrtos_fs_stat_meta("/zzz", &perm, &mt), -1);
+    CK_I(arkrtos_fs_last_error(), LFS_ERR_NOENT);
+    CK_I(arkrtos_fs_chmod("/zzz", 0x1A4u), -1);
+    CK_I(arkrtos_fs_last_error(), LFS_ERR_NOENT);
+    CK_I(arkrtos_fs_utimes("/zzz", 1u), -1);
+    CK_I(arkrtos_fs_last_error(), LFS_ERR_NOENT);
+    CK_I(arkrtos_fs_stat_meta("m.txt", &perm, &mt), -1);
+    CK_I(arkrtos_fs_chmod("m.txt", 0x1A4u), -1);
+    CK_I(arkrtos_fs_utimes("m.txt", 1u), -1);
+    CK_I(arkrtos_fs_unmount(), 0);
+    CK_I(arkrtos_fs_stat_meta("/m.txt", &perm, &mt), -1);
+    CK_I(arkrtos_fs_chmod("/m.txt", 0x1A4u), -1);
+    CK_I(arkrtos_fs_utimes("/m.txt", 1u), -1);
+}
+
+/* ------------------------------------------------------------
  * 8b. 介质写满：整文件写回 SHORT，截断撑长回 littlefs 自己的 NOSPC
  * ------------------------------------------------------------ */
 
@@ -1127,6 +1204,9 @@ static void test_stubs(void)
     CK_I(arkrtos_fs_volume(&dev, &a, &b), -1);
     CK_I(arkrtos_fs_stat(&a, &b), -1);
     CK_I(arkrtos_fs_stat_path("/a", &a, &b), -1);
+    CK_I(arkrtos_fs_stat_meta("/a", &a, &b), -1);
+    CK_I(arkrtos_fs_chmod("/a", 0u), -1);
+    CK_I(arkrtos_fs_utimes("/a", 1u), -1);
     CK_I(arkrtos_fs_write_file("/a", buf, 1u), -1);
     CK_I(arkrtos_fs_read_file("/a", buf, 1u, &a), -1);
     CK_I(arkrtos_fs_truncate("/a", 1u), -1);
@@ -1165,6 +1245,7 @@ int main(void)
     test_geometry();
     test_mount_and_format();
     test_files();
+    test_meta();
     test_streams();
     test_listing();
     test_failures();
