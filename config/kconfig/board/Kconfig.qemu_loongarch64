@@ -95,12 +95,18 @@ config CHIP_RAM_BASE
 	  跟着从 0x00300000 挪到 0x00400000，两者仍然首尾相接、没有空洞。
 	  T123 起 RAM 扩到 16 MB（见 CHIP_RAM_SIZE），内核段到 0x01400000
 	  （20 MB）；port 在 RAM 超过 16 MB 时会补第三条 PS=22 恒等映射
-	  覆盖 16~20 MB。
+	  覆盖 16~20 MB。T134（MMU 平台资源放开）起 RAM 为 24 MB，内核段
+	  到 0x01C00000（28 MB）；port 在 RAM 超过 24 MB 前已于
+	  0x01800000 处补第四条 PS=22 恒等映射覆盖 24~28 MB。
 
 config CHIP_RAM_SIZE
 	int "Kernel RAM pool size in bytes"
-	default 20971520
+	default 25165824
 	help
+	  T134（MMU 平台资源放开：卷 12 -> 16 MiB）再从 20 MB 扩到 24 MB：
+	  __ram_end = 0x01C00000，实测 bss 末 0x01A4E970（16 MiB 卷 +
+	  4 MiB ram1 + 其它），余量约 1.7 MB；port 补第四条 PS=22 映射
+	  0x01800000（24~28 MB）。只放 MMU 档位，MCU / 非 MMU 板不动。
 	  T133 再从 16 MB 扩到 20 MB：新增 ram1 4 MB（FAT 卷），原 16 MB
 	  档 bss 末约 0x0114e670，放不下第二个 4 MB 卷数组；20 MB 时
 	  __ram_end = 0x01800000，第三条 PS=22 映射（16~24 MB）正好覆盖，

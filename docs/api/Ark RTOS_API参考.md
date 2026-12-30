@@ -388,10 +388,10 @@ const void *arkrtos_board_fdt_overlay_demo(uint32 *size);
 
 注册名（文件系统卷挂在它上面）
 
-### `#define ARKRTOS_QEMU_BLK_SIZE        (12u * 1024u * 1024u)`
+### `#define ARKRTOS_QEMU_BLK_SIZE        (16u * 1024u * 1024u)`
 
 ```c
-#define ARKRTOS_QEMU_BLK_SIZE        (12u * 1024u * 1024u)
+#define ARKRTOS_QEMU_BLK_SIZE        (16u * 1024u * 1024u)
 ```
 
 容量
@@ -404,6 +404,12 @@ T123（按用户授权「扩卷到能同时放下 bash/tar/lua5.4/sqlite3」）
 文件与 littlefs 开销后留约 2 MB 余量，可在单次启动内同时放下。
 配套把本板内核 RAM 从 8 MB 扩到 16 MB（config 的 CHIP_RAM_SIZE，
 卷数组在 .bss 里，链接脚本末尾的 ASSERT 兜底）。
+T134（用户指令「带 MMU 的平台资源和单片机不一样，可以放开使用」）
+再扩到 16 MiB：7 个 boot 里最大的 Boot C（openssl/ssh/socat 三应用
++ 9 个非基线库 + 基线三库）合计 14 651 650 B，叠加预置文件与
+littlefs 开销约 0.7 MB，12 MiB 卷装不下。配套把本板内核 RAM 从
+20 MB 扩到 24 MB（config 的 CHIP_RAM_SIZE），port 补第四条 PS=22
+恒等映射覆盖 24~28 MB；MCU / 非 MMU 板的默认资源不动。
 
 ### `#define ARKRTOS_QEMU_BLK_ERASE       (4096u)`
 

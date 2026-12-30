@@ -53,6 +53,10 @@
  * 内核 RAM 从 16 MB 扩到 20 MB（CHIP_RAM_SIZE），内核段到
  * 0x01800000（24 MB）；port 第三条 PS=22 恒等映射本来就覆盖 16~24 MB，
  * 无需新增映射条目。
+ * 2026-12-30（T134，MMU 平台资源放开）littlefs 卷从 12 MB 扩到
+ * 16 MB，内核 RAM 从 20 MB 扩到 24 MB（CHIP_RAM_SIZE=25165824），
+ * 内核段到 0x01C00000（28 MB）；port 在 0x01800000 处补第四条
+ * PS=22 恒等映射覆盖 24~28 MB（MTLB 索引 +16）。
  *
  * KERNEL_SIZE 是内核镜像在 Flash 区里占的长度，配置区与镜像池紧跟在
  * 它后面（分区头里 IMAGE_POOL_BASE = CHIP_FLASH_BASE + KERNEL_SIZE +
@@ -73,7 +77,7 @@
 #define KERNEL_SIZE                  (1 * 1024 * 1024)
 #endif
 #define CHIP_RAM_BASE                0x00400000u
-#define CHIP_RAM_SIZE                (20 * 1024 * 1024)
+#define CHIP_RAM_SIZE                (24 * 1024 * 1024)
 #define CHIP_CCM_BASE                0u
 #define CHIP_CCM_SIZE                0u
 
@@ -97,8 +101,8 @@
 /* ============================================================
  * 四、分页与用户态窗口
  * PLV3 探针页（App 的代码/数据/栈）。DRAM 128 MB，内核占
- * 0x00200000~0x01800000（镜像 2 MB + RAM 20 MB，T123/T133 扩 RAM），
- * 24 MB 以上是空地。
+ * 0x00200000~0x01C00000（镜像 2 MB + RAM 24 MB，T123/T133/T134 扩 RAM），
+ * 28 MB 以上是空地。
  * 取 0x02000000 同时满足 PS=20 条目要求的 2^(20+1) = 2 MB 对齐。
  *
  * App 的 UART 是同页 VA 别名：一页 4 KB 的 PLV3 条目把本页内 0x1E0

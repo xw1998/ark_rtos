@@ -1040,7 +1040,9 @@ static void la_mmu_fill_static(void)
      *   0x00000000 → 覆盖 0x000000~0x7FFFFF（镜像 0x200000~、静态区 0x302000~）
      *   0x00800000 → 覆盖 0x800000~0xFFFFFF（主栈顶 0xC00000 在这里）
      * RAM 16 MB 档（T123）内核段到 0x01400000，再补第三条 PS=22 覆盖
-     * 0x01000000~0x017FFFFF（MTLB +15 空闲）。 */
+     * 0x01000000~0x017FFFFF（MTLB +15 空闲）。
+     * RAM 24 MB 档（T134，MMU 平台资源放开）内核段到 0x01C00000，再补
+     * 第四条 PS=22 覆盖 0x01800000~0x01FFFFFF（MTLB +16 空闲）。 */
     /* 大页必须落在 MTLB（绝对索引 2048 起，共 64 条）：STLB 的条目没有自己
      * 的 PS 字段，查找一律按 STLBPS(12) 比，塞进去的大页永远匹配不上。
      * 4 KB 页落 STLB，组号由 tlbfill 按 VA 自己算，index 参数对它们无效。 */
@@ -1054,6 +1056,13 @@ static void la_mmu_fill_static(void)
     la_tlb_fill(0x01000000u, 22u, LA_MTLB_INDEX + 15u,
                 LA_PTE_KERNEL(0x01000000u), LA_PTE_KERNEL(0x01400000u));
 #endif
+#if ((CHIP_RAM_BASE + CHIP_RAM_SIZE) > 0x01800000u)
+    /* T134：MMU 平台资源放开，RAM 扩到 24 MB 后内核段越过 24 MB 边界
+     * （__ram_end = 0x01C00000），补第四条。0x01800000 是 8 MB 对齐
+     * （PS=22 大页要求 2^(22+1) = 8 MB 对齐），MTLB +16 空闲。 */
+    la_tlb_fill(0x01800000u, 22u, LA_MTLB_INDEX + 16u,
+                LA_PTE_KERNEL(0x01800000u), LA_PTE_KERNEL(0x01C00000u));
+#endif
 
     /* 内核 UART（PLV0、RW）：控制台 */
 #if ((ARKRTOS_USE_PAGING_PAGES == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
@@ -1066,7 +1075,8 @@ static void la_mmu_fill_static(void)
      *   +0/+1 内核两条 PS=22 大页、+2 App 整块（非页级档）、
      *   +3..+10 动态 alias（LA_MTLB_DYN_FIRST，8 对）、
      *   +11 页帧池 PS=22（+14 帧池第二条）、+12/+13 就是这两条 MMIO 页、
-     *   +15 第三条内核 PS=22 大页（RAM 16 MB 档，T123）—— +12/+13 必须
+     *   +15 第三条内核 PS=22 大页（RAM 16 MB 档，T123）、
+     *   +16 第四条内核 PS=22 大页（RAM 24 MB 档，T134）—— +12/+13 必须
      *   避开 +3..+10，否则 pmap test 一登记动态映射就把控制台页顶掉
      *   （实测：badv=0x1fe001e5，同一形态第二次踩到）。 */
     la_tlb_write(ARKRTOS_QEMU_UART_BASE & ~0xFFFu, 12u,
