@@ -16136,6 +16136,12 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
                         s_proc[(uint32)pslot].sid : parent;
     if(pslot >= 0)
     {
+        /* T135：当前目录随 fork 继承（Linux copy_fs 同义）。原先子进程的
+         * cwd 被 lx_proc_zero 复位成 "/"，rsync 3.5.2 的 receiver 子进程
+         * 用相对名 mkstemp "srcdir/.t.txt.XXXXXX" 就落到根的 /srcdir 报
+         * ENOENT（父进程 generator 已 fchdir 到目标目录并建好 srcdir）。 */
+        lx_copy_str(s_proc[slot].cwd, (uint32)LX_PATH_MAX,
+                    s_proc[(uint32)pslot].cwd);
         /* T24：seccomp 滤镜随 fork 继承（Linux 同义：子进程不能用 fork
          * 把自己洗白）。切片指向同一块只读指令池。 */
         s_proc[slot].keepcaps = s_proc[(uint32)pslot].keepcaps;

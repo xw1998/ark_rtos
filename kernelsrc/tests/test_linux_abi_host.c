@@ -26378,6 +26378,38 @@ static void t_t13(t_ctx *c)
     g_sim_cur_space = 0u;
     g_elf_fork_space = 0u;
 
+    /* T135：当前目录随 fork 继承（Linux copy_fs 同义）。rsync 3.5.2 的
+     * receiver 是 fork 出来的子进程，用相对名 mkstemp "srcdir/.t.txt.XXXXXX"
+     * 之前，父进程已经 chdir 进目标目录；子进程 cwd 若是被复位的 "/"，相对名
+     * 就落到 /srcdir 报 ENOENT。这里把「父 chdir 后 fork，子 getcwd 等于父 cwd
+     * 且父 cwd 不变」钉在宿主上。 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T13_PATH_OFF, "/mnt/ram/dst");
+    (void)call(c, T_NR_CHDIR, u_ptr(T13_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T135: 父 chdir 到 /mnt/ram/dst");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T135: clone(flags=0) 回子任务号");
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 13, "T135: fork 后父 getcwd 长度 13");
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/mnt/ram/dst") == 0,
+       "T135: fork 后父 cwd 仍是 /mnt/ram/dst");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 13, "T135: 子进程 getcwd 长度 13");
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/mnt/ram/dst") == 0,
+       "T135: fork 子进程继承父 cwd（/mnt/ram/dst）");
+    arkrtos_current_task_id = 7;
 
     /* fork 失败映射：每种装载器错误都要落回 Linux 的 errno */
     {
