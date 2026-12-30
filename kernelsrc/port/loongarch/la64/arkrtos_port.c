@@ -1074,7 +1074,8 @@ static void la_mmu_fill_static(void)
      * MTLB 就再也不可能与窗口撞。MTLB 槽位分工写死在这里：
      *   +0/+1 内核两条 PS=22 大页、+2 App 整块（非页级档）、
      *   +3..+10 动态 alias（LA_MTLB_DYN_FIRST，8 对）、
-     *   +11 页帧池 PS=22（+14 帧池第二条）、+12/+13 就是这两条 MMIO 页、
+     *   +11/+14/+17/+18 页帧池 PS=22（每条 8 MB，按容量启用）、
+     *   +12/+13 就是这两条 MMIO 页、
      *   +15 第三条内核 PS=22 大页（RAM 16 MB 档，T123）、
      *   +16 第四条内核 PS=22 大页（RAM 24 MB 档，T134）—— +12/+13 必须
      *   避开 +3..+10，否则 pmap test 一登记动态映射就把控制台页顶掉
@@ -1210,6 +1211,16 @@ static void la_mmu_fill_static(void)
     la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x800000u, 22u, LA_MTLB_INDEX + 14u,
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x800000u),
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0xC00000u));
+#endif
+#if ((ARKRTOS_QEMU_FRAME_COUNT) > 4096u)
+    /* T134：MMU 平台资源放开，池子扩到 32 MB（8192 帧）后补第三、四条
+     * PS=22（MTLB +17/+18，+15/+16 内核大页、+20/+21 PCIe 起点避开）。 */
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x1000000u, 22u, LA_MTLB_INDEX + 17u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x1000000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x1400000u));
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x1800000u, 22u, LA_MTLB_INDEX + 18u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x1800000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x1C00000u));
 #endif
 #endif
 
@@ -5856,8 +5867,8 @@ void arkrtos_port_paging_flush(uint32 base, uint32 size)
 #if ((ARKRTOS_QEMU_FRAME_BASE & 0x7FFFFFu) != 0u)
 #error "frame pool base must be 8 MB aligned (the PS=22 identity entry needs it)"
 #endif
-#if (ARKRTOS_QEMU_FRAME_COUNT == 0u) || (ARKRTOS_QEMU_FRAME_COUNT > 4096u)
-#error "frame pool must hold 1..4096 frames (16 MB = two PS=22 pairs)"
+#if (ARKRTOS_QEMU_FRAME_COUNT == 0u) || (ARKRTOS_QEMU_FRAME_COUNT > 8192u)
+#error "frame pool must hold 1..8192 frames (32 MB = four PS=22 entries)"
 #endif
 
 #define LA_FR_BIT_WORDS     ((ARKRTOS_QEMU_FRAME_COUNT + 31u) / 32u)

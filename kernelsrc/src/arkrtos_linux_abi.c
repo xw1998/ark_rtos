@@ -1308,7 +1308,15 @@ static uint32 lx_nr_norm(uint32 nr)
 #endif
 
 
-#define LX_PATH_MAX                 (64u)
+#ifndef LX_PATH_MAX
+/* T134：Linux 侧路径上限 64 -> 256。64 字节（含 NUL）只够 /mnt/ram 下 55 个
+ * 字符：git 的松散对象路径 /mnt/ram/r/.git/objects/4b/<40 hex> 就有 67 字节，
+ * git commit 写对象直接 -ENAMETOOLONG（Boot A 实测）。本层只在
+ * ARKRTOS_USE_LINUX_ABI=1 的档（当前只有 qemu_loongarch64）编进来，放宽
+ * 不动单片机档。注意 VFS/littlefs 自己的路径上限仍是 64（含 NUL）：
+ * Linux 路径去掉挂载前缀后超过 63 字节仍由 VFS 回 -ENAMETOOLONG。 */
+#define LX_PATH_MAX                 (256u)
+#endif
 #define LX_IO_CHUNK                 (128u)
 
 /* fd 的两类用途。文件类 fd 的 path/size/off 有效；管道类 fd 只用一个
@@ -1357,6 +1365,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_USERFAULTFD           (22u)   /* T76：userfaultfd 对象 fd（受限真实现） */
 #define LX_FD_UNIX                  (23u)   /* T84：命名 AF_UNIX socket 对象 fd */
 #define LX_FD_SECNOTIF             (24u)   /* T89：seccomp USER_NOTIF 监听器对象 fd */
+#define LX_FD_NULL                 (25u)   /* T134：/dev/null（无状态字符设备 fd） */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -13738,6 +13747,25 @@ static int32 lx_vfs_to_errno(int32 arc);
 #define LX_VFS_ENOENT               (-1)
 #define LX_VFS_EROFS                (-9)
 
+/* T134：/dev/null。本层的 VFS 没有 devfs 投影，而 /dev/null 是几乎每个
+ * 用户态工具都会碰的名字（git 的 sanitize_stdfds、shell 重定向、子进程
+ * 丢弃输出……）。按 POSIX 语义给一个无状态 fd：写丢弃并回全量、读回 EOF、
+ * lseek 恒 0、stat 报字符设备 0666。 */
+static uint8 lx_path_is_dev_null(const char *path)
+{
+    static const char name[] = "/dev/null";
+    uint32 i;
+
+    for(i = 0u; i < (uint32)(sizeof(name) - 1u); i++)
+    {
+        if(path[i] != name[i])
+        {
+            return 0u;
+        }
+    }
+    return (path[i] == 0) ? 1u : 0u;
+}
+
 static int32 lx_open_core(char *path, uint32 flags)
 {
     uint32 size   = 0u;
@@ -13752,6 +13780,69 @@ static int32 lx_open_core(char *path, uint32 flags)
                     ? 1u : 0u;
     int32  st_rc;
     uint32 i;
+
+    /* T134：/dev/null 是字符设备，不是命名空间里的文件；在任何 VFS 查询
+     * 之前就分流，否则会拿到 -ENOENT。O_DIRECTORY 对字符设备回 -ENOTDIR，
+     * O_CREAT|O_EXCL 因「已存在」回 -EEXIST（Linux 同义）。 */
+    if(lx_path_is_dev_null(path) != 0u)
+    {
+        uint16 fl;
+
+        if((flags & (uint32)LX_O_DIRECTORY) != 0u)
+        {
+            return -LX_ENOTDIR;
+        }
+        if(((flags & (uint32)LX_O_CREAT) != 0u) &&
+           ((flags & (uint32)LX_O_EXCL) != 0u))
+        {
+            return -LX_EEXIST;
+        }
+        for(i = 0u; i < LX_MAX_FD; i++)
+        {
+            if(s_fd[i].used == 0u)
+            {
+                break;
+            }
+        }
+        if(i == LX_MAX_FD)
+        {
+            return -LX_ENFILE;
+        }
+        if(accm == (uint32)LX_O_WRONLY)
+        {
+            fl = (uint16)LX_O_WRONLY;
+        }
+        else if(accm == (uint32)LX_O_RDWR)
+        {
+            fl = (uint16)LX_O_RDWR;
+        }
+        else
+        {
+            fl = (uint16)LX_O_RDONLY;
+        }
+        if((flags & (uint32)LX_O_APPEND) != 0u)
+        {
+            fl |= (uint16)LX_O_APPEND;
+        }
+        if((flags & (uint32)LX_O_NONBLOCK) != 0u)
+        {
+            fl |= (uint16)LX_O_NONBLOCK;
+        }
+        if(lx_fd_bind_ofd(i, fl, 0u, 0) < 0)
+        {
+            s_fd[i].used = 0u;
+            return -LX_ENFILE;
+        }
+        lx_copy_str(s_fd[i].path, (uint32)sizeof(s_fd[i].path), path);
+        s_fd[i].kind    = (uint8)LX_FD_NULL;
+        s_fd[i].pipe    = 0u;
+        s_fd[i].size    = 0u;
+        s_fd[i].wr      = (accm != (uint32)LX_O_RDONLY) ? 1u : 0u;
+        s_fd[i].unlinked = 0u;
+        s_fd[i].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
+        s_fd[i].used    = 1u;
+        return (int32)(3u + i);
+    }
 
     /* 路径是**命名空间**路径（/mnt/ram/xxx 是挂载点），必须走 VFS 门面；
      * arkrtos_fs_stat_path() 解的是卷内路径，拿错一层问就会把一个存在
@@ -16093,7 +16184,8 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
              * 标志 / owner 互见），引用 +1。 */
             lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
             if((s_proc[slot].fd[i].kind == LX_FD_FILE) ||
-               (s_proc[slot].fd[i].kind == LX_FD_DIR))
+               (s_proc[slot].fd[i].kind == LX_FD_DIR) ||
+               (s_proc[slot].fd[i].kind == LX_FD_NULL))
             {
                 continue;   /* 文件与目录 fd 只带表项，没有底层对象要计数 */
             }
@@ -16277,6 +16369,17 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
     if(s_fd[idx].kind == (uint8)LX_FD_USERFAULTFD)
     {
         /* T76：userfaultfd 无文件游标（noop_llseek），任意 whence/offset 恒回 0。 */
+        (void)off;
+        (void)whence;
+        if(p_out != 0)
+        {
+            *p_out = 0;
+        }
+        return 0;
+    }
+    if(s_fd[idx].kind == (uint8)LX_FD_NULL)
+    {
+        /* /dev/null 无游标：任何 whence/offset 恒回 0（Linux noop_llseek 同义）。 */
         (void)off;
         (void)whence;
         if(p_out != 0)
@@ -17132,6 +17235,8 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
      * 的语义见本体；epoll/pidfd 不可读（Linux 同 -EINVAL）。 */
     switch(s_fd[idx].kind)
     {
+    case LX_FD_NULL:
+        return 0;           /* /dev/null 读回 EOF */
     case LX_FD_UNIX:
         return -LX_ENOTCONN;
     case LX_FD_MEMFD:
@@ -17386,6 +17491,8 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     /* 新对象类的写：memfd 真写；eventfd 累加计数；其余只读对象 -EINVAL。 */
     switch(s_fd[idx].kind)
     {
+    case LX_FD_NULL:
+        return (int32)want; /* /dev/null 丢弃写入并回全量（Linux null_write 不碰缓冲） */
     case LX_FD_UNIX:
         return -LX_ENOTCONN;
     case LX_FD_MEMFD:
@@ -19551,6 +19658,10 @@ static int32 lx_pread64(void *p_ctx)
     {
         return -LX_EFAULT;
     }
+    if(s_fd[idx].kind == LX_FD_NULL)
+    {
+        return 0;           /* /dev/null 定位读也是 EOF */
+    }
     if(s_fd[idx].kind == LX_FD_MEMFD)
     {
         return lx_memfd_read_at(idx, ua, want, pos, 0u);
@@ -20183,6 +20294,12 @@ static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
     {
         return -LX_ENOENT;
     }
+    if(lx_path_is_dev_null(path) != 0u)
+    {
+        return lx_stat_emit(ubuf, layout,
+                            (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
+                            0u, 0u, 0u, 0u, 0ull);
+    }
     if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
     {
         return -LX_ENOENT;
@@ -20593,10 +20710,11 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
     /* T91：rename 对 old/new 两路径都先打破租约。 */
     lx_lease_break_path(opath, 1u);
     lx_lease_break_path(npath, 1u);
-#if (ARKRTOS_USE_LINUX_SELECT == 1)
     {
         uint32 rsize = 0u;
         uint32 rmode = 0u;
+        uint32 dsize = 0u;
+        uint32 dmode = 0u;
         uint8  isdir = 0u;
 
         if((arkrtos_vfs_app_stat(opath, &rsize, &rmode) == 0) &&
@@ -20605,19 +20723,29 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
             isdir = 1u;
         }
         rc = arkrtos_vfs_app_rename(opath, npath);
+        if(rc == (int32)LX_VFS_EEXIST)
+        {
+            /* T134：littlefs 的 rename 不覆盖已存在目标（VFS 层保留
+             * ARK_E_EXIST 语义，宿主用例钉死，不能放宽）。POSIX rename
+             * 要求非目录源替换非目录目标：兼容层在这里先删目标再重试
+             * （非原子，但调用方看到的是 POSIX 结果）。目录目标不覆盖，
+             * 原样返回 -EEXIST。 */
+            if((isdir == 0u) &&
+               (arkrtos_vfs_app_stat(npath, &dsize, &dmode) == 0) &&
+               ((dmode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR) &&
+               (arkrtos_vfs_app_unlink(npath) == 0))
+            {
+                rc = arkrtos_vfs_app_rename(opath, npath);
+            }
+        }
         if(rc < 0)
         {
             return lx_vfs_to_errno(rc);
         }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
         LX_INO_NOTE_RENAME(opath, npath, isdir);
-    }
-#else
-    rc = arkrtos_vfs_app_rename(opath, npath);
-    if(rc < 0)
-    {
-        return lx_vfs_to_errno(rc);
-    }
 #endif
+    }
     LX_FAN_NOTE_RENAME(opath, npath);
     return 0;
 }
@@ -20957,6 +21085,11 @@ static int32 lx_access_core(const char *path, uint32 amode)
     if(path[0] == 0)
     {
         return -LX_ENOENT;
+    }
+    if(lx_path_is_dev_null(path) != 0u)
+    {
+        /* /dev/null 是 0666 字符设备：F_OK/R_OK/W_OK 通过，X_OK 拒绝。 */
+        return ((amode & (uint32)LX_X_OK) != 0u) ? -LX_EACCES : 0;
     }
     if(arkrtos_vfs_app_stat(path, &size, &mode) < 0)
     {
@@ -21760,6 +21893,15 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
         {
             return rc;
         }
+    }
+    if(lx_path_is_dev_null(path) != 0u)
+    {
+        p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
+        p_meta->size  = 0u;
+        p_meta->uid   = 0u;
+        p_meta->gid   = 0u;
+        p_meta->mtime = 0u;
+        return 0;
     }
     if(arkrtos_vfs_app_stat_meta(path, p_meta) < 0)
     {
@@ -23106,6 +23248,10 @@ static int32 lx_pwrite64(void *p_ctx)
     if((ua == 0u) && (want != 0u))
     {
         return -LX_EFAULT;
+    }
+    if(s_fd[idx].kind == LX_FD_NULL)
+    {
+        return (int32)want; /* 定位写同样丢弃 */
     }
     if(s_fd[idx].kind == LX_FD_MEMFD)
     {
@@ -31215,6 +31361,8 @@ static uint8 lx_sel_rd_ready(int32 fd)
 #endif
     switch(s_fd[idx].kind)
     {
+    case LX_FD_NULL:
+        return 1u;          /* /dev/null 永久可读（EOF） */
     case LX_FD_MEMFD:
         return 1u;          /* 读回数据或 EOF，永远可读 */
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
@@ -31349,6 +31497,8 @@ static uint8 lx_sel_wr_ready(int32 fd)
 #endif
     switch(s_fd[idx].kind)
     {
+    case LX_FD_NULL:
+        return 1u;          /* /dev/null 永久可写 */
     case LX_FD_MEMFD:
         return 1u;          /* 有空间就一直可写（写满回短写，不报 HUP） */
 #if (ARKRTOS_USE_LINUX_SELECT == 1)

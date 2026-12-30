@@ -2509,11 +2509,11 @@ static uint32 g_vfs_mode;
 /* T87：命名 socket 节点桩。与真实 ark_vfs 的 sock_bind 同口径：目标已
  * 占用 -> -7；父不存在 -> -1；父非目录 -> -6；成功则记入节点表。 */
 #define STUB_SOCK_MAX (16u)
-static char   g_sock_paths[STUB_SOCK_MAX][64];
+static char   g_sock_paths[STUB_SOCK_MAX][128];
 static uint32 g_sock_count;
 static int32  g_sock_bind_calls;
 static int32  g_sock_release_calls;
-static char   g_sock_last[64];
+static char   g_sock_last[128];
 
 static void __attribute__((unused)) stub_sock_clear(void)
 {
@@ -2562,7 +2562,7 @@ static int32 stub_meta_probe(const char *path, uint32 *mode)
 
 int32 arkrtos_vfs_app_sock_bind(const char *path)
 {
-    char parent[64];
+    char parent[128];
     uint32 mode = 0u;
     uint32 cut = 0u;
     uint32 k;
@@ -3386,8 +3386,8 @@ static void t_open_close(t_ctx *c)
     (void)call(c, T_NR_OPENAT, 0x100UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "openat 空路径 -EFAULT");
 
-    /* 路径没有 NUL */
-    memset(&g_user[T_PATH_OFF], 'a', 80u);
+    /* 路径没有 NUL（T134：LX_PATH_MAX=256，超过 256 字节仍无 NUL） */
+    memset(&g_user[T_PATH_OFF], 'a', 300u);
 
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, -T_ENAMETOOLONG, "openat 无 NUL 回 -ENAMETOOLONG");
@@ -5647,13 +5647,14 @@ static void t_compat_t2b(t_ctx *c)
     (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOENT, "chdir 空路径 -ENOENT");
     {
-        char longname[63];
+        /* T134：LX_PATH_MAX=256，299 字符相对路径拼上 cwd 后越过上限 */
+        char longname[300];
         uint32 j;
-        for(j = 0u; j < 62u; j++)
+        for(j = 0u; j < 299u; j++)
         {
             longname[j] = 'n';
         }
-        longname[62] = 0;
+        longname[299] = 0;
         u_put_str(T_PATH_OFF, longname);
     }
     (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
@@ -6949,7 +6950,8 @@ static void t_execve(t_ctx *c)
     (void)call(c, T_NR_EXECVE, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "execve 空路径 -EFAULT");
 
-    memset(&g_user[T_PATH_OFF], 'b', 80u);
+    /* T134：LX_PATH_MAX=256，超过 256 字节仍无 NUL */
+    memset(&g_user[T_PATH_OFF], 'b', 300u);
     (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENAMETOOLONG, "execve 无 NUL 路径回 -ENAMETOOLONG");
 
@@ -51353,8 +51355,8 @@ static void t_t78(t_ctx *c)
     (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL, u_ptr(U_SIZE));
     ck_ret(c, -T_EFAULT, "T78: mount data 坏指针 -> -EFAULT");
 
-    /* type/dev 超过层内 cap（64）无 NUL -> Linux strndup_user 的 -EINVAL */
-    memset(&g_user[T_STR_OFF], 'A', 65u);
+    /* type/dev 超过层内 cap（LX_PATH_MAX=256）无 NUL -> Linux strndup_user 的 -EINVAL */
+    memset(&g_user[T_STR_OFF], 'A', 260u);
     (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(T_STR_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "T78: mount type 超 cap 无 NUL -> -EINVAL");
     (void)call5(c, T_NR_MOUNT, u_ptr(T_STR_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
@@ -51421,7 +51423,7 @@ static void t_t78(t_ctx *c)
     ck_ret(c, -T_EPERM, "T78: umount2 相对路径 + 白名单 flags -> -EPERM");
     ck(strcmp(g_stat_path, "/dir") == 0,
        "T78: umount2 相对路径按 cwd 归一为 /dir");
-    memset(&g_user[T_PATH_OFF], 'B', 65u);
+    memset(&g_user[T_PATH_OFF], 'B', 300u);
     (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENAMETOOLONG, "T78: umount2 路径超长 -> -ENAMETOOLONG");
 
@@ -64189,7 +64191,7 @@ static void t_t70cov(t_ctx *c)
 
     /* ---- openat2：IN_ROOT bounded walk 超 LX_PATH_MAX 与非 bounded 超长 ---- */
     {
-        char longp[64];
+        char longp[300];
         int32 dfd;
         uint32 k;
 
@@ -64201,11 +64203,12 @@ static void t_t70cov(t_ctx *c)
         stub_mounts_reset();
         dfd = t43_open_dir(c, "/mnt/ram");
         ck(dfd >= 3, "T70C6: 打开目录 /mnt/ram");
-        for(k = 0u; k < 63u; k++)
+        /* T134：LX_PATH_MAX=256，用 299 字符相对路径（拼上 /mnt/ram/ 后 > 256）。 */
+        for(k = 0u; k < 299u; k++)
         {
             longp[k] = 'a';
         }
-        longp[63] = 0;
+        longp[299] = 0;
         t43_openat2(c, dfd, longp, T_O_RDONLY, 0x10u);
         ck_ret(c, -T_ENAMETOOLONG, "T70C6: IN_ROOT 超 LX_PATH_MAX -> -ENAMETOOLONG");
         t43_openat2(c, dfd, longp, T_O_RDONLY, 0u);
@@ -68971,15 +68974,21 @@ static void __attribute__((unused)) t84_b_bind(t_ctx *c)
     (void)t84_bind(c, s4, u_ptr(T84_SA), 5UL, "T84: 抽象重名 -> -EADDRINUSE");
     ck_ret(c, -T_EADDRINUSE, "T84: 抽象重名是 -EADDRINUSE");
 
-    /* T87：pathname 绑定落 VFS socket 节点，受 VFS 路径上限（含 NUL 64 字节，
-     * 即 63 字符）约束，107 字节路径如实 -ENAMETOOLONG 且不占名字（未绑定）。 */
+    /* T134：LX_PATH_MAX 放宽到 256 后，sockaddr_un pathname 上限（107 字节）
+     * 内的路径在本层都放行并落 VFS 节点（VFS 自己的 63 字节相对路径上限
+     * 由 VFS 层测试覆盖，宿主 mock 不模拟挂载内的相对路径长度检查）。 */
     (void)t84_sa_long(T84_SA2, 107u, 1u);
-    (void)t84_bind(c, s4, u_ptr(T84_SA2), 110UL, "T84: bind 107 字节路径 -> -ENAMETOOLONG");
-    ck_ret(c, -T_ENAMETOOLONG, "T84: 107 字节路径 bind 是 -ENAMETOOLONG");
+    (void)t84_bind(c, s4, u_ptr(T84_SA2), 110UL, "T84: bind 107 字节路径 -> 0");
+    ck_ret(c, 0, "T84: 107 字节路径 bind 返回 0");
     (void)t84_name(c, T_NR_GETSOCKNAME, s4, T84_SAOUT, 200u,
-                   "T84: 107 字节路径未绑定 getsockname -> 0");
-    t84_len(2u, "T84: 107 字节路径失败后 getsockname 总长 2");
-    /* 63 字符（/ + 62）是 VFS 上限内的最长相对路径：能建节点并摘掉。 */
+                   "T84: getsockname 107 字节路径 -> 0");
+    t84_len(110u, "T84: 107 字节路径 getsockname 总长 110");
+    t84_is_long(T84_SAOUT, 107u, "T84: 107 字节路径 getsockname 内容");
+    ck(g_user[T84_SAOUT + 2u + 107u] == 0u, "T84: 107 字节路径 getsockname 带 NUL");
+    ck(g_user[T84_SAOUT + 2u + 108u] == 0xEEu, "T84: 107 字节路径 getsockname 不越写");
+    (void)t84_close(c, s4, "T84: 关掉 107 字节路径 socket -> 0");
+    s4 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: 63 字节用例新 socket s4");
+    /* 63 字符（/ + 62）相对路径：能建节点并摘掉。 */
     (void)t84_sa_long(T84_SA2, 62u, 1u);
     (void)t84_bind(c, s4, u_ptr(T84_SA2), 65UL, "T84: bind 63 字符路径 -> 0");
     ck_ret(c, 0, "T84: 63 字符路径 bind 返回 0");
@@ -69354,7 +69363,7 @@ static void __attribute__((unused)) t84_g_life(t_ctx *c)
     int32 s8;
     int32 s9;
     int32 s10;
-    char  lp[112];
+    char  lp[260];
     uint32 i;
 
     t84_reset(c);
@@ -69408,25 +69417,21 @@ static void __attribute__((unused)) t84_g_life(t_ctx *c)
     (void)t84_unlink(c, "/g4", 2UL, "T84: unlink flags=2 -> -EINVAL");
     ck_ret(c, -T_EINVAL, "T84: unlink 非法 flags 是 -EINVAL");
 
+    /* T134：LX_PATH_MAX=256（含 NUL），255 字符是本层最长路径；256 字符
+     * 在路径拷贝阶段就 -ENAMETOOLONG（VFS 自己的 63 字节相对路径上限由
+     * VFS 层测试覆盖）。 */
     lp[0] = '/';
-    for(i = 1u; i < 63u; i++)
+    for(i = 1u; i < 255u; i++)
     {
         lp[i] = 'q';
     }
-    lp[63] = '\0';
-    (void)t84_unlink(c, lp, 0UL, "T84: unlink 63 字符路径 -> 0");
-    ck_ret(c, 0, "T84: unlink 63 字符路径走 VFS 返回 0");
-    lp[63] = 'q';
-    lp[64] = '\0';
-    (void)t84_unlink(c, lp, 0UL, "T84: unlink 64 字符路径 -> -ENAMETOOLONG");
-    ck_ret(c, -T_ENAMETOOLONG, "T84: unlink 64 字符路径是 -ENAMETOOLONG");
-    for(i = 0u; i < 108u; i++)
-    {
-        lp[i] = 'q';
-    }
-    lp[108] = '\0';
-    (void)t84_unlink(c, lp, 0UL, "T84: unlink 108 字符超长路径 -> -ENAMETOOLONG");
-    ck_ret(c, -T_ENAMETOOLONG, "T84: unlink 108 字符路径是 -ENAMETOOLONG");
+    lp[255] = '\0';
+    (void)t84_unlink(c, lp, 0UL, "T84: unlink 255 字符路径 -> 0");
+    ck_ret(c, 0, "T84: unlink 255 字符路径走 VFS 返回 0");
+    lp[255] = 'q';
+    lp[256] = '\0';
+    (void)t84_unlink(c, lp, 0UL, "T84: unlink 256 字符路径 -> -ENAMETOOLONG");
+    ck_ret(c, -T_ENAMETOOLONG, "T84: unlink 256 字符路径是 -ENAMETOOLONG");
 
     /* 场景 2：空地址自动命名后跨 connect 对上 */
     t84_reset(c);
@@ -82472,7 +82477,7 @@ static void t103_inotify_holes(t_ctx *c)
     int32 wd1;
     int32 wd2;
     uint32 i;
-    char longp[64];
+    char longp[300];
 
     fresh(c);
     t36_mocks();
@@ -82490,12 +82495,13 @@ static void t103_inotify_holes(t_ctx *c)
     ck_ret(c, 0, "T103 ino: mkdir /d/x 触发 parent 钩子");
     (void)t36_unlink(c, "/d/x", (uint32)T_AT_REMOVEDIR);
     ck_ret(c, 0, "T103 ino: rmdir /d/x 触发 drop 钩子");
-    for(i = 0u; i < 63u; i++) { longp[i] = 'a'; }
-    longp[63] = '\0';
+    /* T134：LX_PATH_MAX=256，用 299 字符相对路径越过上限。 */
+    for(i = 0u; i < 299u; i++) { longp[i] = 'a'; }
+    longp[299] = '\0';
     g_stat_mode = 0u;
     (void)t36_watch(c, ino, longp, T36_IN_OPEN);
     ck_ret(c, -T_ENAMETOOLONG,
-           "T103 ino: 63 字符相对路径 -> -ENAMETOOLONG");
+           "T103 ino: 299 字符相对路径 -> -ENAMETOOLONG");
 }
 
 static void t103_epoll_closed(t_ctx *c)

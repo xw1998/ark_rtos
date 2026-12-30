@@ -63,8 +63,17 @@
  * it uses has to exist before it is mounted.
  * ============================================================ */
 #define ARKRTOS_FS_LOOKAHEAD_SIZE  (16u)
+/* T134：MMU 平台板级头可以把这个上限放宽（QEMU LA64 取 64）——git 的松散
+ * 对象文件名是 38 位十六进制串，32 字节（31 字符）上限直接回 ENAMETOOLONG。
+ * 未定义时仍是 32，单片机档不变。 */
+#ifndef ARKRTOS_FS_NAME_MAX
 #define ARKRTOS_FS_NAME_MAX        (32u)
-#define ARKRTOS_FS_FILE_MAX        (8u * 1024u * 1024u)
+#endif
+/* T134：MMU 平台卷扩到 16 MiB 后，单文件上限随之从 8 MiB 放到 16 MiB。
+ * 8 MiB 上限会把 8.8 MB 的 python3.14 二进制挡在 fs put 的第 8 MiB 处
+ * （littlefs 回短写 → ARKRTOS_FS_ERR_SHORT -1007）。这里只放宽门限，
+ * 真实容量仍由 littlefs 卷大小决定，放不下时照常短写报错。 */
+#define ARKRTOS_FS_FILE_MAX        (16u * 1024u * 1024u)
 #define ARKRTOS_FS_ATTR_MAX        (64u)
 /* Per-entry metadata attribute (permission bits + mtime), same layout as the
  * standalone littlefs driver in ark_vfs: type 0x41, 8 bytes =

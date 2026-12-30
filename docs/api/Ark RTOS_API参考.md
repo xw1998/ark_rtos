@@ -5952,13 +5952,14 @@ One volume at a time, mounted explicitly. That is a deliberate
 limit, not an oversight: the kernel has one caller (the shell today,
 an SVC handler later) and a single mount point keeps the RAM cost
 
-### `#define ARKRTOS_FS_PATH_MAX   (64u)`
+### `#ifndef ARKRTOS_FS_PATH_MAX #define ARKRTOS_FS_PATH_MAX   (64u) #endif`
 
 ```c
-#define ARKRTOS_FS_PATH_MAX   (64u)
+#ifndef ARKRTOS_FS_PATH_MAX #define ARKRTOS_FS_PATH_MAX   (64u) #endif
 ```
 
-Longest path accepted, including the leading '/' and the terminator
+Longest path accepted, including the leading '/' and the terminator.
+T134：板级头可以定义本宏（QEMU LA64 取 256）；未定义时仍是 64。
 
 ### `#define ARKRTOS_FS_CACHE_SIZE (256u)`
 
@@ -13604,13 +13605,15 @@ The three numbers packed into one word: major << 24 | minor << 16 | patch << 8.
 littlefs 的「卷内路径」这一种路径，两者互不相通。本模块把
 ark_vfs 挂到内核上，让所有资源都落在同一棵目录树里：
 
-### `#define ARKRTOS_VFS_PATH_MAX   (64u)`
+### `#ifndef ARKRTOS_VFS_PATH_MAX #define ARKRTOS_VFS_PATH_MAX   (64u) #end`
 
 ```c
-#define ARKRTOS_VFS_PATH_MAX   (64u)
+#ifndef ARKRTOS_VFS_PATH_MAX #define ARKRTOS_VFS_PATH_MAX   (64u) #endif
 ```
 
-路径缓冲长度，含结尾 0。与 ark_vfs 的 ARK_VFS_PATH_MAX 必须一致
+路径缓冲长度，含结尾 0。与 ark_vfs 的 ARK_VFS_PATH_MAX 必须一致。
+T134：板级头可以定义本宏（QEMU LA64 取 256，MMU 平台资源放开）；
+未定义时仍是 64，单片机档不变。
 
 ### `#define ARKRTOS_VFS_ENOSYS     (-12)`
 

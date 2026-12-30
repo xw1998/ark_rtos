@@ -40,8 +40,11 @@
 extern "C" {
 #endif
 
-/** Longest path accepted, including the leading '/' and the terminator */
+/** Longest path accepted, including the leading '/' and the terminator.
+ *  T134：板级头可以定义本宏（QEMU LA64 取 256）；未定义时仍是 64。 */
+#ifndef ARKRTOS_FS_PATH_MAX
 #define ARKRTOS_FS_PATH_MAX   (64u)
+#endif
 
 /** Bytes buffered for metadata/reads and for one open file */
 #define ARKRTOS_FS_CACHE_SIZE (256u)

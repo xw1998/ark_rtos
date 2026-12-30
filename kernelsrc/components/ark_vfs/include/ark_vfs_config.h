@@ -24,14 +24,29 @@
 #define ARK_VFS_MAX_FDS         8
 #endif
 
-/** @brief Longest accepted path, including the terminating NUL. */
+/** @brief Longest accepted path, including the terminating NUL.
+ *
+ *  T134: an MMU build can hand down a larger value through the Ark RTOS
+ *  board header (ARKRTOS_VFS_PATH_MAX / ARKRTOS_VFS_NAME_MAX) because the
+ *  RAM budget there is not the MCU one.  Without such a definition the
+ *  historical 64 / 32 defaults stay, so every MCU board is byte-for-byte
+ *  unchanged.  The concrete numbers live in the board config (QEMU LA64:
+ *  256 / 64) and in kernelsrc/include/arkrtos_vfs.h. */
 #ifndef ARK_VFS_PATH_MAX
+#ifdef ARKRTOS_VFS_PATH_MAX
+#define ARK_VFS_PATH_MAX        ARKRTOS_VFS_PATH_MAX
+#else
 #define ARK_VFS_PATH_MAX        64
+#endif
 #endif
 
 /** @brief Longest single path component, including the terminating NUL. */
 #ifndef ARK_VFS_NAME_MAX
+#ifdef ARKRTOS_VFS_NAME_MAX
+#define ARK_VFS_NAME_MAX        ARKRTOS_VFS_NAME_MAX
+#else
 #define ARK_VFS_NAME_MAX        32
+#endif
 #endif
 
 /** @brief Set to 1 to compile in the argument checks that cost cycles.

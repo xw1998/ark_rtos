@@ -39,8 +39,12 @@
 extern "C" {
 #endif
 
-/** 路径缓冲长度，含结尾 0。与 ark_vfs 的 ARK_VFS_PATH_MAX 必须一致 */
+/** 路径缓冲长度，含结尾 0。与 ark_vfs 的 ARK_VFS_PATH_MAX 必须一致。
+ *  T134：板级头可以定义本宏（QEMU LA64 取 256，MMU 平台资源放开）；
+ *  未定义时仍是 64，单片机档不变。 */
+#ifndef ARKRTOS_VFS_PATH_MAX
 #define ARKRTOS_VFS_PATH_MAX   (64u)
+#endif
 
 /**
 * @brief 本构建未启用 ARKRTOS_USE_VFS 时，全部门面调用返回此码。
