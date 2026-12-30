@@ -463,3 +463,4 @@ NUMA（`mbind`/`set_mempolicy` 等）、
 - 不声称真板已验：所有读数都来自 QEMU/宿主，真板一项未做，见
   `docs/欠账盘点.md`。
 - 2026-12-30 T134：MMU 档（QEMU LA64）资源再放开——卷 16 MiB、内核 RAM 24 MiB、帧池 32 MiB、VFS/FS 路径/名 256/64（仅 MMU 档）、`LX_PATH_MAX` 256；14 个著名 Linux 应用（perl/git/pkgconf/zsh/tclsh8.6/file/openssl/ssh/socat/python3.14/vim.basic/tmux/htop/wget）7 个 boot 实跑全部正向 exit 0，仅 QEMU L2，见 [T134 判据](Linux二进制100%兼容-T134-MMU平台资源放宽与著名Linux应用补测-选型与判据.md) §4。
+- 2026-12-30 T135：常用 Linux 发行版软件第七批 70 个应用（psmisc 5、ncdu、lsusb、gettext-base 3、debianutils 3、util-linux 26、strace、sysstat 3、binutils 13、iproute2 2、iputils-ping、lsof、rsync、screen、ccache、pciutils 2）加 48 个 soname 依赖库在 7 个 boot（A–G）实跑：A 34/35（peekfd 上游 return 1）、B 8/8、C 20/20、D 5/5、E 冻结 4/5 + 诊断 1 PASS、F 冻结 8/9 + 诊断 1 PASS（ccache 无 HOME）、G 5/5，全部 `lxstat enosys=0 efault=0`；实现 2 提交（`83c72b8` prctl KEEPCAPS + O_DIRECTORY、`6109567` fork 继承 cwd）；仅 QEMU L2，见 [T135 判据](Linux二进制100%兼容-T135-常用Linux发行版软件第七批-选型与判据.md) §4。

@@ -241,7 +241,41 @@ binutils 13 个、iproute2 2 个、iputils-ping、lsof、rsync、screen、ccache
 
 ### 1.3 勘误（实现与实测后登记；不改 §2 判据数值）
 
-（待实跑后回填；若版本子串/退出码/命令细节与冻结判据有出入，在此逐条登记并注明处置。）
+1. **原 §1.2-1「不改内核」勘误为有 3 处源码改动**（实跑暴露真 Linux ABI 缺口，按 §1.2-1 后半句修复并登记）：
+   - `prctl(PR_SET_KEEPCAPS=8)` / `prctl(PR_GET_KEEPCAPS=7)` 未实现：`ping -V` 首轮报 `prctl: Invalid argument`（exit -1），
+     iputils `limit_capabilities()` 调 `PR_SET_KEEPCAPS(1)` 后 `0`；已补每进程 `keepcaps` 旗标（0/1 合法，>1 -EINVAL，
+     fork 继承、exec 清零），实现提交 `83c72b8`。修复后 `ping -V` exit 0 输出 `ping from iputils 20250605`。
+   - `open/openat` 忽略 `O_DIRECTORY`：`rsync -r` 首轮 sender 打开叶节点报 `send_files failed to open
+     "/mnt/ram/srcdir/t.txt": Is a directory (21)`（exit 23）；已对普通文件加 `O_DIRECTORY -> -ENOTDIR`
+     （`83c72b8`）。
+   - fork 子进程当前目录未继承父：`rsync -r` 第二轮（首错修掉后）报
+     `rsync: [receiver] mkstemp "/mnt/ram/dst/srcdir/.t.txt.XXXXXX" failed: No such file or directory (2)`
+     （exit 23，同时 `default_perms_for_dir: sys_acl_get_file(srcdir, ...): No such file or directory` 同一根因）：
+     `lx_proc_fork_child()` 调 `lx_proc_zero()` 把子进程 cwd 复位成 `/` 且未复制父 cwd，rsync 3.5.2 receiver 是 fork
+     出来的子进程，用相对名 `srcdir/.t.txt.XXXXXX` 解析到 `/srcdir`；已在 `lx_proc_fork_child()` 的 `pslot >= 0`
+     分支加 `lx_copy_str(s_proc[slot].cwd, LX_PATH_MAX, s_proc[pslot].cwd)`（Linux `copy_fs` 同义），实现二（提交 `6109567`）。
+2. **`peekfd -V` 冻结判据「exit 0」未达成，已定性为上游行为**：psmisc 23.7 上游 `src/peekfd.c` 的
+   `case 'V': print_version(); return 1;`——打印版本后显式 `return 1`；实测输出 `peekfd (PSmisc) 23.7` 命中版本子串，
+   仅退出码为 1。不改上游、不改命令，Boot A 按 35 条中 34 条 exit 0 报，其余 34 条 exit 0。
+3. **`ccache --version` 冻结判据（无 HOME）exit 1，已定性为环境装配而非内核缺口**：输出
+   `ccache: error: Could not determine home directory from $HOME or getpwuid(3)`——guest 未设 `HOME` 且无
+   `/etc/passwd`；新增诊断用例 `F_ccache_home`（在冻结命令前加 `HOME=/mnt/ram`）exit 0 输出 `ccache version 4.14.4`，
+   证明二进制本身可用。不改 §2 数值，Boot F 按 7/8 报（另附诊断 1 条 PASS）。
+4. **Boot E 首轮 7 个 boot 并行时启动超时 PRE-FAIL**（`selftest marker not seen`，7 个 QEMU 并行致 Boot E 启动自检
+   超过 240 s）：备份后单独重跑（`bootE_run.out`），耗时约 29 min/次；本批 Boot E 为单实例单独运行读数。
+5. **启动自检既有噪声**：串口日志含 `[sec] FILTER FAIL`、`[dup] FAIL: 5 checks failed`、`[fork] FAIL: 29 checks
+   failed`（单实例对照日志同样存在，属既有配置自检输出），与 §2 各 boot 命令的退出码/输出判据无关，不作为本批判据。
+6. **读数版本口径**：Boot A–D/F/G 读数为含 `keepcaps` + `O_DIRECTORY` 修复的镜像（5 155 432 B，提交 `83c72b8`）
+   实跑结果；Boot E 为再含 fork cwd 继承修复的最终镜像（5 155 480 B，实现二 `6109567`）重跑结果。cwd 修复只涉及 fork
+   子进程的相对路径解析（rsync receiver），不改变 A–D/F/G 判据内任何命令的路径/结果，故未重跑其余 6 个 boot。
+7. **`E_rsync_cat` 冻结判据路径假设有误（rsync 语义），冻结命令与 §2 数值不改**：冻结命令
+   `rsync -r /mnt/ram/srcdir /mnt/ram/dst`（源无尾斜杠、`/mnt/ram/dst` 不存在）在 rsync 3.5.2 下实际落点是
+   `/mnt/ram/dst/srcdir/t.txt`（目标下建与源同名的 `srcdir` 子目录），不是 `/mnt/ram/dst/t.txt`；主机
+   rsync 3.5.2 同命令实测一致（`rsync -r srcdir dst` → `dst/srcdir/t.txt`；只有带尾斜杠 `rsync -r srcdir/ dst`
+   才落 `dst/t.txt`），第二轮 rsync 报错里的接收端相对名 `srcdir/.t.txt.XXXXXX` 也印证其目标目录是
+   `dst/srcdir`。冻结判据的 `cat /mnt/ram/dst/t.txt` 因此必然失败；新增诊断用例 `E_rsync_cat_diag`
+   （`cat /mnt/ram/dst/srcdir/t.txt`）验证真实落点，输出 `rsync-ok`（9 bytes）。不改冻结命令与 §2 数值，
+   Boot E 按冻结口径报 4/5，另附诊断 1 条 PASS。
 
 ## 2. 判据（正向 + 反假绿，数值冻结）
 
@@ -323,4 +357,167 @@ binutils 13 个、iproute2 2 个、iputils-ping、lsof、rsync、screen、ccache
 
 ## 4. 实现附记（读数回填，不改 §2 判据数值）
 
-（待实跑后回填。）
+### 4.1 实现改动
+
+- `kernelsrc/src/arkrtos_linux_abi.c`（提交 `83c72b8`）：
+  - `lx_prctl` 新增 `PR_SET_KEEPCAPS(8)` / `PR_GET_KEEPCAPS(7)` 每进程旗标（0/1 合法，>1 `-EINVAL`，fork 继承、
+    exec 清零），补齐 iputils `ping` 的 `limit_capabilities()` 依赖；
+  - `lx_open_core` 对非目录对象带 `O_DIRECTORY` 返回 `-ENOTDIR`（rsync 3.5.2 sender 打开叶节点探目录原误报 EISDIR）。
+- `kernelsrc/src/arkrtos_linux_abi.c`（提交 `6109567`）：`lx_proc_fork_child()` 在 `pslot >= 0` 分支把父进程 `cwd`
+  复制给子进程（`lx_copy_str(s_proc[slot].cwd, LX_PATH_MAX, s_proc[pslot].cwd)`，Linux `copy_fs` 同义）；原先
+  `lx_proc_zero()` 把子进程 cwd 复位成 `/`，rsync receiver 子进程用相对名 `srcdir/.t.txt.XXXXXX` mkstemp 落到
+  `/srcdir` 报 ENOENT。
+- `kernelsrc/tests/test_linux_abi_host.c`：`prctl` KEEPCAPS 6 条断言 + `openat(O_DIRECTORY)` 2 条断言（`83c72b8`）；
+  T13 fork 块内 fork cwd 继承 6 条断言（`6109567`：父 `chdir("/mnt/ram/dst")` 后 `clone(0)`，父子 `getcwd` 均为
+  `/mnt/ram/dst`）。
+- 其余不动：未改板级几何、Kconfig/defconfig、门禁脚本、覆盖率基线、档位集合。
+
+### 4.2 提交链
+
+- 判据冻结 `4d30df4` → 实现一（prctl KEEPCAPS、`open` O_DIRECTORY→-ENOTDIR、宿主断言 8 条）`83c72b8` →
+  实现二（fork 子进程继承父 cwd、宿主断言 6 条）`6109567` → 回填提交（本提交）。
+
+### 4.3 构建与几何自证
+
+- 动态档镜像按 §2.1 同组参数重编（`build_t135.sh`）：`build_t135.log` 0 处 warning、`EXIT=0`；产物
+  `build/qemu_loongarch64/ark_qemu_la64.elf` 5 155 480 B（12-30 16:35）。
+- `genboard.py --board qemu_loongarch64 --check` → `is up to date`；`build/qemu_loongarch64/ldconsts.h` 的
+  `CHIP_RAM_SIZE` = `0x01800000`（25 165 824）。
+- 镜像 `readelf -sW`：`__ram_end = 0x01c00000`，`__bss_end = 0x01a6a970`，`__bss_end + 0x10000 = 0x01a7a970
+  <= 0x01c00000`（余 0x185690，约 1.52 MiB）。
+- 读数镜像口径：Boot A–D/F/G 为含 keepcaps + O_DIRECTORY 的 5 155 432 B（`83c72b8`）镜像读数；Boot E 为再含
+  fork cwd 继承的最终 5 155 480 B（`6109567`）镜像重跑读数（§1.3-6）。
+
+### 4.4 短 boot 自证与局部宿主检查
+
+- 短 boot（`shortboot.log`）：串口含 `[FS] blk ram0 found=1 init=1 size=16777216 erase=4096`、`[FS] format rc=0`、
+  `[FS] vfs_init rc=0`、`[FS] write rc=0 read rc=0 len=17 -> match`、`[FS] cap write rc=0 bytes=655360 read
+  len=655360 -> match`、`[FS] PASS`（另有既有噪声 `[fork] FAIL: 29 checks failed` 等，见 §1.3-5）。
+- `tools/warn_gate.py`（`warn_gate.log`）：`WARN-GATE OK`（322 个宿主可编 TU、零告警），`RC=0`。
+- 宿主 linuxabi 档（`ci_gate.check_linux_abi_host()`，`host_check.log`）：`RC=0`，
+  `LINUX-ABI HOST OK 15243 checks, 0 failed`。
+- 手工编 `linuxabifork` 档（含 T135 6 条 cwd 断言）：`LINUX-ABI HOST FAIL 20/17920`，20 条 FAIL 全为既有 T13
+  fcntl 锁用例（如 `T13: 5 号在 [0,100) 加写锁: got -22 want 0`），T135 新增 6 条断言 0 FAIL；该档不在
+  `check_linux_abi_host()` 的 9 档内。
+
+### 4.5 Boot A 读数
+
+上传（puts）46 项 13 238 329 B（含 busybox 985 688 B 与 srcdir/t.txt），`ELAPSED=1585.1s`；冻结 35 条 34 PASS、
+1 FAIL（`A_peekfd`，见 §1.3-2）：
+
+| 命令 | 结果 |
+|---|---|
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/pstree -V`、`killall`、`fuser`、`prtstat` | exit 0，均输出 `(PSmisc) 23.7`（fuser 伴 `Cannot find socket's device number.` / `Cannot open /proc/net/unix` 告警但 exit 0） |
+| `.../peekfd -V` | exit 1，输出 `peekfd (PSmisc) 23.7`（上游 `return 1`，见 §1.3-2） |
+| `.../ncdu --version` | exit 0，`ncdu 1.22` |
+| `.../lsusb -V` | exit 0，`lsusb (usbutils) 019` |
+| `.../envsubst --version`、`gettext --version`、`ngettext --version` | exit 0，均含 `1.0` |
+| `.../tempfile --version`、`run-parts --version`、`ischroot --version` | exit 0，输出 `tempfile 5.24`、`Debian run-parts program, version 5.24`、`Debian ischroot, version 5.24` |
+| 13 个 util-linux 子命令 `-V`（lscpu/blkid/dmesg/more/flock/getopt/logger/setsid/taskset/whereis/fallocate/mountpoint/ionice） | exit 0，均 `… from util-linux 2.42.4` |
+| `.../strace -V` | exit 0，含 `7.3` |
+| `.../iostat -V`、`mpstat -V`、`pidstat -V` | exit 0，`sysstat version 12.7.5` |
+| `.../getopt -o ab: -- -b v` | exit 0，输出 `-b 'v' --` |
+| `.../busybox sh -c 'A=42; echo v=$A \| /mnt/ram/envsubst'` | exit 0，输出 `v=42` |
+| `.../ncdu -o /mnt/ram/n.out /mnt/ram/srcdir` → shell `cat /mnt/ram/n.out` | exit 0；`cat` 输出含 `"progname":"ncdu","progver":"1.22"`、`"name":"t.txt"`、`136 bytes` |
+| 反假绿 `exec /mnt/ram/ncdu --version`（去 `LD_LIBRARY_PATH`） | exit 127，`libncursesw.so.6: cannot open shared object file: No such file or directory` |
+
+`lxstat: handled=3 enosys=0 efault=0 other=10`（每条命令后采样共 36 次，全部 `enosys=0 efault=0`）。
+
+### 4.6 Boot B 读数
+
+上传 20 项 8 655 928 B，`ELAPSED=1023.5s`，8/8 PASS：
+
+| 命令 | 结果 |
+|---|---|
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/lsblk -V`、`findmnt`、`lslocks`、`prlimit`、`namei`、`chrt`、`choom`、`hardlink -V` | exit 0，均 `… from util-linux 2.42.4`（hardlink 另含 `features: reflink, ftw_skip_subtree`） |
+
+`lxstat: handled=29 enosys=0 efault=0 other=2`（9 次采样全部 `enosys=0 efault=0`）。
+
+### 4.7 Boot C 读数
+
+上传 28 项 11 280 376 B（含 elfin 929 656 B、libt.a 1 430 B、t_sha.txt 10 B），`ELAPSED=1536.3s`，20/20 PASS：
+
+| 命令 | 结果 |
+|---|---|
+| 13 个 binutils 程序 `--version`（readelf/objdump/nm/ar/strings/strip/objcopy/size/addr2line/c++filt/ranlib/ld/as） | exit 0，均含 `2.47.50.20261212` |
+| `.../readelf -h /mnt/ram/elfin` | exit 0，输出含 `ELF64`、`Machine:`、`LoongArch` |
+| `.../ar t /mnt/ram/libt.a` | exit 0，输出 `t.o` |
+| `.../nm /mnt/ram/libt.a` | exit 0，输出 `0000000000000000 T tmain` |
+| `.../size /mnt/ram/libt.a` | exit 0，输出 `96 0 0 96 60 t.o (ex /mnt/ram/libt.a)` |
+| `.../strings /mnt/ram/t_sha.txt` | exit 0，输出 `hello ark` |
+| `.../c++filt _Z3fooi` | exit 0，输出 `foo(int)` |
+| 反假绿 `exec /mnt/ram/readelf --version`（去 `LD_LIBRARY_PATH`） | exit 127，`libctf-nobfd.so.0: cannot open shared object file: No such file or directory` |
+
+`lxstat: handled=3 enosys=0 efault=0 other=10`（21 次采样全部 `enosys=0 efault=0`）。
+
+### 4.8 Boot D 读数
+
+上传 25 项 11 811 832 B，`ELAPSED=1277.3s`，5/5 PASS：
+
+| 命令 | 结果 |
+|---|---|
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/ip -V` | exit 0，`ip utility, iproute2-7.3.0, libbpf 1.7.0`（伴 `Couldn't find runtime libbpf version - falling back to compile-time value!` 告警） |
+| `.../ss -V` | exit 0，`iproute2-7.3.0` |
+| `.../ping -V` | exit 0，`ping from iputils 20250605` |
+| `.../lsof -v` | exit 0，`revision: 4.99.7` |
+| 反假绿 `.../ip nosuchobj` | exit 1，输出含 `nosuchobj` 与 `Cannot open netlink socket: Address family not supported by protocol` |
+
+`lxstat: handled=122 enosys=0 efault=0 other=12`（6 次采样全部 `enosys=0 efault=0`）。
+
+### 4.9 Boot E/F/G 读数
+
+- **Boot E**（14 185 521 B，20 项；最终 ELF `6109567` 单独重跑 `bootE.log`/`bootE_results.json`，
+  `ELAPSED=1747.8s`，冻结 5 条 4 PASS + 1 FAIL，另附诊断 1 条 PASS）：
+  - `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/rsync --version` exit 0，`rsync  version 3.5.2  protocol version 33`；
+  - `.../screen --version` exit 0，`Screen version 5.0.2 (build on 2026-08-25 08:57:57)`；
+  - `.../rsync -r /mnt/ram/srcdir /mnt/ram/dst` exit 0，600 ms，无报错输出；
+  - 冻结 `cat /mnt/ram/dst/t.txt` → `cat: FAILED (-1: no such file or mount)`（rsync 落点为
+    `dst/srcdir/t.txt`，见 §1.3-7）；
+  - 诊断 `cat /mnt/ram/dst/srcdir/t.txt` → 输出 `rsync-ok`（`9 bytes`），PASS；
+  - 反假绿 `.../rsync -r /mnt/ram/no_such /mnt/ram/dst2` exit 23，输出含 `No such file or directory (2)` 与
+    `rsync error: some files/attrs were not transferred ... (code 23) at main.c(1416) [sender=3.5.2]`；
+  - `lxstat: handled=346 enosys=0 efault=0 other=17`（7 次采样全部 `enosys=0 efault=0`）。
+- **Boot F**（10 502 416 B，21 项；`ELAPSED=1219.7s`，冻结 9 条 8 PASS + 1 FAIL，另附诊断 1 条 PASS）：
+  `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/ccache --version` exit 1，`ccache: error: Could not determine home
+  directory from $HOME or getpwuid(3)`（§1.3-3）；诊断 `F_ccache_home`（加 `HOME=/mnt/ram`）exit 0，输出
+  `ccache version 4.14.4`；`ipcs/ipcrm/ipcmk/linux64/mcookie/setarch/setpriv -V` 全 exit 0，均
+  `… from util-linux 2.42.4`；`lxstat: handled=42 enosys=0 efault=0 other=12`（10 次采样全部 `enosys=0 efault=0`）。
+- **Boot G**（14 759 624 B，21 项；`ELAPSED=1565.1s`，5/5 PASS）：`lspci --version`、`setpci --version` exit 0，
+  均 `… version 3.15.0`；`fstrim -V`、`lsipc -V`、`findfs -V` exit 0，均 `… from util-linux 2.42.4`；
+  `lxstat: handled=42 enosys=0 efault=0 other=2`（6 次采样全部 `enosys=0 efault=0`）。
+
+### 4.10 反假绿、局部检查与偏离边界登记
+
+- **反假绿 4 条全达成**：Boot A 去 `LD_LIBRARY_PATH` 的 ncdu exit 127 且含 `libncursesw.so.6`；Boot C 去
+  `LD_LIBRARY_PATH` 的 readelf exit 127 且含 `libctf-nobfd.so.0`；Boot D `ip nosuchobj` exit 1 且含 `nosuchobj`
+  与 netlink 报错；Boot E `rsync -r /mnt/ram/no_such /mnt/ram/dst2` exit 23 且含 `No such file or directory`。
+  均未挂死、未静默成功。
+- **局部检查**：`warn_gate` `WARN-GATE OK`（322 TU）；`genboard --check` up to date；`ci_gate.check_linux_abi_host()`
+  → `LINUX-ABI HOST OK 15243 checks, 0 failed`；手工 `linuxabifork` 档 17920 checks 中 20 条既有 T13 fcntl 锁
+  FAIL（与本批无关）、T135 新增 6 条 0 FAIL；`ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过。
+  未跑全量 `ci_gate`/`coverage_gate.py`（未获许可）；未改门禁脚本、覆盖率基线、档位集合。
+- **偏离与诚实边界**：
+  1. 证据只到 QEMU L2，不是真板；不声称 100% 兼容，只声称 §2.2 与 §4 列出的命令与输出的实测结果；
+  2. 应用测面按 §1.2-4：权限/设备类工具只测版本命令（及少数据定性功能命令）；`strace` 只 `-V`；`binutils`
+     只 readelf/ar/nm/size/strings/c++filt 有功能命令，其余只 `--version`；`rsync` 只本地目录复制；`getopt`
+     受 shell `exec` 8 token 上限；`envsubst` 管道靠 busybox `sh -c`；`ncdu` 只 `-o` JSON；`screen`/`ccache`
+     只版本；
+  3. 冻结判据 3 条因上游行为/环境装配/语义假设未达成并登记 §1.3：`A_peekfd`（上游 `return 1`）、`F_ccache`（无
+     `HOME`/`/etc/passwd`）、`E_rsync_cat`（rsync 落点 `dst/srcdir/t.txt`，诊断 `E_rsync_cat_diag` 验证）；冻结
+     命令与 §2 数值不改；
+  4. 启动自检既有噪声 `[sec] FILTER FAIL`、`[dup] FAIL: 5 checks failed`、`[fork] FAIL: 29 checks failed`
+     （§1.3-5），属既有配置自检输出，与本批判据无关；
+  5. 读数镜像口径：A–D/F/G 为 5 155 432 B（`83c72b8`）镜像、E 为 5 155 480 B（`6109567`）最终镜像重跑
+     （§1.3-6）；未重跑其余 6 个 boot；
+  6. 临时脚本/日志/样本副本都在项目内临时目录（不入库，未获许可未删除任何文件）；仅 QEMU L2。
+
+### 4.11 记后修复：rsync 三轮缺口链与 ping prctl（2026-12-30，不改 §2 判据数值）
+
+- 首轮 Boot E `E_rsync_func` exit 23：`send_files failed to open "/mnt/ram/srcdir/t.txt": Is a directory (21)`
+  → `lx_open_core` 加 `O_DIRECTORY` 非目录 `-ENOTDIR`（`83c72b8`）。
+- 第二轮 exit 23：`mkstemp "/mnt/ram/dst/srcdir/.t.txt.XXXXXX" failed: No such file or directory (2)`（fork 子
+  进程 cwd 被复位成 `/`）→ `lx_proc_fork_child` 继承父 cwd（`6109567`），第三轮 `E_rsync_func` exit 0。
+- `ping -V` 首轮 `prctl: Invalid argument`（exit -1）→ 补 `PR_SET_KEEPCAPS`/`PR_GET_KEEPCAPS`（`83c72b8`），
+  `D_ping` exit 0。
+- Boot E 首轮 7 boot 并行启动自检超时 PRE-FAIL（§1.3-4），备份后单独重跑。
+- 诊断定位 `E_rsync_cat` 为 rsync 落点假设错误（§1.3-7），重跑 Boot E（1747.8 s）得冻结 4/5 + 诊断 PASS。
