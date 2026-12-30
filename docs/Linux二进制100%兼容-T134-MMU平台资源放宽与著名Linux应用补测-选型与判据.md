@@ -179,7 +179,19 @@ tmux / htop / wget），按 MMU 平台把 QEMU LA64 板级资源放开（littlef
 
 ### 1.3 勘误（实现与实测后登记；不改 §2 判据数值）
 
-（读数后回填。）
+1. **API 文档路径名**：§2.4 写的 `docs/api/Ark RTOS API参考.md` 实为 `docs/api/Ark RTOS_API参考.md`（空格 vs 下划线）；本批按实际文件重新生成（`tools/gen_api_doc.py --md`），差异只有 `ARKRTOS_FS_PATH_MAX`、`ARKRTOS_VFS_PATH_MAX` 两节因 `#ifndef` 包裹而变化，形态与既有 `#ifndef ARKRTOS_SYNC_OK` 等条目一致。
+2. **VFS/FS 路径与名称上限（实现补充，仅 MMU 档）**：`LX_PATH_MAX` 放开到 256 后 Boot A `git commit` 仍 exit 1，根因是 VFS 全路径上限 64（`/mnt/ram/r/.git/objects/4b/<38 位哈希>` = 65 字节，ENAMETOOLONG）与单段名上限 32（38 字符哈希名，ENAMETOOLONG）。新增四个板级 Kconfig/defconfig 宏 `ARKRTOS_VFS_PATH_MAX=256`、`ARKRTOS_VFS_NAME_MAX=64`、`ARKRTOS_FS_PATH_MAX=256`、`ARKRTOS_FS_NAME_MAX=64`（`genboard.py` 段四注释与符号表同步、重新生成 `arkrtos_board_config.h`）；`ark_vfs_config.h`/`arkrtos_vfs.h`/`arkrtos_fs.h`/`arkrtos_fs.c` 改为板级宏存在时采用、否则回退 64/32（MCU 档与宿主默认测试不变）。名称上限取 64 而非 Linux 255：只覆盖 38 字符对象名并控 RAM。
+3. **单文件上限**：`ARKRTOS_FS_FILE_MAX` 8 MiB → 16 MiB（`python3.14` 8.8 MB 二进制在 8 MiB 处 littlefs 短写 `-1007`）；真实容量仍由卷大小决定。
+4. **帧池扩到 32 MiB**：`ARKRTOS_QEMU_FRAME_COUNT` 4096→8192（正好 `ARKRTOS_USE_PAGING_FRAMES` 编译期上限），`arkrtos_port.c` 按容量补 MTLB +17/+18 两条 PS=22 恒等映射（+11/+14 已有），上限检查 4096→8192；原因：python3.14 主镜像 + 库 + brk 单进程超 16 MB，按需缺页取不到帧在退出路径二次缺页致内核停机。
+5. **Linux ABI 兼容层另三处**：`LX_PATH_MAX` 64→256；`/dev/null` 作为无状态字符设备 fd（`LX_FD_NULL=25`，open/read/write/pread/pwrite/seek/select/stat/access/statx 全走该类别）；`lx_renameat_core` 补覆盖语义（littlefs rename 不覆盖已存在目标，先删目标再改名）。
+6. **宿主测试**：`test_linux_abi_host.c` 随 `LX_PATH_MAX=256` 更新（299/300/255/256 字节边界断言、T84 107 字节 bind 正向、mock 缓冲 64→128），并补 `/dev/null` 与 renameat 覆盖相关断言。
+7. **实跑夹具偏离（不改判据命令语义）**：
+   - Boot A 的 commit：shell `exec` 参数上限 8 个无法容纳 `-C ... -c user.name=... -c user.email=...`，实际先 `cp /mnt/ram/gitcfg /mnt/ram/r/.git/config`（122 B）再 `exec LD_LIBRARY_PATH=/mnt/ram GIT_DIR=/mnt/ram/r/.git /mnt/ram/git commit --allow-empty -m ok`；
+   - Boot C 在 `ssh -V` 前 `cp /mnt/ram/passwd /etc/passwd`（31 B 夹具）；
+   - Boot F 依赖库清单补漏 `libresolv.so.2`（签名副本 67 632 B），tmux 用 `LOCPATH=/mnt/ram/locale LC_ALL=C.UTF-8` + 外部 locale 数据夹具（Ubuntu 24.04 `C.utf8` 12 个文件，glibc 2.39 数据由本批 glibc 2.43 读取，兼容成立但不属 Debian loong64 原件）；
+   - Boot E 在最终 ELF 上首次启动自检偶发 `[DBG] out-of-window badv=0xfffffff0` → `refill ... fatal`（`addr2line` 指 `la_switch_inline`，旧 ELF 的 `bootR2_D.log` 亦见同类），备份为 `bootR5_E.*` 后单独重跑通过；登记为既有偶发启动自检 flake。
+8. **git commit 伴生告警（exit 0 仍达判据，未深究）**：`ark_vfs:119 open_write on /r/.git/objects/...: parent directory missing` 与 `error: cannot run maintenance: No such file or directory`（guest PATH 内无 git 可执行）。
+9. **`file` 版本输出多一行**：`magic file from /etc/magic:/usr/share/misc/magic`（无 magic.mgc 可加载），不影响 `file-5.47` 判据。
 
 ## 2. 判据（正向 + 反假绿，数值冻结）
 
@@ -264,44 +276,107 @@ tmux / htop / wget），按 MMU 平台把 QEMU LA64 板级资源放开（littlef
 - 回填：本判据 §4；`docs/已知限制.md`/`.en.md`；`docs/Linux二进制100%兼容-口径与路线图.md` 1 行；
   `docs/欠账盘点.md`（blob 法）；`docs/README.md`/`.en.md` 索引行补读数摘要。
 
-## 4. 实现附记（读数后填写，不改 §2 判据数值）
+## 4. 实现附记（读数回填，不改 §2 判据数值）
 
 ### 4.1 实现改动
 
-（读数后填写。）
+- `board/qemu_loongarch64/drvblk.h`：`ARKRTOS_QEMU_BLK_SIZE` 12 MiB → 16 MiB（16 777 216 B）。
+- `config/kconfig/board/Kconfig.qemu_loongarch64` + `config/qemu_loongarch64_defconfig` + `tools/kconfig/genboard.py`：`CHIP_RAM_SIZE` 20 → 24 MiB，`ARKRTOS_QEMU_FRAME_COUNT` 4096 → 8192，新增 `ARKRTOS_VFS_PATH_MAX=256`、`ARKRTOS_VFS_NAME_MAX=64`、`ARKRTOS_FS_PATH_MAX=256`、`ARKRTOS_FS_NAME_MAX=64`；`board/qemu_loongarch64/arkrtos_board_config.h` 由 `genboard.py --board qemu_loongarch64` 重新生成（不手改生成头）。
+- `kernelsrc/port/loongarch/la64/arkrtos_port.c`：内核 RAM 超过 0x01800000 时补第四条 PS=22 内核恒等映射（`la_tlb_fill(0x01800000u, 22u, LA_MTLB_INDEX + 16u, …)`）；帧池 >4096 帧时补 MTLB +17/+18 两条 PS=22 帧池恒等映射，编译期上限 4096 → 8192，槽位注释同步。
+- `kernelsrc/components/ark_vfs/include/ark_vfs_config.h`、`kernelsrc/include/arkrtos_vfs.h`、`kernelsrc/include/arkrtos_fs.h`、`kernelsrc/src/arkrtos_fs.c`：路径/名称上限改为“板级宏存在则采用，否则保持 64/32”；`ARKRTOS_FS_FILE_MAX` 8 → 16 MiB。
+- `kernelsrc/src/arkrtos_linux_abi.c`：`LX_PATH_MAX` 64 → 256；新增 `LX_FD_NULL=25`（`/dev/null` 无状态字符设备 fd，覆盖 open/dup/fork继承/read/write/pread/pwrite/seek/select/stat/access/statx）；`lx_renameat_core` 补覆盖语义（littlefs rename 不覆盖已存在目标）。
+- `kernelsrc/tests/test_linux_abi_host.c`：`LX_PATH_MAX=256` 下边界断言（299/300/255/256 字节）、T84 107 字节 bind 正向、mock 缓冲 64 → 128、`/dev/null` 与 renameat 覆盖用例。
+- `docs/api/Ark RTOS_API参考.md`：`gen_api_doc.py --md` 重新生成（`ARKRTOS_FS_PATH_MAX`/`ARKRTOS_VFS_PATH_MAX` 两节因 `#ifndef` 包裹而变化）。
+- MCU / 非 MMU 板默认资源与上限不动（不定义这些板级宏即走原值）。
 
 ### 4.2 提交链
 
-- 判据冻结 → 实现提交 → 回填提交（本提交）。
+- 判据冻结 `f671b1d` → 实现一（卷 16 MiB / RAM 24 MiB / 第四条内核 PS=22 映射 / 板级头与 API 文档重生成）`8861a11` → 实现二（VFS/FS 上限 256/64、帧池 8192 帧 + MTLB +17/+18、`LX_PATH_MAX` 256、`/dev/null` fd、renameat 覆盖、宿主断言）`6973779` → 回填提交（本提交）。
 
 ### 4.3 构建与几何自证
 
-（读数后填写。）
+- 动态档镜像按 §2.1 同组参数重编（`build_t134.sh`）：`build_t134.log` 0 处 warning、`EXIT=0`；产物 `build/qemu_loongarch64/ark_qemu_la64.elf` 5 154 944 B（12-30 11:34）。
+- `genboard.py --board qemu_loongarch64 --check` → `board\qemu_loongarch64\arkrtos_board_config.h is up to date`。
+- 生成头含 `#define CHIP_RAM_SIZE (24 * 1024 * 1024)`、`ARKRTOS_QEMU_FRAME_COUNT 8192u`、`ARKRTOS_VFS_PATH_MAX 256u`、`ARKRTOS_VFS_NAME_MAX 64u`、`ARKRTOS_FS_PATH_MAX 256u`、`ARKRTOS_FS_NAME_MAX 64u`；`build/qemu_loongarch64/ldconsts.h` 的 `CHIP_RAM_SIZE` = `0x01800000`（25 165 824）。
+- 镜像 `readelf -sW`：`__ram_end = 0x01c00000`，`__bss_end = 0x01a6a970`，`__bss_end + 0x10000 = 0x01a7a970 <= 0x01c00000`（余 0x185690，约 1.52 MiB）。
 
 ### 4.4 短 boot 自证与局部宿主检查
 
-（读数后填写。）
+- 短 boot（`shortboot5.py` → `boot_short5.log`）：串口含 `[FS] blk ram0 found=1 init=1 size=16777216 erase=4096`、`[FS] format rc=0`、`[FS] vfs_init rc=0`、`[FS] write rc=0 read rc=0 len=17 -> match`、`[FS] cap write rc=0 bytes=655360 read len=655360 -> match`、`[FS] PASS`，`PASS_FOUND=True elapsed=0.2s`。
+- `tools/warn_gate.py`（`warn_gate_t134f.log`）：`WARN-GATE OK`（322 个宿主可编 TU、另 1 档按口径关掉 3 个选项；`-Wall -Wextra -Wshadow …` 零告警），`RC=0`。
+- 宿主 VFS/FS 档（`hostcheck.py vfs vfslfs fs fsnofs`，`hc_vfs_t134e.log`）：`RC=0`，并集 `arkrtos_fs 93.57% (baseline 93.09) [713/762]`、`arkrtos_vfs 98.94% (baseline 98.79) [467/472]`、`arkrtos_vfs_lfs 99.24% (baseline 99.02) [262/264]`，均不低于基线。
+- 宿主 linuxabi 13 档（`hostcheck.py`，`hc_lx4.log`）：`RC=0`，并集 `arkrtos_linux_abi 99.13% (baseline 97.6) [24479/24693]`，13 档全 `ok`。
+- 宿主 audit/mpu 档（`hostcheck.py audit audit-off mpu mpu-off`，`hc_ma_t134g.log`）：`RC=0`，`arkrtos_audit 98.78% (baseline 98.78) [242/245]`、`arkrtos_mpu 100.00% (baseline 100.00) [97/97]`（该子集未覆盖 `arkrtos_ptable` 全量，子集模式下的 ptable 百分比不可与基线比较）。
 
 ### 4.5 Boot A 读数
 
-（读数后填写。）
+上传 13 439 088 B（12.82 MiB），`ELAPSED=1718.9s`，`RC=0`：
+
+| 命令 | 结果 |
+|---|---|
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/perl /mnt/ram/t.pl` | exit 0，输出 `perl-ok 42` |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/git --version` | exit 0，`git version 2.55.0` |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/git init /mnt/ram/r` | exit 0 |
+| `cp /mnt/ram/gitcfg /mnt/ram/r/.git/config` | 122 bytes copied（夹具，见 §1.3-7） |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/git -C /mnt/ram/r hash-object /mnt/ram/t_sha.txt` | exit 0，输出 `8976f550f0781b92f650ee874c5ee495db7916dc` |
+| `exec LD_LIBRARY_PATH=/mnt/ram GIT_DIR=/mnt/ram/r/.git /mnt/ram/git commit --allow-empty -m ok` | exit 0，`[master (root-commit) 4c6e901] ok`（伴 `parent directory missing` 与 `cannot run maintenance` 告警，见 §4.10） |
+| `exec LD_LIBRARY_PATH=/mnt/ram PKG_CONFIG_PATH=/mnt/ram /mnt/ram/pkgconf --modversion zlib` | exit 0，`1.3.2` |
+
+`lxstat: handled=45 enosys=0 efault=0 other=9 mprotect=6`；反假绿 `exec /mnt/ram/perl /mnt/ram/t.pl` exit 127（`libm.so.6: cannot open shared object file: No such file or directory`）。
 
 ### 4.6 Boot B 读数
 
-（读数后填写。）
+上传 7 465 992 B（7.12 MiB），`ELAPSED=858.9s`，`RC=0`：
+
+| 命令 | 结果 |
+|---|---|
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/zsh /mnt/ram/t.zsh` | exit 0，`zsh-ok 42` |
+| `exec LD_LIBRARY_PATH=/mnt/ram TCL_LIBRARY=/mnt/ram/tcl8.6 /mnt/ram/tclsh8.6 /mnt/ram/t.tcl` | exit 0，`tcl-ok 42` |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/file --version` | exit 0，`file-5.47`（另 `magic file from /etc/magic:/usr/share/misc/magic`） |
+
+`lxstat: handled=72 enosys=0 efault=0 other=2 mprotect=12`；反假绿 `exec /mnt/ram/zsh /mnt/ram/t.zsh` exit 127（`libcap.so.2: cannot open shared object file: No such file or directory`）。
 
 ### 4.7 Boot C 读数
 
-（读数后填写。）
+上传 14 651 650 B（13.97 MiB），`ELAPSED=1667.1s`，`RC=0`：
+
+| 命令 | 结果 |
+|---|---|
+| `cp /mnt/ram/passwd /etc/passwd` | 31 bytes copied（夹具，见 §1.3-7） |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/openssl version` | exit 0，`OpenSSL 4.0.4 1 Dec 2026 (Library: OpenSSL 4.0.4 1 Dec 2026)` |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/openssl dgst -sha256 /mnt/ram/t_sha.txt` | exit 0，`SHA2-256(/mnt/ram/t_sha.txt)= ccfbba77ab7b04d9f3d176bbbe5963f019341c65fdbba077dd155dbbd511b07f` |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/ssh -V` | exit 0，`OpenSSH_10.7p2 Debian-1, OpenSSL 4.0.4 1 Dec 2026` |
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/socat1 -V` | exit 0，`socat version 1.8.1.3 on 28 Jun 2026 14:56:46` |
+
+`lxstat: handled=90 enosys=0 efault=0 other=2 mprotect=14`；反假绿 `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/openssl dgst -sha256 /mnt/ram/no_such` exit 1（输出含 `No such file or directory`）。
 
 ### 4.8 Boot D 读数
 
-（读数后填写。）
+上传 12 671 665 B（12.08 MiB），`ELAPSED=1557.4s`，`RC=0`：
+
+| 命令 | 结果 |
+|---|---|
+| `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/python3.14 -V` | exit 0，`Python 3.14.11` |
+| `exec LD_LIBRARY_PATH=/mnt/ram PYTHONHOME=/mnt/ram/py /mnt/ram/python3.14 /mnt/ram/t.py` | exit 0，`py-ok 42` |
+
+`lxstat: handled=269 enosys=0 efault=0 other=89 mprotect=10`；反假绿（去 `PYTHONHOME`）exit 1，输出 `Fatal Python error: Failed to import encodings module` 与 `ModuleNotFoundError: No module named 'encodings'`。
 
 ### 4.9 Boot E/F/G 读数
 
-（读数后填写。）
+- **Boot E**（10 152 425 B，9.68 MiB；最终 ELF 单独重跑 `boot_E.log`，`ELAPSED=1129.4s`，`RC=0`）：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/vim.basic --version` exit 0，输出 `VIM - Vi IMproved 9.2 (2026 Feb 14, compiled Dec 18 2026 12:14:40)`；`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/vim.basic -es -u NONE -S /mnt/ram/t.vim` exit 0，随后 `cat /mnt/ram/v.out` 输出 `vim-ok`；`lxstat: handled=184 enosys=0 efault=0 other=22 mprotect=20`。首次运行在最终 ELF 上启动自检崩溃（`badv=0xfffffff0` fatal），备份 `bootR5_E.*` 后重跑通过，见 §1.3-7 与 §4.10。
+- **Boot F**（11 885 440 B，11.34 MiB；`ELAPSED=1325.9s`，`RC=0`）：`exec LD_LIBRARY_PATH=/mnt/ram LOCPATH=/mnt/ram/locale LC_ALL=C.UTF-8 /mnt/ram/tmux -V` exit 0，`tmux 3.8a`；`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/htop --version` exit 0，`htop 3.5.3`；`lxstat: handled=107 enosys=0 efault=0 other=2 mprotect=18`。
+- **Boot G**（13 188 856 B，12.58 MiB；`ELAPSED=1421.6s`，`RC=0`）：`exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/wget --version` exit 0，`GNU Wget 1.25.0 built on linux-gnu.`；`lxstat: handled=183 enosys=0 efault=0 other=9 mprotect=30`。
 
 ### 4.10 反假绿、局部检查与偏离边界登记
 
-（读数后填写。）
+- **反假绿 4 条全达成**：Boot A 去 `LD_LIBRARY_PATH` 的 perl exit 127 且含 `cannot open shared object file`；Boot B 去 `LD_LIBRARY_PATH` 的 zsh exit 127（同上）；Boot C 不存在的文件 exit 1 且含 `No such file or directory`；Boot D 去 `PYTHONHOME` exit 1 且含 `No module named 'encodings'`/`Fatal Python error`。均未挂死、未静默成功。
+- **局部检查**：`warn_gate` `WARN-GATE OK`（322 TU）；`genboard --check` up to date；API 文档重新生成与 `docs/api/Ark RTOS_API参考.md` 一致；宿主 `linuxabi` 13 档并集 99.13%（≥ 基线 97.6）、`vfs/vfslfs/fs/fsnofs` 并集 93.57/98.94/99.24%（均≥基线）、`audit/mpu` 98.78%/100.00%（=基线），全部 `RC=0` 无 failed；`ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过。未跑全量 `ci_gate`/`coverage_gate.py`（未获许可）；未改门禁脚本、覆盖率基线、档位集合。
+- **偏离与诚实边界**：
+  1. 证据只到 QEMU L2，不是真板；不声称 100% 兼容，只声称上表命令与输出的实测结果；
+  2. 应用测面按 §1.2-4：`file` 只 `--version`（无 magic.mgc）；`tmux`/`htop` 只版本号（无 PTY）；`ssh`/`socat1`/`wget` 只 `-V`/`--version`（无对端/无网卡）；`zsh` 只脚本模式；`python3.14` 只内建 + 最小 stdlib；`perl` 只核心 perl-base；
+  3. VFS/FS 路径 256、名称 64、`LX_PATH_MAX` 256 只在 MMU 板（QEMU LA64 板级宏）生效，MCU 档仍为 64/32；`ARKRTOS_FS_FILE_MAX` 16 MiB 为全局上限（真实仍受卷容量约束）；
+  4. `git commit` exit 0 但伴随 `ark_vfs ... parent directory missing`（git 创建目录未成功）与 `error: cannot run maintenance: No such file or directory`（guest PATH 无 git），未深究，不声称完全兼容 git；
+  5. Boot E 首次运行在最终 ELF 上启动自检偶发 `[DBG] out-of-window badv=0xfffffff0` → `[LA64U] KERNEL refill (plv0) ... fatal`（`addr2line` 指 `la_switch_inline`），旧 ELF 的 `bootR2_D.log` 也出现过同类；备份日志后单独重跑通过（即 §4.9 读数），属既有偶发启动自检 flake，未修；
+  6. Boot F 的 tmux 依赖外部夹具：Ubuntu 24.04 `C.utf8` locale 12 文件（glibc 2.39 数据）由本批 glibc 2.43 读取，外加 `libresolv.so.2` 签名副本；
+  7. `docs/api/Ark RTOS API参考.md` 中 `ARKRTOS_FS_PATH_MAX`/`ARKRTOS_VFS_PATH_MAX` 因 `#ifndef` 包裹而重新生成（见 §1.3-1）；
+  8. 临时脚本/日志/样本副本均在 `D:\Aitools\tmp\t134` 不入库，未获许可未删除任何文件；仅 QEMU L2，不声称 100%。

@@ -462,3 +462,4 @@ NUMA（`mbind`/`set_mempolicy` 等）、
   条通过"的读数，不接受"跑起来了"这种说法。
 - 不声称真板已验：所有读数都来自 QEMU/宿主，真板一项未做，见
   `docs/欠账盘点.md`。
+- 2026-12-30 T134：MMU 档（QEMU LA64）资源再放开——卷 16 MiB、内核 RAM 24 MiB、帧池 32 MiB、VFS/FS 路径/名 256/64（仅 MMU 档）、`LX_PATH_MAX` 256；14 个著名 Linux 应用（perl/git/pkgconf/zsh/tclsh8.6/file/openssl/ssh/socat/python3.14/vim.basic/tmux/htop/wget）7 个 boot 实跑全部正向 exit 0，仅 QEMU L2，见 [T134 判据](Linux二进制100%兼容-T134-MMU平台资源放宽与著名Linux应用补测-选型与判据.md) §4。
