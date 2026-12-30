@@ -26410,6 +26410,9 @@ static void t_t13(t_ctx *c)
     ck(strcmp((const char *)&g_user[T_DATA_OFF], "/mnt/ram/dst") == 0,
        "T135: fork 子进程继承父 cwd（/mnt/ram/dst）");
     arkrtos_current_task_id = 7;
+    /* 夹具还原：本块把 stat 说成目录（chdir 要求目标存在且是目录），
+     * 后面的用例（open_as 不碰 g_stat_mode、直接开普通文件加记录锁）会复用它。 */
+    g_stat_mode = 0u;
 
     /* fork 失败映射：每种装载器错误都要落回 Linux 的 errno */
     {
