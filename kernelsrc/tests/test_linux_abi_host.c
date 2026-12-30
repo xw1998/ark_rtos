@@ -643,6 +643,8 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_POLLNVAL             (0x0020u)
 #define T_PR_SET_DUMPABLE   (4u)
 #define T_PR_GET_DUMPABLE   (3u)
+#define T_PR_SET_KEEPCAPS   (8u)
+#define T_PR_GET_KEEPCAPS   (7u)
 #define T_PR_SET_NAME       (15u)
 #define T_PR_GET_NAME       (16u)
 #define T_PR_SET_PDEATHSIG  (1u)
@@ -5330,6 +5332,18 @@ static void t_compat_t2(t_ctx *c)
     (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 7UL, 0UL, 0UL);
     (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_DUMPABLE, 0UL, 0UL, 0UL);
     ck_ret(c, 1, "PR_SET_DUMPABLE 非 0 归一成 1");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_KEEPCAPS, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_GET_KEEPCAPS 默认 0");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_KEEPCAPS, 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_SET_KEEPCAPS(1) 成功（ping limit_capabilities 依赖）");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_KEEPCAPS, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "PR_GET_KEEPCAPS 读回 1");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_KEEPCAPS, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "PR_SET_KEEPCAPS 非 0/1 -EINVAL（Linux 同义）");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_KEEPCAPS, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_SET_KEEPCAPS(0) 成功");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_KEEPCAPS, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_GET_KEEPCAPS 读回 0");
     (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_NNP, 1UL, 0UL, 0UL);
     ck_ret(c, 0, "PR_SET_NO_NEW_PRIVS 成功（恒真的空操作）");
     (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_NNP, 0UL, 0UL, 0UL);
@@ -5615,6 +5629,15 @@ static void t_compat_t2b(t_ctx *c)
     ck_ret(c, 4, "openat(目录 fd, \"inner.txt\") 成功");
     ck(strcmp(g_stat_path, "/mnt/ram/inner.txt") == 0,
        "相对名按目录 fd 的路径拼成 /mnt/ram/inner.txt");
+    (void)call(c, T_NR_OPENAT, 3UL, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDONLY | T_O_DIRECTORY), 0UL);
+    ck_ret(c, -T_ENOTDIR,
+           "T135: O_DIRECTORY 开普通文件 -ENOTDIR（rsync 叶节点探目录依赖）");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), (unsigned long)(T_O_RDONLY | T_O_DIRECTORY), 0UL);
+    ck_ret(c, -T_ENOTDIR, "T135: O_DIRECTORY 直接路径开普通文件也 -ENOTDIR");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
 
     /* ---- 解析层的错误分支：坏 dirfd / 非目录 fd / 空指针 / 超长 ---- */
     fresh(c);

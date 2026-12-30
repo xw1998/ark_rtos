@@ -2792,6 +2792,10 @@ typedef struct
     /* prctl(PR_SET_DUMPABLE)：Linux 默认 1。本内核没有 core dump，但
      * PR_GET_DUMPABLE 问的是「这个旗标」，如实存一个值比编 0/1 都强。 */
     uint8          dumpable;
+    /* T135：prctl(PR_SET_KEEPCAPS=8) 的旗标（默认 0、fork 继承、exec 清零，
+     * 与 Linux 同义）。本内核没有 capabilities 集合，旗标只记不用：ping 的
+     * limit_capabilities() 在 setuid 前后各调一次，第二次是清 0。 */
+    uint8          keepcaps;
     /* T2 收尾：setpriority 记下的 nice 值（-20..19，默认 0）。只记录，
      * 不参与调度权重 —— getpriority 如实回它，不假装影响了 CPU 分配。 */
     int8           nice;
@@ -5225,6 +5229,7 @@ static void lx_proc_zero(uint32 slot)
     s_proc[slot].pgid     = 0;
     s_proc[slot].sid      = 0;
     s_proc[slot].dumpable = 1u;
+    s_proc[slot].keepcaps = 0u;
     s_proc[slot].nice     = 0;
     s_proc[slot].ioprio   = 0u;
     for(i = 0u; i < (uint32)LX_COMM_MAX; i++)
@@ -13944,6 +13949,15 @@ static int32 lx_open_core(char *path, uint32 flags)
     }
     else
     {
+        /* T135：O_DIRECTORY 只接受目录 —— 对普通文件回 -ENOTDIR（Linux
+         * 同义）。rsync 3.5.2 的 secure_walk_at() 先对叶节点 openat
+         * (O_DIRECTORY|O_NOFOLLOW) 探目录，只有 ENOTDIR/ENOENT 才改按文件
+         * 打开；旧实现把 O_DIRECTORY 当白名单忽略，探目录反而成功，rsync
+         * 便把普通文件当目录报 "Is a directory"（JSON t.txt 的 23 退出码）。 */
+        if((flags & (uint32)LX_O_DIRECTORY) != 0u)
+        {
+            return -LX_ENOTDIR;
+        }
         /* T106：普通文件可写打开。先问挂载点是否可写（RO 挂载 → -EROFS，
          * 与 Linux 在只读挂载上 open 写同义），再处理 O_EXCL / O_TRUNC；
          * FILEMAP 档的 O_RDWR（无 CREAT/TRUNC）也在这里，wr=1 同样成立。 */
@@ -16124,6 +16138,7 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
     {
         /* T24：seccomp 滤镜随 fork 继承（Linux 同义：子进程不能用 fork
          * 把自己洗白）。切片指向同一块只读指令池。 */
+        s_proc[slot].keepcaps = s_proc[(uint32)pslot].keepcaps;
         s_proc[slot].sec_mode = s_proc[(uint32)pslot].sec_mode;
         s_proc[slot].sec_n    = s_proc[(uint32)pslot].sec_n;
         /* T89：监听器 / WAIT_KILLABLE 随 fork 继承（进程组/会话已在块外）。 */
@@ -22907,6 +22922,8 @@ static int32 lx_getrusage(void *p_ctx)
 #define LX_PR_GET_PDEATHSIG         (2u)
 #define LX_PR_GET_DUMPABLE          (3u)
 #define LX_PR_SET_DUMPABLE          (4u)
+#define LX_PR_SET_KEEPCAPS          (8u)
+#define LX_PR_GET_KEEPCAPS          (7u)
 #define LX_PR_SET_NAME              (15u)
 #define LX_PR_GET_NAME              (16u)
 #define LX_PR_SET_NO_NEW_PRIVS      (38u)
@@ -22956,6 +22973,17 @@ static int32 lx_prctl(void *p_ctx)
         return 0;
     case LX_PR_GET_DUMPABLE:
         return (int32)lx_proc_curp()->dumpable;
+    case LX_PR_SET_KEEPCAPS:
+        /* Linux：arg 只接受 0/1，其余 -EINVAL；本内核没有 capability 集合，
+         * 记住旗标、回读自洽（ping 的 limit_capabilities() 依赖它返回 0）。 */
+        if(a2 > 1ul)
+        {
+            return -LX_EINVAL;
+        }
+        lx_proc_curp()->keepcaps = (uint8)((a2 == 0ul) ? 0u : 1u);
+        return 0;
+    case LX_PR_GET_KEEPCAPS:
+        return (int32)lx_proc_curp()->keepcaps;
     case LX_PR_SET_NO_NEW_PRIVS:
         /* 本内核没有「执行时涨权限」这件事（谁调用谁就是 root），所以这条是
          * 恒真的空操作；Linux 也允许重复设置。 */
