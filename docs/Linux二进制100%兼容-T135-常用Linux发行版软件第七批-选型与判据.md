@@ -396,9 +396,10 @@ binutils 13 个、iproute2 2 个、iputils-ping、lsof、rsync、screen、ccache
 - `tools/warn_gate.py`（`warn_gate.log`）：`WARN-GATE OK`（322 个宿主可编 TU、零告警），`RC=0`。
 - 宿主 linuxabi 档（`ci_gate.check_linux_abi_host()`，`host_check.log`）：`RC=0`，
   `LINUX-ABI HOST OK 15243 checks, 0 failed`。
-- 手工编 `linuxabifork` 档（含 T135 6 条 cwd 断言）：`LINUX-ABI HOST FAIL 20/17920`，20 条 FAIL 全为既有 T13
-  fcntl 锁用例（如 `T13: 5 号在 [0,100) 加写锁: got -22 want 0`），T135 新增 6 条断言 0 FAIL；该档不在
-  `check_linux_abi_host()` 的 9 档内。
+- 手工编 `linuxabifork` 档（含 T135 6 条 cwd 断言）：交付当时读数 `LINUX-ABI HOST FAIL 20/17920`，
+  20 条 FAIL 是 T135 新增断言块未还原夹具 `g_stat_mode`（为 chdir 把 stat 说成目录）导致后续 T13
+  fcntl 锁用例的 fd 被当目录、`F_SETLK` 回 `-EINVAL`，已由 `facd534` 修复（见 §4.12）；修后
+  `LINUX-ABI HOST OK 17920 checks, 0 failed`。
 
 ### 4.5 Boot A 读数
 
@@ -493,9 +494,10 @@ binutils 13 个、iproute2 2 个、iputils-ping、lsof、rsync、screen、ccache
   与 netlink 报错；Boot E `rsync -r /mnt/ram/no_such /mnt/ram/dst2` exit 23 且含 `No such file or directory`。
   均未挂死、未静默成功。
 - **局部检查**：`warn_gate` `WARN-GATE OK`（322 TU）；`genboard --check` up to date；`ci_gate.check_linux_abi_host()`
-  → `LINUX-ABI HOST OK 15243 checks, 0 failed`；手工 `linuxabifork` 档 17920 checks 中 20 条既有 T13 fcntl 锁
-  FAIL（与本批无关）、T135 新增 6 条 0 FAIL；`ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过。
-  未跑全量 `ci_gate`/`coverage_gate.py`（未获许可）；未改门禁脚本、覆盖率基线、档位集合。
+  → `LINUX-ABI HOST OK 15243 checks, 0 failed`；`ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过。
+  交付当时手工 `linuxabifork` 档 17920 checks 中 20 条 T13 fcntl 锁 FAIL（交付时判作既有，后经旧测试文件对比
+  证实是 T135 断言块引入，已 `facd534` 修复，见 §4.12）；交付时未跑全量 `ci_gate`/`coverage_gate.py`（未获许可）；
+  未改门禁脚本、覆盖率基线、档位集合。
 - **偏离与诚实边界**：
   1. 证据只到 QEMU L2，不是真板；不声称 100% 兼容，只声称 §2.2 与 §4 列出的命令与输出的实测结果；
   2. 应用测面按 §1.2-4：权限/设备类工具只测版本命令（及少数据定性功能命令）；`strace` 只 `-V`；`binutils`
@@ -521,3 +523,24 @@ binutils 13 个、iproute2 2 个、iputils-ping、lsof、rsync、screen、ccache
   `D_ping` exit 0。
 - Boot E 首轮 7 boot 并行启动自检超时 PRE-FAIL（§1.3-4），备份后单独重跑。
 - 诊断定位 `E_rsync_cat` 为 rsync 落点假设错误（§1.3-7），重跑 Boot E（1747.8 s）得冻结 4/5 + 诊断 PASS。
+
+### 4.12 记后修复与全量门禁复跑（2026-12-30，不改 §2 判据数值）
+
+- 首轮全量（HEAD `fcd29cb`，WMI 进程树外，2026-12-30 19:24:15–19:46:17）`ci_gate --jobs 8 --timeout 2400`：
+  `141 check(s) passed, 2 failed, 0 skipped (local profile)`：`linux-abi`（12 passed, 2 failed，缺 `[sig]` 与
+  `parser-selfcheck` 读数）与 `coverage-host`（`COVERAGE-GATE FAIL: 1 处不达标`，唯坏项 `linuxabifork` 用例缺
+  `LINUX-ABI HOST OK`：`LINUX-ABI HOST FAIL 20/17920`）。同轮全量 `coverage_gate` 模块门槛其余全 `ok`，
+  13 档并集（去掉失败的 `linuxabifork` 档）`22618/22898 = 98.7772%`。
+- `linuxabifork` 20 条 FAIL 根因（旧测试文件对照证实是 T135 自身引入，不是既有用例）：T135 fork cwd 断言块为
+  `chdir("/mnt/ram/dst")` 把夹具 `g_stat_mode` 置成目录但未还原，同文件后续 T13 记录锁用例经 `open_as` 打开
+  普通文件（不碰 `g_stat_mode`）时 fd 被当目录，`F_SETLK` 回 `-EINVAL`（`T13: 5 号在 [0,100) 加写锁: got -22
+  want 0` 等 20 条）。对照：`83c72b8` 版测试文件 `LINUX-ABI HOST OK 17914 checks, 0 failed`，修复前
+  `20/17920`。修法只改 `kernelsrc/tests/test_linux_abi_host.c`：断言块收尾补 `g_stat_mode = 0u;`（`facd534`），
+  修后 `LINUX-ABI HOST OK 17920 checks, 0 failed`，T135 新增 6 条 cwd 断言保留。
+- 修复后全量（HEAD `facd534`，WMI 进程树外，2026-12-30 19:51:24–20:13:18，ci 20 分 53 秒 + cov 1 分 01 秒）：
+  - `ci_gate --jobs 8 --timeout 2400`：**`143 check(s) passed, 0 failed, 0 skipped (local profile)`**（首轮
+    `linux-abi` 并行满载失败为间歇；本修复不涉信号/QEMU 代码，同负载全量复跑通过；`coverage-host` 83 个宿主
+    模块 ok；`linux-abi` QEMU 15 checks + exit 7 + parser self-check 4/4 ok）；
+  - `coverage_gate`（157 用例，`--jobs 8 --timeout 2400`）：**`COVERAGE-GATE OK  (83 个模块，行覆盖率均不低于基线)`**；
+    `linuxabifork` 用例 94.32%（17428/18478）；13 档并集 `arkrtos_linux_abi` **`24492/24706 = 99.1338%`**
+    （未覆盖 214 行）；基线 97.60 未改、未 `--update`、未改门禁脚本与档位集合。
