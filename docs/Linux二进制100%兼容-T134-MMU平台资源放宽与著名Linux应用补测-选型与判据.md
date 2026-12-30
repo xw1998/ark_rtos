@@ -380,3 +380,10 @@ tmux / htop / wget），按 MMU 平台把 QEMU LA64 板级资源放开（littlef
   6. Boot F 的 tmux 依赖外部夹具：Ubuntu 24.04 `C.utf8` locale 12 文件（glibc 2.39 数据）由本批 glibc 2.43 读取，外加 `libresolv.so.2` 签名副本；
   7. `docs/api/Ark RTOS API参考.md` 中 `ARKRTOS_FS_PATH_MAX`/`ARKRTOS_VFS_PATH_MAX` 因 `#ifndef` 包裹而重新生成（见 §1.3-1）；
   8. 临时脚本/日志/样本副本均在 `D:\Aitools\tmp\t134` 不入库，未获许可未删除任何文件；仅 QEMU L2，不声称 100%。
+
+### 4.11 记后修复：全量门禁 `smp-sym` 回归（2026-12-30，不改 §2 判据数值）
+
+- **现象**：获准跑全量 `ci_gate`（树外进程启动，140 项）得 139 passed / 1 failed（`smp-sym`，15.1 s），其余含 `fork`/`imx6ul-kernel`/`warn-clean`/`coverage-host` 全 PASS；全量 `coverage_gate.py --jobs 8`（157 用例）`COVERAGE-GATE OK`（83 模块均不低于基线，0 FAIL，未改基线）。`smp-sym` 确定性失败（复跑 3 次一致）：串口 `[smp] pg cpu1 on=0 rc=-2 look=0 hit=0 ppn=0x00000000 ps=0` → `[smp] pg result=FAIL(secondary paging)`，`[sym] cpu1 user_in=1 sw=1 cur=18 tick=71`（次核 tick 停在 71），缺 `[hello] bye`。T127（`ed8198f`）临时 worktree 对照 `SMP-SYM-GATE OK`（`pg cpu1 on=1 rc=0 look=1`、`user_in=3 sw=6 tick=1005…6006`）→ 属 T127 之后的回归。`[shva] result=FAIL(shared va)` 与 `[STKOVF] task 13` 在 T127 上同样存在，非门禁判据、非本次回归。
+- **根因**：`arkrtos_port.c` 的 `LA_PG_SNAP_MAX` 固定 8 条；T134 往 `la_mmu_init()` 静态映射加了 3 条进快照的条目——`8861a11` RAM 24 MiB 补第四条内核 PS=22 大页（MTLB +16，+1 条），`6973779` 帧池 8192 帧补第三/第四 PS=22 帧池映射（MTLB +17/+18，+2 条）——默认档快照条目从 7 条涨到 10 条，溢出置 `s_pg_snap_overflow`，`arkrtos_port_paging_enable_secondary()` 返回 `-2`，次核拒绝开分页、不再跑用户任务，缺 `[hello] bye`。
+- **修复**：`LA_PG_SNAP_MAX` 8 → 16（默认档 10 条；再开 `NET_VIRTIO` 加 5 条 PCIe 静态映射最坏 15 条），注释同步；未改门禁脚本、覆盖率基线、档位集合。
+- **复验**：改后 `tools/smp_sym_gate.py` 两档全过——profile1 `[sym] cpu1 user_in=4 sw=8 cur=4294967295 tick=2002`，profile2 `[lxkill] group exit victims=1 waited=1 skipped=0` tick=4008，`SMP-SYM-GATE OK`；`ci_gate` 局部复跑 `smp-sym` 20.3 s / `smp` 13.2 s / `warn-clean` 108.8 s / `format` 0.5 s / `doc-index` 0.0 s / `encoding` 62.7 s 6 项全 PASS。未重跑全量 `ci_gate`/`coverage_gate.py`（未获第二次许可）。

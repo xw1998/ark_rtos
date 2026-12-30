@@ -751,12 +751,16 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
  *          那一小段打开：之后运行期写的条目（动态 alias、换 App 窗口）
  *          是本核运行期状态，不进快照。
  *
- *          上限 8 条，实际用量随配置 5~7 条（内核 PS=22 两条或三条、内核
- *          UART、App UART 别名、帧池零/一/两条）。溢出**不静默丢条目**：
+ *          上限 16 条。T123 时用量 7 条；T134 把 RAM 扩到 24 MiB、帧池扩
+ *          到 8192 帧（32 MiB）后，默认档用量 10 条：内核 PS=22 四条、
+ *          内核 UART、App UART 别名、帧池 PS=22 四条；再开 NET_VIRTIO 还
+ *          多 5 条 PCIe 静态映射（ECAM 1 + MMIO 4 页），最坏 15 条。原上限
+ *          8 在 T134 后溢出（2026-12-30 全量门禁 smp-sym 红：`[smp] pg cpu1
+ *          rc=-2`），提到 16 覆盖当前全部板级配置。溢出**不静默丢条目**：
  *          置 s_pg_snap_overflow，
  *          次核启动时据此返回 -2 而不是带着缺条目的映射开 PG。
  * ============================================================ */
-#define LA_PG_SNAP_MAX      8u
+#define LA_PG_SNAP_MAX      16u
 
 typedef struct
 {
