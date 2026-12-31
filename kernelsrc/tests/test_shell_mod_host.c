@@ -15,8 +15,16 @@
 *   - that a real ELF64 image loads: arkrtos_elf_exec_space / info_space /
 *     running_in are stubs here, so nothing is parsed, mapped or scheduled;
 *   - that the 30 s cap is 30 s of wall time -- arkrtos_task_wait_internal is
-*     a counter stub, so this only proves the loop yields and stops after
-*     30000/20 polls;
+*     a counter stub that advances a fake millisecond clock (g_now_ms), so
+*     this only proves the loop yields and stops after 30000/20 polls;
+*   - that the kernel tick watchdog itself raises/restores priorities and
+*     wakes the shell -- arkrtos_task_exec_watch_arm/bind/disarm are stubs
+*     here that only record calls and arguments; the kernel side is proven
+*     on QEMU (T139 Boot P/Q). What this file does prove (T139) is the call
+*     order from shell_mod: arm before exec, bind after the info read,
+*     disarm on exec error / info failure / finished, and the timeout branch
+*     keeping the watchdog when a task id is known while disarming as a
+*     fallback when it is not;
 *   - that a real module can be loaded, relocated or unloaded: the module
 *     loader and the export table are stubs with conventional return codes;
 *   - that the shell task's own stack survives a real load (the 3080 B peak
@@ -158,6 +166,18 @@ static unsigned g_wait_calls;
 static unsigned g_wait_flip_at;   /* flip target task to INVALID at this poll */
 static uint32 g_wait_ms;
 
+/* T139: fake millisecond clock and the exec-watchdog call recorder. */
+static uint32 g_now_ms;
+static unsigned g_info_calls;
+static unsigned g_watch_arm_calls;
+static unsigned g_watch_bind_calls;
+static unsigned g_watch_disarm_calls;
+static unsigned g_watch_target_prio;
+static uint32 g_watch_timeout_ms;
+static int32 g_watch_bind_id;
+static int g_watch_arm_before_exec;
+static int g_watch_bind_after_info;
+
 /* Module side. */
 static int32 g_mod_load_rc;
 static int32 g_mod_count_before;
@@ -217,6 +237,7 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
 
 int32 arkrtos_elf_info_space(uint32 space, arkrtos_elf_info_t *p_out)
 {
+    g_info_calls++;
     g_info_space = space;
     if (g_info_rc != 0) {
         return g_info_rc;
@@ -253,10 +274,36 @@ const char *arkrtos_elf_error_name(int32 rc)
     }
 }
 
+uint32 arkrtos_kernel_get_time(void)
+{
+    return g_now_ms;
+}
+
+void arkrtos_task_exec_watch_arm(uint8 target_prio, uint32 timeout_ms)
+{
+    g_watch_arm_calls++;
+    g_watch_target_prio = (unsigned)target_prio;
+    g_watch_timeout_ms = timeout_ms;
+    g_watch_arm_before_exec = (g_exec_calls == 0) ? 1 : 0;
+}
+
+void arkrtos_task_exec_watch_bind(int32 target_id)
+{
+    g_watch_bind_calls++;
+    g_watch_bind_id = target_id;
+    g_watch_bind_after_info = (g_info_calls != 0) ? 1 : 0;
+}
+
+void arkrtos_task_exec_watch_disarm(void)
+{
+    g_watch_disarm_calls++;
+}
+
 void arkrtos_task_wait_internal(uint32 ms)
 {
     g_wait_calls++;
     g_wait_ms = ms;
+    g_now_ms += ms;
     if ((g_wait_flip_at != 0u) && (g_wait_calls >= g_wait_flip_at)) {
         uint32 i;
 
@@ -428,6 +475,17 @@ static void reset_env(void)
     g_wait_flip_at = 0u;
     g_wait_ms = 0u;
 
+    g_now_ms = 0u;
+    g_info_calls = 0u;
+    g_watch_arm_calls = 0u;
+    g_watch_bind_calls = 0u;
+    g_watch_disarm_calls = 0u;
+    g_watch_target_prio = 0u;
+    g_watch_timeout_ms = 0u;
+    g_watch_bind_id = 0;
+    g_watch_arm_before_exec = 0;
+    g_watch_bind_after_info = 0;
+
     g_mod_load_rc = ARKRTOS_MOD_OK;
     g_mod_count_before = 0;
     g_mod_count_after = 0;
@@ -467,12 +525,22 @@ static void t_exec_usage_and_load_errors(void)
     CK_I(g_exec_calls, 1);
     CK_S(g_exec_path, "hi");
     CK_I(g_exec_argc, 1);
+    /* T139: the watchdog armed before exec and got disarmed on the error */
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_arm_before_exec, 1);
+    CK_I(g_watch_target_prio, (unsigned)ARKRTOS_ELF_TASK_PRIORITY);
+    CK_I(g_watch_timeout_ms, 30000u);
+    CK_I(g_watch_bind_calls, 0u);
+    CK_I(g_watch_disarm_calls, 1u);
 
     /* BUSY keeps the loader's wording, not a shell-side one */
     reset_env();
     g_exec_rc = ARKRTOS_ELF_ERR_BUSY;
     CK_I(cmd_exec(2, argv), 1);
     CK(out_has("hi: no free address space (rc=-7)"));
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_bind_calls, 0u);
+    CK_I(g_watch_disarm_calls, 1u);
 }
 
 static void t_exec_readings(void)
@@ -501,6 +569,16 @@ static void t_exec_readings(void)
     CK_I(g_run_space, 7u);
     CK_I(g_wait_calls, 2u);
     CK_I(g_wait_ms, 20u);
+    /* T139: arm before exec, bind after the info read with task 5,
+     * disarm before the finished return */
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_arm_before_exec, 1);
+    CK_I(g_watch_target_prio, (unsigned)ARKRTOS_ELF_TASK_PRIORITY);
+    CK_I(g_watch_timeout_ms, 30000u);
+    CK_I(g_watch_bind_calls, 1u);
+    CK_I(g_watch_bind_id, 5);
+    CK_I(g_watch_bind_after_info, 1);
+    CK_I(g_watch_disarm_calls, 1u);
 
     /* no exit code reported: only the duration, no invented number */
     reset_env();
@@ -509,6 +587,10 @@ static void t_exec_readings(void)
     CK_I(cmd_exec(2, argv), 0);
     CK(out_has("finished after 0 ms (space 7)"));
     CK(!out_has("exit code"));
+    /* task id 0 in the info record: no bind, still disarmed */
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_bind_calls, 0u);
+    CK_I(g_watch_disarm_calls, 1u);
 
     /* the final reading itself failed: still say it finished, say nothing
      * about a code it could not read */
@@ -518,6 +600,9 @@ static void t_exec_readings(void)
     CK_I(cmd_exec(2, argv), 0);
     CK(!out_has("segment(s)"));
     CK(out_has("finished after 20 ms (space 7)"));
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_bind_calls, 0u);
+    CK_I(g_watch_disarm_calls, 1u);
 }
 
 static void t_exec_timeout(void)
@@ -533,6 +618,44 @@ static void t_exec_timeout(void)
     CK(out_has("still running after 30000 ms"));
     CK(out_has("prompt is back (see 'task')"));
     CK_I(g_wait_calls, 1500u);
+    /* T139: no task id from the info read -> the timeout branch disarms
+     * the watchdog so the priority boost cannot outlive the command */
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_bind_calls, 0u);
+    CK_I(g_watch_disarm_calls, 1u);
+}
+
+/* T139: with a known task id the timeout branch keeps the watchdog armed:
+ * the kernel restores the shell priority only when the target turns
+ * INVALID, which is what lets the prompt accept `wait <id> 0` while the
+ * ELF is still running. */
+static void t_exec_timeout_keeps_watch(void)
+{
+    char *argv[2];
+
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("spin");
+    g_run_always = 1;
+    g_info.bytes = 1234u;
+    g_info.segs = 2u;
+    g_info.argc = 1u;
+    g_info.task = 5;
+
+    CK_I(cmd_exec(2, argv), 0);
+    CK(out_has("still running after 30000 ms"));
+    CK(out_has("prompt is back (see 'task')"));
+    CK(out_has("[ELF] spin: 1234 B, 2 segment(s)"));
+    CK(out_has("task 5, space 7"));
+    CK_I(g_wait_calls, 1500u);
+    CK_I(g_watch_arm_calls, 1u);
+    CK_I(g_watch_arm_before_exec, 1);
+    CK_I(g_watch_target_prio, (unsigned)ARKRTOS_ELF_TASK_PRIORITY);
+    CK_I(g_watch_timeout_ms, 30000u);
+    CK_I(g_watch_bind_calls, 1u);
+    CK_I(g_watch_bind_id, 5);
+    CK_I(g_watch_bind_after_info, 1);
+    CK_I(g_watch_disarm_calls, 0u);
 }
 
 static void t_exec_env_prefix(void)
@@ -1020,6 +1143,7 @@ int main(void)
     t_exec_usage_and_load_errors();
     t_exec_readings();
     t_exec_timeout();
+    t_exec_timeout_keeps_watch();
     t_exec_env_prefix();
     t_exec_fallback();
     t_wait_refusals();

@@ -175,10 +175,12 @@ static void task_a(void)
     {
         uint32 tick = arkrtos_kernel_get_tick();
 #if !defined(ARKRTOS_QEMU_DEMO_QUIET) || (ARKRTOS_QEMU_DEMO_QUIET == 0)
-        /* 毫秒由节拍换算，不经 SVC：内核任务跑在内核态，SVC 是给 App 的
-         * 入口；在调度器内部拿 SVC 换毫秒只是多一次 syscall 往返。 */
-        uint32 ms   = (tick * ARKRTOS_TICK_PERIOD_US) / 1000u;
-        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
+        /* 毫秒取内核时钟（T139）：与 SVC arkrtos_get_time_ms() 同源
+         * （svc_sys_info TIME 返回的就是 arkrtos_kernel_get_time()）。T138
+         * 起 LA64 动态档的毫秒钟走自由运行 rdtime，不再等于节拍换算；
+         * 本地读数继续按 tick 公式算会每轮和 SVC 对不上（D6）。 */
+        uint32 ms   = arkrtos_kernel_get_time();
+        /* SVC 通路自检。内核任务跑在内核态，本可以直接读时钟；这里每轮
          * 仍走一次 syscall（arkrtos_get_time_ms），把 「异常 → SVC_Server →
          * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。
          * 先取读数再打印：整行锁只包打印，不能横跨一次 SVC。 */

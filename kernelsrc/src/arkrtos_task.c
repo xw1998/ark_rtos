@@ -507,6 +507,11 @@ extern void arkrtos_sched_stat_close(uint32 t0);
 #define ARKRTOS_SCHED_STAT_END()     do { } while(0)
 #endif
 
+#if (ARKRTOS_USE_ELF == 1)
+/* T139：shell exec 30 s 窗口看门狗的节拍检查（定义在 arkrtos_task_wakeup_internal 之后）。 */
+static void arkrtos_exec_watch_tick(void);
+#endif
+
 /* tickless：长节拍睡满之后，这一次中断要补发多拍。
  * 包装只做"这次该算几拍"的结账，节拍体原样留在 arkrtos_kernel_tick_body() 里；
  * 关闭 tickless 时两者合回一个函数，行为与体积都不变。 */
@@ -594,6 +599,13 @@ void arkrtos_kernel_tick_handler(void)
      * 扣光会被摘出就绪集，本拍末尾的切换决策自然把它换下去。 */
     arkrtos_dl_tick();
     #endif
+
+#if (ARKRTOS_USE_ELF == 1)
+    /* T139：shell exec 30 s 窗口看门狗——到点判定在节拍体里完成，不依赖
+     * shell 任务被调度；放在延时到期与切换决策之前，本拍就能切到提权后
+     * 的 shell。 */
+    arkrtos_exec_watch_tick();
+#endif
 
     arkrtos_sched_tick_sweep();
 
@@ -4957,6 +4969,177 @@ int32 arkrtos_task_wakeup_internal(int32 task_id)
     ARKRTOS_EXIT_CRITICAL(state);
     return 0;
 }
+
+#if (ARKRTOS_USE_ELF == 1)
+/* T139：Shell exec 30 s 窗口看门狗（声明见 arkrtos_task.h）。
+ * 30 s 判定原本在 shell_exec_file() 的等待循环里，ELF 任务（优先级 12）
+ * 抢占 shell（14）期间 shell 跑不到那一行，判定永远不触发（T138 D5）。
+ * 搬到这里后：到点判定在节拍体里完成、不依赖 shell 被调度；到点把 shell
+ * 的有效优先级临时提到 target_prio - 1（12 -> 11）并在它 WAIT 时按
+ * ARKRTOS_WAKE_HANDOFF 唤醒；目标任务 INVALID 后下一拍自动恢复。
+ * 只改 priority、不动 base_priority；单槽。 */
+typedef struct
+{
+    uint8  active;
+    uint8  fired;
+    uint8  target_prio;
+    uint8  saved_prio;
+    int32  shell_id;
+    int32  target_id;
+    uint32 deadline_ms;
+} arkrtos_exec_watch_t;
+
+static arkrtos_exec_watch_t s_exec_watch;
+
+static void arkrtos_exec_watch_clear(void)
+{
+    s_exec_watch.active      = 0u;
+    s_exec_watch.fired       = 0u;
+    s_exec_watch.target_prio = 0u;
+    s_exec_watch.saved_prio  = 0u;
+    s_exec_watch.shell_id    = 0;
+    s_exec_watch.target_id   = 0;
+    s_exec_watch.deadline_ms = 0u;
+}
+
+static void arkrtos_exec_watch_restore(void)
+{
+    arkrtos_task_t *p_shell;
+    uint8 old_prio;
+
+    if(s_exec_watch.fired == 0u)
+    {
+        return;
+    }
+    s_exec_watch.fired = 0u;
+    if((s_exec_watch.shell_id <= 0) ||
+       (s_exec_watch.shell_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    p_shell = &arkrtos_task_table[s_exec_watch.shell_id - 1];
+    if(p_shell->status == ARKRTOS_TASK_INVALID)
+    {
+        return;
+    }
+    old_prio = p_shell->priority;
+    if(old_prio != s_exec_watch.saved_prio)
+    {
+        p_shell->priority = s_exec_watch.saved_prio;
+        arkrtos_ready_reprio(s_exec_watch.shell_id - 1, old_prio);
+    }
+}
+
+void arkrtos_task_exec_watch_arm(uint8 target_prio, uint32 timeout_ms)
+{
+    uint32 state = ARKRTOS_ENTER_CRITICAL();
+    int32 shell_id = arkrtos_current_task_id;
+
+    if(s_exec_watch.active != 0u)
+    {
+        arkrtos_exec_watch_restore();
+        arkrtos_exec_watch_clear();
+    }
+    if((shell_id > 0) && (shell_id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        s_exec_watch.active      = 1u;
+        s_exec_watch.fired       = 0u;
+        s_exec_watch.target_prio = target_prio;
+        s_exec_watch.saved_prio  = 0u;
+        s_exec_watch.shell_id    = shell_id;
+        s_exec_watch.target_id   = 0;
+        s_exec_watch.deadline_ms = arkrtos_kernel_get_time() + timeout_ms;
+    }
+    ARKRTOS_EXIT_CRITICAL(state);
+}
+
+void arkrtos_task_exec_watch_bind(int32 target_id)
+{
+    uint32 state = ARKRTOS_ENTER_CRITICAL();
+
+    if((s_exec_watch.active != 0u) &&
+       (target_id > 0) && (target_id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        s_exec_watch.target_id = target_id;
+    }
+    ARKRTOS_EXIT_CRITICAL(state);
+}
+
+void arkrtos_task_exec_watch_disarm(void)
+{
+    uint32 state = ARKRTOS_ENTER_CRITICAL();
+
+    if(s_exec_watch.active != 0u)
+    {
+        arkrtos_exec_watch_restore();
+        arkrtos_exec_watch_clear();
+    }
+    ARKRTOS_EXIT_CRITICAL(state);
+}
+
+static void arkrtos_exec_watch_tick(void)
+{
+    arkrtos_task_t *p_shell;
+    arkrtos_task_t *p_target;
+    uint32 now;
+    uint8 old_prio;
+    uint8 boost;
+
+    if(s_exec_watch.active == 0u)
+    {
+        return;
+    }
+    if((s_exec_watch.shell_id <= 0) ||
+       (s_exec_watch.shell_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        arkrtos_exec_watch_clear();
+        return;
+    }
+    p_shell = &arkrtos_task_table[s_exec_watch.shell_id - 1];
+    if(p_shell->status == ARKRTOS_TASK_INVALID)
+    {
+        arkrtos_exec_watch_clear();
+        return;
+    }
+    if((s_exec_watch.target_id > 0) &&
+       (s_exec_watch.target_id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        p_target = &arkrtos_task_table[s_exec_watch.target_id - 1];
+        if(p_target->status == ARKRTOS_TASK_INVALID)
+        {
+            arkrtos_exec_watch_restore();
+            arkrtos_exec_watch_clear();
+            return;
+        }
+    }
+    if(s_exec_watch.fired != 0u)
+    {
+        return;
+    }
+    now = arkrtos_kernel_get_time();
+    if((int32)(now - s_exec_watch.deadline_ms) < 0)
+    {
+        return;
+    }
+    old_prio = p_shell->priority;
+    s_exec_watch.saved_prio = old_prio;
+    boost = (s_exec_watch.target_prio > 0u) ?
+            (uint8)(s_exec_watch.target_prio - 1u) : 0u;
+    if(boost < old_prio)
+    {
+        p_shell->priority = boost;
+        arkrtos_ready_reprio(s_exec_watch.shell_id - 1, old_prio);
+    }
+    if(p_shell->status == ARKRTOS_TASK_WAIT)
+    {
+        p_shell->wake_reason = ARKRTOS_WAKE_HANDOFF;
+        p_shell->wait_time   = 0;
+        p_shell->status      = ARKRTOS_TASK_READY;
+        arkrtos_ready_add(s_exec_watch.shell_id - 1);
+    }
+    s_exec_watch.fired = 1u;
+}
+#endif
 
 void arkrtos_task_delay_internal(uint32 us)
 {

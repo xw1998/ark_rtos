@@ -45,13 +45,21 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
      * sh 抢占 shell 跑完整段脚本才回来，`waited` 一次都没加、读数 0 ms，
      * 而墙钟已近 400 s），轮询被调度延误时累计步长同样会少计。 */
     uint32 t0 = arkrtos_kernel_get_time();
+    int32 exec_task = 0;
 #if (ARKRTOS_USE_AUDIT_LOG == 1)
     uint32 task_id = 0u;
 #endif
 
+    /* T139：30 s 窗口判定不再依赖 shell 任务被调度——arm 必须在 exec 之前：
+     * 装载器开中断时 tick 就可能把比 shell 优先级高的 ELF 任务切上来（T138
+     * 串口里 info 行直到 ELF 跑完才打印），所以信息行读到之前看门狗就得挂
+     * 上；info 读到后再 bind 任务号。 */
+    arkrtos_task_exec_watch_arm((uint8)ARKRTOS_ELF_TASK_PRIORITY, SHELL_EXEC_WAIT_MS);
+
     rc = arkrtos_elf_exec_space_env(path, argc, argv, envn, envp, &space);
     if (rc != ARKRTOS_ELF_OK)
     {
+        arkrtos_task_exec_watch_disarm();
         /* 错误名来自装载器，不在 shell 里另写一套文案：同一个 rc 在两处
          * 说法不一致时，读数就没法对账了。BUSY 的含义现在是"所有地址空间
          * 都有程序在跑"，不是"窗口只有一块"。 */
@@ -62,6 +70,11 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
 
     if (arkrtos_elf_info_space(space, &info) == 0)
     {
+        exec_task = info.task;
+        if (exec_task > 0)
+        {
+            arkrtos_task_exec_watch_bind(exec_task);
+        }
 #if (ARKRTOS_USE_AUDIT_LOG == 1)
         task_id = (uint32)info.task;
 #endif
@@ -91,6 +104,14 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
     {
         if ((uint32)(arkrtos_kernel_get_time() - t0) >= SHELL_EXEC_WAIT_MS)
         {
+            if (exec_task <= 0)
+            {
+                /* 没有任务号（info 读失败）：tick 看不见目标退出，看门狗没有
+                 * 收口条件，先撤下防止永久提升。有任务号则保留看门狗：shell
+                 * 保持 target_prio - 1 高于后台 ELF，目标 INVALID 后 tick 自动
+                 * 恢复。 */
+                arkrtos_task_exec_watch_disarm();
+            }
             ark_shell_printf("[ELF] %s: still running after %u ms, prompt is "
                              "back (see 'task')\r\n",
                              path, (unsigned)SHELL_EXEC_WAIT_MS);
@@ -111,6 +132,7 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
 
         if((arkrtos_elf_info_space(space, &fin) == 0) && (fin.exit_code_set != 0u))
         {
+            arkrtos_task_exec_watch_disarm();
             ark_shell_printf("[ELF] %s: finished after %u ms (space %u, exit code %d)\r\n",
                              path, (unsigned)waited, (unsigned)space,
                              (int)fin.exit_code);
@@ -123,6 +145,7 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
         }
     }
 #endif
+    arkrtos_task_exec_watch_disarm();
     ark_shell_printf("[ELF] %s: finished after %u ms (space %u)\r\n",
                      path, (unsigned)waited, (unsigned)space);
     return 0;

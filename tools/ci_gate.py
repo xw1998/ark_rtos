@@ -4388,7 +4388,7 @@ def check_shell_mod_host():
     symbol name all send the reader hunting in the wrong layer.
 
     So this case links the real file against stubs for both loaders, the
-    task table and the export table, and asserts on 131 checks:
+    task table and the export table, and asserts on 204 checks:
       * exec usage, and a load failure that repeats the loader's own error
         name and rc (not a shell-side rewording);
       * the success reading prints bytes / segments / entry / sp / argc /
@@ -4397,6 +4397,12 @@ def check_shell_mod_host():
         duration alone rather than a zero that looks like a status;
       * the 30 s cap gives the prompt back and says the program is still
         running, with exactly 30000/20 polls and one yield per poll;
+      * (T139) the exec watchdog stub is armed before the loader call with
+        ARKRTOS_ELF_TASK_PRIORITY / 30000 ms, bound after the info read with
+        the task id from the record, disarmed on load error / info failure /
+        finished, disarmed on timeout when the info read gave no task id,
+        and kept armed on timeout when a known task id lets the kernel
+        restore the shell priority once the target turns INVALID;
       * the fallback only takes words that look like paths (/x, ./x, ../x),
         and answers -1 for a bare word, "." and ".." so the caller still
         reports command not found;
@@ -4419,7 +4425,11 @@ def check_shell_mod_host():
       1) nothing is parsed, mapped, relocated or scheduled: both loaders,
          the task table and the export table are stubs, so this shows the
          shell's logic, not that a real image loads;
-      2) the 30 s cap is 1500 yields, not 30 s of wall time;
+      2) the 30 s cap is 1500 yields over a fake millisecond clock
+         (g_now_ms += ms per wait), not 30 s of wall time; the kernel tick
+         watchdog itself (arkrtos_task_exec_watch_arm/bind/disarm and the
+         tick hook in arkrtos_task.c) is stubbed here and proven on QEMU
+         (T139 Boot P/Q);
       3) the shell task's stack is not stressed here -- the 3080 B peak that
          arkrtos_modld.h warns about is a board reading, not a host one.
     """

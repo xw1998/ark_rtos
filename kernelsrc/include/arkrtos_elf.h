@@ -36,6 +36,13 @@ extern "C" {
 
 #if (ARKRTOS_USE_ELF == 1)
 
+/* ELF 任务优先级（默认 12u）。T139：从 arkrtos_elf.c 挪到共享头，作为
+ * shell 看门狗（arkrtos_shell_mod.c 的 shell_exec_file）与装载器的单一
+ * 来源；板级或命令行显式给值（#ifndef 覆盖口）仍然优先。 */
+#ifndef ARKRTOS_ELF_TASK_PRIORITY
+#define ARKRTOS_ELF_TASK_PRIORITY   (12u)
+#endif
+
 /* ---- 用户资源按窗口几何自动伸缩（T127） --------------------------------
  * 这几项以前写死成 32 KB / 16 KB：窗口多大都用同一份。真发行版程序一跑
  * 就露底——栈只有 32 KB（Linux 按地址空间给到 MB 级）、动态档主程序被压死

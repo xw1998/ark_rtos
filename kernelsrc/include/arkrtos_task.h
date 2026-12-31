@@ -298,6 +298,23 @@ int32 arkrtos_task_block_in_critical(uint32 timeout_ms);
 */
 int32 arkrtos_task_wakeup_internal(int32 task_id);
 
+#if (ARKRTOS_USE_ELF == 1)
+/**
+* @brief Shell exec 30 s 窗口看门狗：arm / bind / disarm（T139）
+* @param target_prio 后台 ELF 任务的优先级（到点把 shell 有效优先级临时提到 target_prio - 1）
+* @param timeout_ms  从 arm 起算的毫秒上限（到点判定在节拍中断里完成，不依赖 shell 任务被调度）
+* @details arm 记下当前任务（shell）与截止时刻；bind 在装载器返回、读到
+*          info.task 后补上目标任务号；disarm 撤销并恢复 shell 的有效优先级。
+*          到点由节拍体里的 arkrtos_exec_watch_tick() 把 shell 有效优先级临时
+*          提到 target_prio - 1（只改 priority、不动 base_priority）并在 shell
+*          处于 WAIT 时按 ARKRTOS_WAKE_HANDOFF 唤醒；目标变 INVALID 后自动恢复。
+*          单槽：重叠 arm 会先恢复旧提升。只在 ARKRTOS_USE_ELF == 1 下编译。
+*/
+void arkrtos_task_exec_watch_arm(uint8 target_prio, uint32 timeout_ms);
+void arkrtos_task_exec_watch_bind(int32 target_id);
+void arkrtos_task_exec_watch_disarm(void);
+#endif
+
 /**
 * @brief 任务下线收尸：清理该任务在同步对象/消息队列中的等待登记与锁持有关系
 * @param task_id 目标任务号（从 1 开始）

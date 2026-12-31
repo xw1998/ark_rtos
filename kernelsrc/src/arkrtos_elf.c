@@ -58,12 +58,9 @@
 #endif
 
 /* 栈 / argv 区 / upcall 区的默认值与窗口切分布局宏都在共享头
- * arkrtos_elf.h（T127：栈与 argv 按窗口几何自动伸缩，单一来源）。这里只留
- * 装载器自己的调度参数。 */
-#ifndef ARKRTOS_ELF_TASK_PRIORITY
-#define ARKRTOS_ELF_TASK_PRIORITY   (12u)
-#endif
-
+ * arkrtos_elf.h（T127：栈与 argv 按窗口几何自动伸缩，单一来源）。
+ * ARKRTOS_ELF_TASK_PRIORITY 也在那里（T139：shell 看门狗要读同一份）。
+ * 这里只留装载器自己的调度参数。 */
 #define ARKRTOS_ELF_MAX_ARGS        (16u)
 #define ARKRTOS_ELF_MAX_ARG_LEN     (256u)
 /* 环境变量：execve 的第三参。数量与单串长度各有上限，超了按 E2BIG 拒绝，
