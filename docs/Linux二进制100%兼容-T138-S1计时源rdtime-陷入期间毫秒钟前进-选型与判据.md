@@ -206,4 +206,120 @@
 
 ## 4. 实现附记（读数回填，不改 §2 判据数值）
 
-（待实现后回填。）
+### 4.0 一句话结论
+
+实现提交 `7a1dabc`（9 文件 +122 行，判据冻结父 `4b7bf5c`）；在按 T136 §2.1 原参数重编的最终 on-tier 镜像（5 161 496 B，sha256 `8a6b5594a56bee950394af7dc3787ce0e4b5a6aa8f8c5cb61c6fa57b4c25d00d`）上重跑关档/开档构建、短 boot、Boot P、Boot Q。**核心目标（S1 计时源）达成，但按 §2 全项计本批「部分达标」**：`arkrtos_kernel_get_time()` 改由 64 位 `rdtime.d` 换算后，S1 四条命令、七条基准与正确性 `c_p.sh`/`c_q.sh` 的 guest `finished after N ms` 与宿主 wall 差全部落在 6.3–25.2 ms（容差 `max(50 ms, 0.2 × wall)` 之内，约 0.5%–5.0%）；T137 旧钟同项差 12.4×–92.7×。**未达标项 D1**：§2.4 要求 `cat d.txt` 必须走 30 s 窗口分支，本轮实际走 finished 分支（N=68 012 ms、wall 68 027.0 ms、exit 0，落在 finished 容差内）；`c_p.sh` 也未按 §2.5 括号预期走窗口+wait，而是 `finished after 582 302 ms`、exit 0、输出全命中（D2）。原因：30 s 上限在 `shell_exec_file()` 循环里只在 shell 任务被调度时检查，本轮 `cat`/`c_p` 整个长命令期间 shell 未进入判定，ELF 结束后才打 `finished after`；本轮只换时钟源、未改 shell 等待/调度逻辑。串口全扫 `still running after 30000` 0 次。
+
+- **§2.1 达标**：genboard/genconfig `--check` 均 `is up to date`；板级头 guard `#ifndef`→`#define ARKRTOS_USE_RDTIME_MS 1`→`#endif`、autoconf 为 `0`；on-tier 重编 0 Warning / `EXIT=0`；几何 `CHIP_RAM_SIZE=25165824`、`__ram_end=0x01c00000`、`__bss_end+0x10000=0x01a7d970 <= 0x01c00000`；短 boot 449 行含 `[FS] PASS` 1 次、禁词 0。
+- **§2.3 关档反假绿达标**：同参数加 `-DARKRTOS_USE_RDTIME_MS=0` 重编 0 Warning / `EXIT=0`（5 160 768 B，sha256 `edec9040…86b9a`）；`nm` 关档 `arkrtos_port_get_time_ms` 定义数 0、on-tier 1；关档短 boot 419 行含 `[FS] PASS` 1 次、禁词 0。
+- **§2.5 达标**：Boot P `c_p.sh` exit 0、T136 §2.3 全部期望命中（B0/B1/B2/B3/B4/B6、`tar_rc=0`、`C_END`），负向 2 条 pass，末尾 `lxstat` `enosys=0 efault=0`；Boot Q `c_q.sh` exit 0 输出 `{"n":15076,"s":754061196}` 与 `C_END`，负向 `jq --version` exit 127 pass，末尾 `lxstat` `enosys=0 efault=0`；两个 boot 串口 `app fault`/`Segmentation fault`/`tlb refill`/`KERNEL refill`/`FATAL`/`halted.` 各 0 次。
+- **§2.6 达标**：七条基准 R=1 全 exit 0 且全走 finished 分支、N 在 wall 容差内（wall/N 1.000–1.002×），B5 在 Boot Q 上 finished（N=15 591 ms）。
+- **副作用观察（非 §2 判据项，D6）**：示例程序 `example/qemu_loongarch64/main.c` 的 `task_a` SVC 自检把「节拍换算的本地 ms」与「经 SVC 的 `arkrtos_get_time_ms()`」直接比对；T138 后后者走 rdtime 而前者仍按节拍，串口每轮打 `SVC_MISMATCH`（Boot P 180 轮、Boot Q 10 轮）。该自检的比对口径需随新时钟口径另行修正，不属本批范围。
+
+### 4.1 根因与修复点（实现提交 `7a1dabc`，9 文件 +122 行）
+
+1. **计时源切换**——`kernelsrc/src/arkrtos_task.c`：`arkrtos_kernel_get_time()` 在 `ARKRTOS_USE_RDTIME_MS == 1` 时返回 `arkrtos_port_get_time_ms()`，否则保持原 `arkrtos_kernel_tick / (1000 / ARKRTOS_TICK_PERIOD_US)`；`arkrtos_kernel_get_tick()` 不变。
+2. **LA64 端口实现**——`kernelsrc/port/loongarch/la64/arkrtos_port.c`：新增 `static unsigned long long la_rdtime64(void)`（`rdtime.d %0, $zero`）；`arkrtos_port_get_time_ms()` 用 `(now - s_rdtime_epoch) / (unsigned long long)(ARKRTOS_PORT_RDTIME_HZ / 1000u)`（=100 000 计数/ms）返回 `uint32` 毫秒，编译期 `#if ((ARKRTOS_PORT_RDTIME_HZ % 1000u) != 0u) #error`；`s_rdtime_epoch` 在 `arkrtos_port_irq_init()` 开头（写 EENTRY 前）抓取一次，`s_rdtime_epoch_valid` 为 0 时返回 0；不读 `arkrtos_kernel_tick`、不依赖中断。
+3. **开关与依赖**——`kernelsrc/include/arkrtos_features.h` 新增 `#ifndef ARKRTOS_USE_RDTIME_MS` 默认 `0`，并在 `ARKRTOS_USE_RDTIME_MS == 1` 且 `ARKRTOS_ARCH_CORE != ARKRTOS_CPU_CORE_LA64` 时 `#error`；`config/kconfig/Kconfig.features` 新增 `config ARKRTOS_USE_RDTIME_MS`（`bool`、`default n`、help）；`config/qemu_loongarch64_defconfig` 追加 `ARKRTOS_USE_RDTIME_MS=y`；`kernelsrc/include/arkrtos_hal.h` 在 `#if (ARKRTOS_USE_RDTIME_MS == 1)` 下声明 `uint32 arkrtos_port_get_time_ms(void)`。
+4. **生成器与生成头**——`tools/kconfig/genboard.py` 三、平台常量段新增 `("guard", "ARKRTOS_USE_RDTIME_MS", "bool")` 与说明；重新生成 `board/qemu_loongarch64/arkrtos_board_config.h`（第 100–102 行 `#ifndef ARKRTOS_USE_RDTIME_MS` / `#define ARKRTOS_USE_RDTIME_MS 1` / `#endif`）与 `kernelsrc/include/arkrtos_autoconf.h`（第 508–510 行 `#ifndef ARKRTOS_USE_RDTIME_MS` / `#define ARKRTOS_USE_RDTIME_MS 0` / `#endif`）。
+
+### 4.2 构建、生成与几何自证（§2.1）
+
+- 生成检查：`genboard.py --board qemu_loongarch64 --check` → `genboard: board\qemu_loongarch64\arkrtos_board_config.h is up to date`（rc 0）；`genconfig.py --defconfig config/arkrtos_defconfig --out kernelsrc/include/arkrtos_autoconf.h --check` → `kconfig: kernelsrc/include/arkrtos_autoconf.h is up to date`（rc 0）。
+- 板级头 guard 与 autoconf 形态见 §4.1；命令行 `-DARKRTOS_USE_RDTIME_MS=0` 能覆盖板级头（§4.3 实测）。
+- on-tier 构建（T136 原 `EXTRA_CFLAGS` 列表不增不减 + 同探针头，先 `make clean`）：`EXIT=0`、`warning:` 0 行；镜像 `build/qemu_loongarch64/ark_qemu_la64.elf` = `on_tier.elf`，**5 161 496 B**，sha256 `8a6b5594a56bee950394af7dc3787ce0e4b5a6aa8f8c5cb61c6fa57b4c25d00d`。
+- 几何：`build/qemu_loongarch64/ldconsts.h` `#define CHIP_RAM_SIZE 0x01800000 /* 25165824 */`；`nm`/`readelf`：`__bss_end = 0x01a6d970`、`__bss_start = 0x00403000`、`__ram_end = 0x01c00000`；`__bss_end + 0x10000 = 0x01a7d970 <= 0x01c00000`（余 0x182690 = 1 582 736 B）。
+- 同参数短 boot：449 行 / 18 779 B，含 `[FS] PASS` 1 次；`tlb refill`/`KERNEL refill`/`[Ark RTOS] FATAL`/`[Ark RTOS] halted.` 各 0 次。
+
+§2.1 全项通过。
+
+### 4.3 关档反假绿（§2.3）
+
+- 关档构建（同参数追加 `-DARKRTOS_USE_RDTIME_MS=0`，先 `make clean`）：`EXIT=0`、`warning:` 0 行；`off_tier.elf` **5 160 768 B**，sha256 `edec90405325896a45f11db99d8dc408796f4a1257aa41646f93428a26486b9a`。
+- `nm`：关档 `arkrtos_port_get_time_ms` 定义数 **0**；on-tier 定义数 **1**（`0000000000283fd8 T arkrtos_port_get_time_ms`）。
+- 关档短 boot：419 行 / 17 304 B，含 `[FS] PASS` 1 次；`tlb refill`/`KERNEL refill`/`FATAL`/`halted.` 各 0 次。
+
+§2.3 全项通过。
+
+### 4.4 S1 读数与判定（§2.4，Boot P，最终 on-tier 镜像）
+
+`E ` = `exec LD_LIBRARY_PATH=/mnt/ram `；`wall` 为宿主发命令到 `finished after` 行的毫秒数（窗口分支为到 `still running after 30000 ms` 行）；容差 = `max(50 ms, 0.2 × wall)`。
+
+| 命令 | 固定预期 | 实际分支 | exit | N（guest ms） | wall（ms） | 窗口行 wall | wall − N | 容差（ms） | 判定 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| `E /mnt/ram/busybox cat /mnt/ram/d.txt` | 必须 30 s 窗口分支 | finished | 0 | 68012 | 68027.0 | — | 15.0 | 13605.4 | **分支不符（D1）**；数值落在 finished 容差内 |
+| `E /mnt/ram/busybox sh /mnt/ram/b_grep.sh 1` | 必须 finished 且容差内 | finished | 0 | 12373 | 12397.5 | — | 24.5 | 2479.5 | 通过（N≥0.8×wall=9918，为旧钟 1099 的 11.3×；D3） |
+| `E /mnt/ram/busybox sh /mnt/ram/b_sed.sh 1` | 任一分支符合条件 | finished | 0 | 20921 | 20944.7 | — | 23.7 | 4188.9 | 通过 |
+| `E /mnt/ram/busybox sh /mnt/ram/chk_p.sh` | 任一分支符合条件 | finished | 0 | 20045 | 20069.4 | — | 24.4 | 4013.9 | 通过 |
+
+- 四条全部 exit 0；四条 N 互不相等且全不为 0（68012/12373/20921/20045）；`b_grep.sh 1` 的 N=12 373 ms 与 wall 容差内、远大于旧钟 1 099 ms（T137 §4.3）。全串口 `still running after 30000 ms` 0 次，故 `cat d.txt` 的「窗口行 wall 不得为 0 或数百秒」子句无从判定——直接原因是 `cat` 未走窗口分支（D1）。
+- 机制（读数 + 代码路径）：`shell_exec_file()` 的 30 s 判定 `if ((uint32)(arkrtos_kernel_get_time() - t0) >= 30000)` 位于 `while (arkrtos_elf_running_in(space) != 0)` 循环内，循环体每轮 `arkrtos_task_wait_internal(20)` 后才有机会复查；本轮 `cat`/`c_p` 两个长命令执行期间 shell 任务未进入该判定，ELF 结束后直接以 `finished after N ms` 返回。换 rdtime 只让 `get_time()` 变真（N≈wall），没有改 shell 任务的唤醒/调度与等待逻辑，因此「30 s 回提示符」在本轮未出现。该行为与 §2.4 的固定预期不符，如实登记 D1，不改 §2。
+
+### 4.5 正确性、负向与 `lxstat`（§2.5，Boot P + Boot Q）
+
+**Boot P**（上传 23 项 12 122 902 B / 1 703.4 s，boot 全程 2 589.6 s）：
+
+- 夹具自检 `chk_p.sh` pass=True exit 0 wall 19 254.8 ms；`chmod 744` exit 0 wall 5 707.0 ms；`d.json` sha 命中（pass=True exit 0 wall 8 620.2 ms）。
+- 正确性 `c_p.sh`：`finished after 582 302 ms`、exit 0、wall 582 316.8 ms（wall − N = 14.8 ms），未出现 §2.5 括号预期的 30 s 窗口+`wait`（D2）；逐条命中：
+  - B0 `busybox cat d.txt | busybox sha256sum` = `4b9693b041dd9c1d90ea6445241e716a3a2f6efe416f6f518d873ceadaa8fa74` ✓
+  - B1 grep sha = `da70a425483e05502529a14faffabbbe944f3765725681d881d246afc95bf350` ✓
+  - B2 sed sha = `ce4908f8e286cf31821a877414a86da1d67400bbb7711a2c19298d9c6c5c70a3` ✓
+  - B3 `sha256sum o_gz` = `670c4e5b27217df0ed0c1d179ad48349e23e50cefbb3bd9a9bd2e2ea37a56406`（压缩 mtime 进头，字节数仍 1 034 942；T137 已登记压缩 sha 仅登记比对）；`gzip -l o_gz` 表 `1034942 4194234 75.3%` 命中（空白规整后匹配），且 guest 时间戳 `[ 2303.171]` → `[ 2308.645]` 夹住其返回（≤5 474 ms < 30 s）；`gzip -dc o_gz` sha = `4b9693b0…a8fa74` ✓
+  - B4 tar sha = `8988469b49e29766c468224b09ea5cc6e59aa38e26fda653c77a3dcc736fa015` ✓；`tar_rc=0` ✓
+  - B6 mawk = `292555987 11642` ✓；`C_END` ✓
+- 串口 59 932 行 / 4 329 644 B：`app fault`、`Segmentation fault`、`tlb refill`、`KERNEL refill`、`[Ark RTOS] FATAL`、`[Ark RTOS] halted.`、`still running` 各 0 次。
+- 负向：`exec /mnt/ram/grep --version` exit 127 wall 604.5 ms（输出含 `cannot open shared object file`）pass；`E /mnt/ram/grep -c 'NO-SUCH-PATTERN-xyz' /mnt/ram/d.txt` exit 1 wall 13 168.3 ms（输出 `0`）pass。
+- `lxstat`（`handled / other / mprotect`，全项 `enosys=0 efault=0`）：`B0_R1` 234/4/12、`B1_R1` 257/16/12、`B2_R1` 2160/6/16、`B3_R1` 227/3/10、`B4_R1` 139/6/16、`B6_R1` 130/6/12、`__final__` 222 506/60/102。
+
+**Boot Q**（上传 15 项 7 801 799 B / 1 184.0 s，boot 全程 1 254.4 s）：
+
+- 夹具自检 `chk_q.sh` pass=True exit 0 wall 12 140.8 ms；`chmod 744` exit 1 wall 4 853.8 ms（Q 盘无 d.txt，预期）；`d.json` sha 命中（pass=True exit 0 wall 7 313.1 ms）。
+- 正确性 `c_q.sh`：finished exit 0 wall 15 256.8 ms，`finished after 15 238 ms`（wall − N = 18.8 ms），输出含 `{"n":15076,"s":754061196}` 与 `C_END` ✓。
+- 串口 900 行 / 41 190 B：禁词（含 `still running`）各 0 次。
+- 负向 `exec /mnt/ram/jq --version`：exit 127 wall 189.4 ms，pass（输出含 `cannot open shared object file`）。
+- `lxstat`：`B5_R1` 588/5/16、`__final__` 584/5/16（全项 `enosys=0 efault=0`）。
+
+§2.5 硬性各条达标；D2 为括号预期未命中的登记。
+
+### 4.6 T136 §2.4 基准 R=1 观测（§2.6）
+
+| 基准 | 应用 | exit | 分支 | N（guest ms） | wall（ms） | wall − N | 容差（ms） | wall / N |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| B0 | busybox cat | 0 | finished | 19806 | 19831.2 | 25.2 | 3966.2 | 1.001× |
+| B1 | grep | 0 | finished | 12261 | 12276.7 | 15.7 | 2455.3 | 1.001× |
+| B2 | sed | 0 | finished | 20976 | 20992.6 | 16.6 | 4198.5 | 1.001× |
+| B3 | gzip | 0 | finished | 18202 | 18219.8 | 17.8 | 3644.0 | 1.001× |
+| B4 | tar | 0 | finished | 13696 | 13702.3 | 6.3 | 2740.5 | 1.000× |
+| B5 | jq（Boot Q） | 0 | finished | 15591 | 15615.7 | 24.7 | 3123.1 | 1.002× |
+| B6 | mawk | 0 | finished | 19546 | 19568.4 | 22.4 | 3913.7 | 1.001× |
+
+七条全部 exit 0、全部 `finished after N ms` 且 N 在 wall 容差内（对照 T137 §4.7 wall/N 12.4×–25.7×，旧钟 N 为 1 089–1 768 ms）。§2.6 达标；D4：只跑 R=1，未跑 R=10/100 阶梯、两次取小，不产出 guest/原生倍数表（如实登记、不改口径）。
+
+### 4.7 流程与提交链（§2.7）
+
+- 判据冻结提交 `4b7bf5c`（3 文件 +211：本文 + README 中英行），实现提交 `7a1dabc`（9 文件 +122），回填提交为本提交；逐文件 `git add`（未用 `git add -A`/`git add .`）、未新建分支、只推 `origin master`；未删除任何文件（含临时件；构建产物在项目内 `build/`，运行证据在仓库外临时工作目录，均不入库）。
+- 说明：本文提到的 `off_tier.elf`/`on_tier.elf`、`build_t138.log`、`bootP_results.json`/`bootQ_results.json` 等为本次运行留下的证据文件（仓库外临时工作目录与 `build/qemu_loongarch64/`），不作为仓库交付物。
+- 局部检查：`check_encoding_eol()` 与 `check_doc_index(dry_run=True)` 通过（回填后重跑；全量 `ci_gate`/`coverage_gate.py` 未获本批许可，不跑）。
+
+### 4.8 偏离登记
+
+| 编号 | 涉及 | 内容 | 性质 |
+|---|---|---|---|
+| D1 | §2.4 | `busybox cat d.txt` 必须走 30 s 窗口分支，实际走 finished（N=68 012 ms、wall 68 027.0 ms、exit 0，数值在容差内）；全串口 `still running after 30000 ms` 0 次 | **未达标**（分支不符；时钟本身 N≈wall 成立） |
+| D2 | §2.5 | `c_p.sh` 未按括号预期走 30 s 窗口+`wait`，实际 `finished after 582 302 ms`、exit 0、wall 582 316.8 ms、输出全命中 | 偏离登记（硬性项达标） |
+| D3 | §2.4 | `b_grep.sh 1` 的 N=12 373 ms，容差主判通过（N≥0.8×wall=9 918 ms、旧钟 1 099 ms 的 11.3×）；括号里「约 14.7 s 以上」按字面未达，因本轮 wall 为 12 397.5 ms（T137 为 18 382.9 ms，宿主/QEMU 波动） | 口径登记（不判失败） |
+| D4 | §2.6 | 只跑 R=1；未跑 R=10/100、两次取小；不产出倍数表 | 如实登记 |
+| D5 | §2.4/§2.5 | 30 s 提示符窗口未触发的原因：`shell_exec_file()` 的 30 s 判定只在 shell 任务被调度时执行；本轮长命令执行期间 shell 未进入判定，结束后直接打 `finished after`；本批只换时钟源、未改 shell 等待/调度 | 遗留欠账（不影响计时正确性证据） |
+| D6 | 副作用观察 | 示例 `task_a` 的 SVC 自检比较节拍本地 ms 与 SVC `arkrtos_get_time_ms()`，新口径下每轮打 `SVC_MISMATCH`（Boot P 180 轮 / Boot Q 10 轮；T137 为 `svc_ok`），需后续按新口径修正该自检或改读节拍 | 副作用登记（非 §2 禁词/判据项） |
+
+### 4.9 §2 逐条判定
+
+1. §2.1 构建、生成与几何自证：**达标**。
+2. §2.2 实现事实与开关契约：**达标**（实现提交 `7a1dabc`，§4.1）。
+3. §2.3 关档反假绿：**达标**（§4.3）。
+4. §2.4 S1 实测：**部分达标**——四条 exit 0、全部在容差内、N 互异且非 0、`b_grep` 达标；`cat` 未走必须的 30 s 窗口分支（D1），D3 为字面估计口径。
+5. §2.5 正确性/负向/`lxstat`：**达标**（D2 仅括号预期未命中）。
+6. §2.6 基准 R=1 观测：**达标**（D4 如实登记）。
+7. §2.7 流程与局部检查：**达标**（回填后重跑局部检查，全量门禁未跑）。
+
+**总评：部分达标**（核心计时源目标达成；D1 的 30 s 窗口分支未命中使本批不能记全达标）。
