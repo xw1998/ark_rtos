@@ -198,6 +198,23 @@ config ARKRTOS_TICKLESS_MAX_TICKS
 	  at 500 us/tick a span beyond ~390 ticks would not even fit SysTick's
 	  24-bit counter on a fast core (the value is clamped regardless).
 
+config ARKRTOS_USE_RDTIME_MS
+	bool "Millisecond clock from the free-running LA64 rdtime counter (survives traps)"
+	default n
+	help
+	  The kernel millisecond clock (arkrtos_kernel_get_time) is derived from
+	  the tick counter, which stops while a LoongArch64 trap handler runs
+	  with interrupts disabled (T137 measured wall/N 7.8-92.7x).  With this
+	  switch on, arkrtos_kernel_get_time() asks the LA64 port instead: the
+	  port subtracts the 64-bit rdtime value captured at
+	  arkrtos_port_irq_init() and divides by ARKRTOS_PORT_RDTIME_HZ / 1000,
+	  so the millisecond clock keeps advancing during traps and during
+	  masked interrupts.  Implemented by the LA64 port only (enabling it on
+	  another core is a compile-time #error); default n keeps the old tick
+	  formula and emits no port function.  The QEMU LoongArch64 defconfig
+	  turns it on.  The board header uses a #ifndef guard, so
+	  -DARKRTOS_USE_RDTIME_MS=0 on the command line still turns it off.
+
 config ARKRTOS_USE_FAULT_RECOVER
 	bool "Faulting task recovery"
 	default y

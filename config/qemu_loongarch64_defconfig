@@ -21,6 +21,9 @@ CHIP_CCM_SIZE=0
 # ---------------------------------------------------- platform constants
 ARKRTOS_PORT_TIMER_HZ=25000000
 ARKRTOS_PORT_RDTIME_HZ=100000000
+# T138：毫秒钟改由自由运行的 64 位 rdtime 换算（LA64 端口函数，陷入/关中断期间照走）。
+# Kconfig 默认 0；板级头是 #ifndef guard，命令行 -DARKRTOS_USE_RDTIME_MS=0 仍可关。
+ARKRTOS_USE_RDTIME_MS=y
 ARKRTOS_QEMU_UART_BASE=0x1FE001E0
 ARKRTOS_QEMU_UART2_BASE=0x1FE002E0
 ARKRTOS_QEMU_UART_REG_SHIFT=0

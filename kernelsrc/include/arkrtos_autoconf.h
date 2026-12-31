@@ -505,6 +505,9 @@
 #ifndef ARKRTOS_USE_QSPI
 #define ARKRTOS_USE_QSPI 0
 #endif
+#ifndef ARKRTOS_USE_RDTIME_MS
+#define ARKRTOS_USE_RDTIME_MS 0
+#endif
 #ifndef ARKRTOS_USE_ROLLBACK
 #define ARKRTOS_USE_ROLLBACK 0
 #endif

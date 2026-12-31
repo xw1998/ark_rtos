@@ -88,9 +88,18 @@
  * rdtime.d 走 1e9 ticks 约 10.0 s。改这两个数之前先重做那次标定。
  *
  * ns16550a 寄存器按字节寻址，与 16550 布局一致。
+ *
+ * T138：ARKRTOS_USE_RDTIME_MS 是 LA64 毫秒钟开关（Kconfig 默认关，本板
+ * defconfig 打开）：guard 形态让命令行 -DARKRTOS_USE_RDTIME_MS=0 仍能关掉。
+ * 打开后 arkrtos_kernel_get_time() 走 arkrtos_port_get_time_ms()（64 位
+ * rdtime.d 差值除以 ARKRTOS_PORT_RDTIME_HZ / 1000，epoch 在
+ * arkrtos_port_irq_init() 抓取），陷入/关中断期间照常前进。
  * ============================================================ */
 #define ARKRTOS_PORT_TIMER_HZ        25000000u
 #define ARKRTOS_PORT_RDTIME_HZ       100000000u
+#ifndef ARKRTOS_USE_RDTIME_MS
+#define ARKRTOS_USE_RDTIME_MS        1
+#endif
 #define ARKRTOS_QEMU_UART_BASE       0x1FE001E0u
 #ifndef ARKRTOS_QEMU_UART_CLK
 #define ARKRTOS_QEMU_UART_CLK        25000000u

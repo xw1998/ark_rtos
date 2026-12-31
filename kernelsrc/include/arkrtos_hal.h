@@ -447,6 +447,17 @@ uint32 arkrtos_port_get_system_clock(void);
 */
 uint32 arkrtos_port_get_timer_counter(void);
 
+#if (ARKRTOS_USE_RDTIME_MS == 1)
+/**
+* @brief 获取自端口初始化以来的毫秒数（LA64：64 位 rdtime 换算）
+* @return 毫秒数，从 arkrtos_port_irq_init() 抓取的 epoch 起算；基准未抓前返回 0
+* @details 仅在 ARKRTOS_USE_RDTIME_MS == 1 时声明与实现。读自由运行的
+*          64 位 rdtime.d，不依赖节拍或中断，因此陷入与关中断期间照常前进；
+*          返回 uint32，约 49.7 天回绕（与旧 tick 毫秒钟契约一致）。
+*/
+uint32 arkrtos_port_get_time_ms(void);
+#endif
+
 /* Free-running CPU cycle counter (DWT CYCCNT), for latency measurement.
  * arkrtos_port_cyccnt_init() returns 0 when the core can serve it, -1 when
  * it cannot (then arkrtos_port_get_cyccnt() returns 0 forever and callers

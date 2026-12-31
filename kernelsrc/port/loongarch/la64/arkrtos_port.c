@@ -331,6 +331,18 @@ static uint32 la_rdtime(void)
     return lo;
 }
 
+#if (ARKRTOS_USE_RDTIME_MS == 1)
+/* T138：guest 毫秒钟用的 64 位 rdtime 读数。上面的 la_rdtime() 只留低 32 位，
+ * @100 MHz 每 42.95 s 回绕；毫秒换算要读完整 64 位再做差值。 */
+static unsigned long long la_rdtime64(void)
+{
+    unsigned long long v;
+
+    __asm__ volatile("rdtime.d %0, $zero" : "=r"(v) : : "memory");
+    return v;
+}
+#endif
+
 /**
 * @brief 微秒 -> 定时器计数
 * @note 定时器时钟是 25 MHz 的整数倍关系，按「先约分再相乘」拆开避免
@@ -6836,6 +6848,37 @@ uint32 arkrtos_port_get_timer_reload(void)
     return 0xFFFFFFFFu;
 }
 
+#if (ARKRTOS_USE_RDTIME_MS == 1)
+/* ============================================================
+ * 毫秒钟（T138）
+ * ------------------------------------------------------------
+ * arkrtos_kernel_get_time() 的 LA64 实现：读自由运行的 64 位 rdtime，
+ * 减去 arkrtos_port_irq_init() 抓取的 epoch，再除以每毫秒的计数
+ * （ARKRTOS_PORT_RDTIME_HZ / 1000 = 100000）。它不读
+ * arkrtos_kernel_tick、不依赖中断或节拍，因此陷入处理与关中断期间
+ * 照样前进（旧 tick 换算在这些窗口里停走）。
+ * ============================================================ */
+static unsigned long long s_rdtime_epoch;
+static uint32 s_rdtime_epoch_valid;
+
+#if ((ARKRTOS_PORT_RDTIME_HZ % 1000u) != 0u)
+#error "ARKRTOS_PORT_RDTIME_HZ must be a multiple of 1000 to derive 1 ms from rdtime"
+#endif
+
+uint32 arkrtos_port_get_time_ms(void)
+{
+    unsigned long long now;
+
+    if(s_rdtime_epoch_valid == 0u)
+    {
+        return 0u;
+    }
+    now = la_rdtime64();
+    return (uint32)((now - s_rdtime_epoch) /
+                    (unsigned long long)(ARKRTOS_PORT_RDTIME_HZ / 1000u));
+}
+#endif /* ARKRTOS_USE_RDTIME_MS */
+
 /* ============================================================
  * 周期级时间基准（rdtime）
  * ------------------------------------------------------------
@@ -8134,6 +8177,12 @@ ARKRTOS_WEAK void arkrtos_port_board_init(void)
 ARKRTOS_WEAK void arkrtos_port_irq_init(void)
 {
     uint32 entry = (uint32)(unsigned long)&eentry;
+
+#if (ARKRTOS_USE_RDTIME_MS == 1)
+    /* T138：在开中断/建页表之前抓毫秒钟基准；此后 get_time 由 0 起算。 */
+    s_rdtime_epoch = la_rdtime64();
+    s_rdtime_epoch_valid = 1u;
+#endif
 
     __asm__ volatile("csrwr %0, 0xC" : "+r"(entry) : : "memory");
 

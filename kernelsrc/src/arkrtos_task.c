@@ -5284,7 +5284,13 @@ static void arkrtos_task_recover_pending(void)
 
 uint32 arkrtos_kernel_get_time(void)
 {
+#if (ARKRTOS_USE_RDTIME_MS == 1)
+    /* T138：LA64 用自由运行的 64 位 rdtime 换算毫秒钟，节拍中断进不来的
+     * 陷入与关中断期间也照常前进；默认关档与其它核保持下面的节拍公式。 */
+    return arkrtos_port_get_time_ms();
+#else
     return arkrtos_kernel_tick / (1000 / ARKRTOS_TICK_PERIOD_US);
+#endif
 }
 
 uint32 arkrtos_kernel_get_tick(void)

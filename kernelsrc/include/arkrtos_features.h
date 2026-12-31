@@ -1095,6 +1095,16 @@
 #define ARKRTOS_TICKLESS_MAX_TICKS      8
 #endif
 
+/* 毫秒钟改由 LA64 自由运行的 64 位 rdtime 换算（T138）。
+ * 为什么默认关：tick 换算的旧公式在多数档位够用，而 LA64 陷入期间
+ * 关中断、节拍不涨，guest 毫秒钟会停走（T137 实测 wall/N 7.8-92.7x）。
+ * 打开后 arkrtos_kernel_get_time() 改调 arkrtos_port_get_time_ms()，
+ * 只有 LA64 端口实现（其它核开档在下方编译期 #error）；默认关时
+ * 端口函数不编入、行为与旧 tick 公式逐位相同。 */
+#ifndef ARKRTOS_USE_RDTIME_MS
+#define ARKRTOS_USE_RDTIME_MS           0
+#endif
+
 /* 实时性度量（周期数器）。
  * 为什么默认关：它在节拍中断和临界区里多读一次周期计数器，
  * 开着它测到的关中断时长包含测量自身的开销；
@@ -1348,6 +1358,13 @@
  * 每个档都判成「不支持」。arch.h 自带包含守卫、只依赖 types，重复包含无
  * 代价；板级头由 -include 强制先于一切，核心推导不会走错。 */
 #include "arkrtos_arch.h"
+
+/* T138：LA64 毫秒钟由自由运行的 64 位 rdtime 换算（arkrtos_port_get_time_ms），
+ * 只有 LA64 端口实现；其它核心没有这个端口函数，开档一律编译期拒绝，
+ * 而不是给一个链接不过或语义错的假答案。默认关时本段不生效。 */
+#if (ARKRTOS_USE_RDTIME_MS == 1) && (ARKRTOS_ARCH_CORE != ARKRTOS_CPU_CORE_LA64)
+#error "ARKRTOS_USE_RDTIME_MS=1 is implemented by the LA64 port only (arkrtos_port_get_time_ms); other cores keep the tick-based millisecond clock."
+#endif
 
 /* 三档有实现：Cortex-M 的 PSP 基本帧、RV32IMAC 的 mepc/mstatus 帧、
  * LA64 的 ERA/PRMD 帧。三者各自改自己那份帧，全部沉在 port 层
