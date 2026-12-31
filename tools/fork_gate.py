@@ -175,10 +175,13 @@ SCHED_FLAGS = ["-DARKRTOS_USE_LINUX_SCHED=1", "-DARKRTOS_USE_SCHED_DEADLINE=1"]
 SIGIO_FLAGS = ["-DARKRTOS_USE_LINUX_SIGIO=1"]
 FORK_FLAGS = ["-DARKRTOS_USE_LINUX_FORK=1", "-DARKRTOS_USE_PAGING_DEMAND=1"] + \
     SCHED_FLAGS + SIGIO_FLAGS
-# COW 档 = fork 档 + 写时复制开关。本门禁跑两遍：先默认 fork 档（27 条），
-# 再 fork+COW 档（32 条 + 内核 COW 日志）。绝不把 FORK_FLAGS 直接改成带
-# COW —— 那样默认 fork 路径（整块克隆）就再也没被测过了。
-COW_FLAGS = FORK_FLAGS + ["-DARKRTOS_USE_PAGING_COW=1"]
+# COW 档 = fork 档 + 写时复制开关 + COW 调试打印开关。本门禁跑两遍：先默认
+# fork 档（27 条），再 fork+COW 档（32 条 + 内核 COW 日志）。绝不把
+# FORK_FLAGS 直接改成带 COW —— 那样默认 fork 路径（整块克隆）就再也没被测过了。
+# `ARKRTOS_LA64_COW_TRACE` 默认 0（内核里两处 `[LA64U] pg cow` 打印编译期满编
+# 关闭，避免逐页打印主导 wall 时间），门禁这边自己显式打开来读那两类日志。
+COW_FLAGS = FORK_FLAGS + ["-DARKRTOS_USE_PAGING_COW=1",
+                          "-DARKRTOS_LA64_COW_TRACE=1"]
 # SHM 档 = COW 档 + MAP_SHARED 匿名共享页，且必须叠在 COW 档上：共享位的账本
 # 就是 COW 档的引用计数表，非 COW 克隆会把每一对实体复制，共享自然消失。
 SHM_FLAGS = COW_FLAGS + ["-DARKRTOS_USE_PAGING_SHM=1"]

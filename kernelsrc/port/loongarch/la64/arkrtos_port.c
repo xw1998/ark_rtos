@@ -65,6 +65,15 @@
 #include "arkrtos_ushell_upcall.h"   /* SEC-G08：upcall 桩与初始帧的 port 契约 */
 #include "arkrtos_smp.h"       /* arkrtos_smp_ipi_handler()：主核 IPI 入口（R1） */
 
+/* COW 调试打印（写复制逐对一行 `[LA64U] pg cow copy idx=`、fork 收口一行
+ * `[LA64U] pg cow fork shared=`）默认关闭：一次 fork 后写满窗口就是六万多行
+ * 串口输出，会把 wall 与节拍一起拖到无法当性能读数（T136 实测 tick 与 wall
+ * 差约 80×）。门禁需要这两类行时在编译参数里给 `-DARKRTOS_LA64_COW_TRACE=1`
+ * （`tools/fork_gate.py` 的 COW 档即如此），默认档一个字符都不输出。 */
+#ifndef ARKRTOS_LA64_COW_TRACE
+#define ARKRTOS_LA64_COW_TRACE 0
+#endif
+
 /* 板级输出。port 层不包含 board/<板>/arkrtos_board.h（换板时这个头会换），
  * 这几个函数是唯一需要解析的板级符号，就地声明即可。 */
 extern void arkrtos_board_puts(const char *s);
@@ -751,16 +760,19 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
  *          那一小段打开：之后运行期写的条目（动态 alias、换 App 窗口）
  *          是本核运行期状态，不进快照。
  *
- *          上限 16 条。T123 时用量 7 条；T134 把 RAM 扩到 24 MiB、帧池扩
+ *          上限 24 条。T123 时用量 7 条；T134 把 RAM 扩到 24 MiB、帧池扩
  *          到 8192 帧（32 MiB）后，默认档用量 10 条：内核 PS=22 四条、
  *          内核 UART、App UART 别名、帧池 PS=22 四条；再开 NET_VIRTIO 还
  *          多 5 条 PCIe 静态映射（ECAM 1 + MMIO 4 页），最坏 15 条。原上限
  *          8 在 T134 后溢出（2026-12-30 全量门禁 smp-sym 红：`[smp] pg cpu1
- *          rc=-2`），提到 16 覆盖当前全部板级配置。溢出**不静默丢条目**：
+ *          rc=-2`），提到 16 覆盖当前全部板级配置。T137 帧池扩到 16384 帧
+ *          （64 MiB，PS=22 八条）后：默认档 4 + 2 + 8 = 14 条，再开
+ *          NET_VIRTIO 加 5 条 PCIe = 19 条 —— 16 不再够，提到 24 条。
+ *          溢出**不静默丢条目**：
  *          置 s_pg_snap_overflow，
  *          次核启动时据此返回 -2 而不是带着缺条目的映射开 PG。
  * ============================================================ */
-#define LA_PG_SNAP_MAX      16u
+#define LA_PG_SNAP_MAX      24u
 
 typedef struct
 {
@@ -1078,10 +1090,12 @@ static void la_mmu_fill_static(void)
      * MTLB 就再也不可能与窗口撞。MTLB 槽位分工写死在这里：
      *   +0/+1 内核两条 PS=22 大页、+2 App 整块（非页级档）、
      *   +3..+10 动态 alias（LA_MTLB_DYN_FIRST，8 对）、
-     *   +11/+14/+17/+18 页帧池 PS=22（每条 8 MB，按容量启用）、
+     *   +11/+14/+17/+18/+19/+25/+26/+27 页帧池 PS=22（每条 8 MB，
+     *   按容量启用；+25..+27 是 T137 补齐 40~64 MB 的三条）、
      *   +12/+13 就是这两条 MMIO 页、
      *   +15 第三条内核 PS=22 大页（RAM 16 MB 档，T123）、
-     *   +16 第四条内核 PS=22 大页（RAM 24 MB 档，T134）—— +12/+13 必须
+     *   +16 第四条内核 PS=22 大页（RAM 24 MB 档，T134）、
+     *   +20 PCIe ECAM、+21..+24 PCIe MMIO 四页 —— +12/+13 必须
      *   避开 +3..+10，否则 pmap test 一登记动态映射就把控制台页顶掉
      *   （实测：badv=0x1fe001e5，同一形态第二次踩到）。 */
     la_tlb_write(ARKRTOS_QEMU_UART_BASE & ~0xFFFu, 12u,
@@ -1200,12 +1214,12 @@ static void la_mmu_fill_static(void)
 #endif
 
 #if (ARKRTOS_USE_PAGING_FRAMES == 1)
-    /* 4 KB 页帧池（U-3）：一条 PS=22 恒等映射，让内核在分页模式下按物理
+    /* 4 KB 页帧池（U-3）：PS=22 恒等映射，让内核在分页模式下按物理
      * 地址直接读写帧本身。没有这一条，帧池就是一块在 PLV0 下也触不到的
      * 黑洞 —— 分配出去的帧只能用、不能被自检写图案再读回。
-     * 落在 MTLB 的 2059（= LA_MTLB_INDEX + 11），避开动态映射那 8 个槽位
-     * （2051..2058）。基址 8 MB 对齐、长度不超过 8 MB，两条编译期 #error
-     * 在下面的帧池一节里拦。 */
+     * 第一条落在 MTLB 的 2059（= LA_MTLB_INDEX + 11），避开动态映射那 8 个
+     * 槽位（2051..2058）。基址 8 MB 对齐、容量与映射条数按下面的容量
+     * 门槛逐条补；越界（帧数 > 16384）由帧池一节的编译期 #error 拦。 */
     la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE, 22u, LA_MTLB_INDEX + 11u,
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE),
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x400000u));
@@ -1225,6 +1239,33 @@ static void la_mmu_fill_static(void)
     la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x1800000u, 22u, LA_MTLB_INDEX + 18u,
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x1800000u),
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x1C00000u));
+#endif
+#if ((ARKRTOS_QEMU_FRAME_COUNT) > 8192u)
+    /* T137（S3）：Boot Q 的 jq（动态链接、1.57 MB JSON 输入）单进程堆 + 库
+     * 就超过 32 MB（8192 帧），池子扩到 64 MB（16384 帧）后补第五条
+     * PS=22（MTLB +19，+20/+21 起是 PCIe ECAM/MMIO）。 */
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x2000000u, 22u, LA_MTLB_INDEX + 19u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x2000000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x2400000u));
+#endif
+#if ((ARKRTOS_QEMU_FRAME_COUNT) > 10240u)
+    /* T137（S3 补全）：池子 64 MB 的后 24 MB（帧 10240..16383）同样要有
+     * 恒等映射 —— 只补第五条时只覆盖到 40 MB，分配器一旦发到 40 MB 以上，
+     * 访问就 tlb refill 致死。+25/+26/+27 接在 PCIe（+20 ECAM、
+     * +21..+24 MMIO 四页）之后，MTLB 64 条里还有 +28..+63 空闲。 */
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x2800000u, 22u, LA_MTLB_INDEX + 25u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x2800000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x2C00000u));
+#endif
+#if ((ARKRTOS_QEMU_FRAME_COUNT) > 12288u)
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x3000000u, 22u, LA_MTLB_INDEX + 26u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x3000000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x3400000u));
+#endif
+#if ((ARKRTOS_QEMU_FRAME_COUNT) > 14336u)
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x3800000u, 22u, LA_MTLB_INDEX + 27u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x3800000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x3C00000u));
 #endif
 #endif
 
@@ -2056,11 +2097,15 @@ static int32 la_pg_cow_break(uint32 space, uint32 idx)
     (void)la_pg_pair_ref_down(old);
     s_pg_cow_copies++;
 
+#if (ARKRTOS_LA64_COW_TRACE == 1)
     arkrtos_board_puts("[LA64U] pg cow copy idx=");
     arkrtos_board_putu(idx);
     arkrtos_board_puts(" ref=");
     arkrtos_board_putu(r);
     arkrtos_board_puts("\n");
+#else
+    (void)r;
+#endif
     return 0;
 }
 
@@ -2920,6 +2965,7 @@ int32 arkrtos_port_paging_space_clone(uint32 src, uint32 dst)
                 }
             }
 
+#if (ARKRTOS_LA64_COW_TRACE == 1)
             arkrtos_board_puts("[LA64U] pg cow fork shared=");
             arkrtos_board_putu(shared);
             arkrtos_board_puts(" stack=");
@@ -2929,6 +2975,11 @@ int32 arkrtos_port_paging_space_clone(uint32 src, uint32 dst)
             arkrtos_board_puts(" frames=");
             arkrtos_board_putu(arkrtos_port_paging_frame_used());
             arkrtos_board_puts("\n");
+#else
+            (void)shared;
+            (void)stack;
+            (void)copied;
+#endif
             return 0;
         }
 
@@ -5871,8 +5922,8 @@ void arkrtos_port_paging_flush(uint32 base, uint32 size)
 #if ((ARKRTOS_QEMU_FRAME_BASE & 0x7FFFFFu) != 0u)
 #error "frame pool base must be 8 MB aligned (the PS=22 identity entry needs it)"
 #endif
-#if (ARKRTOS_QEMU_FRAME_COUNT == 0u) || (ARKRTOS_QEMU_FRAME_COUNT > 8192u)
-#error "frame pool must hold 1..8192 frames (32 MB = four PS=22 entries)"
+#if (ARKRTOS_QEMU_FRAME_COUNT == 0u) || (ARKRTOS_QEMU_FRAME_COUNT > 16384u)
+#error "frame pool must hold 1..16384 frames (64 MB = eight PS=22 entries)"
 #endif
 
 #define LA_FR_BIT_WORDS     ((ARKRTOS_QEMU_FRAME_COUNT + 31u) / 32u)

@@ -2847,6 +2847,16 @@ typedef struct
      * fork 继承；exec 保留（execve 不调 lx_proc_zero）。 */
     uint8          ll_n;
     uint8          ll_idx[LX_LL_LAYER_MAX];
+    /* T137（S4）：堆 / mmap 游标是进程（地址空间）属性，不再是内核全局单份。
+     * 原来三个游标全局共享：管道里两个子进程先后 execve，任一方的 execve
+     * 都把游标清零，另一方后续 mmap 便从同一个映像末尾重新发地址，撞进
+     * 自己已经装好的共享库页面（mmap 不做驻留检查），copy_to_user 直接把
+     * 库的数据页覆成别的库内容 —— 表现为 ld.so/共享库里读到垃圾指针、
+     * 管道摘要错、gzip 挂死。fork 继承父的值（地址空间是克隆的），
+     * execve 清零（新映像的堆从零开始），槽复位清零。 */
+    unsigned long  heap_cur;
+    unsigned long  brk_cur;
+    unsigned long  mmap_barrier;
 
     lx_ptimer_t    timer[LX_PTIMER_MAX];
 } lx_proc_t;
@@ -5240,6 +5250,10 @@ static void lx_proc_zero(uint32 slot)
      * 这个字段实现（这里只在「新建进程槽」时复位）。 */
     s_proc[slot].cwd[0] = '/';
     s_proc[slot].cwd[1] = 0;
+    /* T137（S4）：堆 / mmap 游标随槽复位（新进程或新映像从零开始）。 */
+    s_proc[slot].heap_cur     = 0ul;
+    s_proc[slot].brk_cur      = 0ul;
+    s_proc[slot].mmap_barrier = 0ul;
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     s_proc[slot].tgid     = 0;
     s_proc[slot].tgid_gen = 0u;
@@ -5480,9 +5494,12 @@ static uint32    s_fail_count;
  *   s_brk_cur      ：brk 的当前 break（只在 brk 调用时改）
  *   s_mmap_barrier ：brk 初始化之后最低的一次 mmap 起址（0 = 还没有），
  *                    brk 往上长过它就按 Linux 的约定返回当前 break */
-static unsigned long s_heap_cur;
-static unsigned long s_brk_cur;
-static unsigned long s_mmap_barrier;
+/* T137（S4）：三个游标已移入 lx_proc_t（见上面的进程槽结构）。名字保留成
+ * 指向当前进程槽的宏，所有读写点不改写：读写的都是**当前进程**那一份，
+ * 与 s_fd / s_sig 同一手法。 */
+#define s_heap_cur      (lx_proc_curp()->heap_cur)
+#define s_brk_cur       (lx_proc_curp()->brk_cur)
+#define s_mmap_barrier  (lx_proc_curp()->mmap_barrier)
 
 /* ARM EABI 的 `mmap2`(192) 把 offset 以 4 KB 页为单位传（旧 `mmap`(90)
  * 传的是 struct，本层不认）。这个标志只在 MMAP2_PG 那个分支里短暂置位，
@@ -6718,6 +6735,9 @@ static int32 lx_pipe_write_ex(void *p_ctx, const lx_fd_t *f, int32 pi,
             }
             return -LX_EFAULT;
         }
+        {
+        uint32 d0 = done;
+
         while((done < want) && ((uint32)s_pipe[pi].count < lx_pipe_cap(pi)))
         {
             uint32 space = lx_pipe_cap(pi) - (uint32)s_pipe[pi].count;
@@ -6750,11 +6770,19 @@ static int32 lx_pipe_write_ex(void *p_ctx, const lx_fd_t *f, int32 pi,
             }
             done += n;
         }
+        /* T137：只要这一轮往里写了字节就叫醒读端——哪怕管道还没写满、本方
+         * 马上要因为 done<want 睡等空间。原来只在 done==want 时唤醒：写端
+         * 填满 256 B 后先睡、读端也从没被叫醒，两端只能靠 100 ms 兜底时间片
+         * 互相碰面，吞吐掉到 ~2.5 KB/s（grep/sed 4 MB 管道看起来就是挂死）。 */
+        if(done > d0)
+        {
+            lx_pipe_wake(pi, 0u);
+        }
+        }
 
         if(done == want)
         {
             lx_pipe_forget(me);
-            lx_pipe_wake(pi, 0u);   /* 有新数据：叫醒可能等着的读端 */
             return (int32)done;
         }
         /* 循环末尾**不再**重复判 `readers == 0`：`for(;;)` 顶部那一处就是
@@ -9644,6 +9672,7 @@ static int32 lx_sendfile64(void *p_ctx)
     int32  out_pi = -1;      /* memfd 目标 / 管道写端下标 */
     uint32 off;
     uint32 done = 0u;
+    int32  me = (int32)arkrtos_current_task_id;
     unsigned long long off64 = 0ull;
 
     in_idx = lx_any_idx(in_fd);
@@ -9675,17 +9704,20 @@ static int32 lx_sendfile64(void *p_ctx)
     else /* LX_FD_PIPE_W */
     {
         out_pi = (int32)s_fd[out_idx].pipe;
-        if(s_pipe[out_pi].readers == 0u)
-        {
-            lx_sig_raise(13u);      /* SIGPIPE */
-            return -LX_EPIPE;
-        }
+        /* T137：管道目的端是阻塞写（Linux sendfile 进管道就是 splice 进
+         * pipe，缓冲满时睡等读端腾空间，绝不会拿「0 字节」当 EOF 短传）。
+         * busybox cat 就是 sendfile64 的调用方：缓冲满时这里若回 0，它会
+         * 以为源已到末尾，只输出前 256 字节（整条管道容量）就正常退出。
+         * 重放认领与 lx_pipe_write 同一套（同任务+同管道+写方向）。 */
+        done = lx_pipe_resume(me, out_pi, 1u);
+        if(done > count) { done = count; }
     }
 
     if(uoff != 0ul)
     {
         if(arkrtos_copy_from_user(&off64, (const void *)uoff, 8u) != 0)
         {
+            if(out_kind == LX_FD_PIPE_W) { lx_pipe_forget(me); }
             return -LX_EFAULT;
         }
         off = (uint32)off64;
@@ -9694,6 +9726,7 @@ static int32 lx_sendfile64(void *p_ctx)
     {
         off = lx_ofd_f(&s_fd[in_idx])->off;
     }
+    off += done;        /* 重放：从已交付量的源位置接着搬 */
     if(out_kind == LX_FD_MEMFD)
     {
         int32 chk = lx_memfd_seal_check_write((uint8)out_pi,
@@ -9734,8 +9767,42 @@ static int32 lx_sendfile64(void *p_ctx)
 
         if(out_kind == LX_FD_PIPE_W)
         {
-            uint32 space = lx_pipe_cap(out_pi) - (uint32)s_pipe[out_pi].count;
-            if(space == 0u) { break; }
+            uint32 space;
+
+            if(s_pipe[out_pi].readers == 0u)
+            {
+                if(done > 0u) { break; }
+                lx_pipe_forget(me);
+                lx_sig_raise(13u);      /* SIGPIPE：无人读 */
+                return -LX_EPIPE;
+            }
+            space = lx_pipe_cap(out_pi) - (uint32)s_pipe[out_pi].count;
+            if(space == 0u)
+            {
+                if((lx_ofd_f(&s_fd[out_idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+                {
+                    if(done > 0u) { break; }
+                    lx_pipe_forget(me);
+                    return -LX_EAGAIN;
+                }
+                if(lx_sig_pending_unblocked() != 0u)
+                {
+                    if(done > 0u) { break; }
+                    lx_pipe_forget(me);
+                    return -LX_EINTR;
+                }
+                {
+                    int32 rc = lx_pipe_sleep(p_ctx, me, out_pi, 1u, done);
+
+                    if(rc < 0)
+                    {
+                        if(done > 0u) { break; }
+                        lx_pipe_forget(me);
+                        return rc;
+                    }
+                    return rc;      /* LX_RET_RETRY：参数原样留给重放 */
+                }
+            }
             if(want > space) { want = space; }
         }
 
@@ -9817,6 +9884,7 @@ static int32 lx_sendfile64(void *p_ctx)
         if(done >= count) { break; }
     }
 
+    if(out_kind == LX_FD_PIPE_W) { lx_pipe_forget(me); }
     if(uoff != 0ul)
     {
         off64 = (unsigned long long)off;
@@ -16206,10 +16274,19 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
             lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
             if((s_proc[slot].fd[i].kind == LX_FD_FILE) ||
                (s_proc[slot].fd[i].kind == LX_FD_DIR) ||
-               (s_proc[slot].fd[i].kind == LX_FD_NULL))
+               (s_proc[slot].fd[i].kind == LX_FD_NULL) ||
+               (s_proc[slot].fd[i].kind == LX_FD_CONSOLE))
             {
-                continue;   /* 文件与目录 fd 只带表项，没有底层对象要计数 */
+                /* T137：控制台槽同样只带表项、没有底层对象要计数。T137 之前
+                 * 漏了 CONSOLE：它的 pipe 字段恒为 0，fork 时若 0 号管道正在
+                 * 使用就会给 s_pipe[0].writers 白加一次（console 关闭时又不减），
+                 * 读端永远等不到 EOF。ash 的 REDIR_PUSH 在重定向后恢复标准流
+                 * 时会把控制台副本装回 fd 1 的别名槽，c_p.sh 的 `> o_gz` 正好
+                 * 先制造出这种槽，随后 `gzip -dc | sha256sum` 的读端就卡死。 */
+                continue;   /* 文件、目录、/dev/null 与控制台只带表项 */
             }
+            if((s_proc[slot].fd[i].kind == LX_FD_PIPE_R) ||
+               (s_proc[slot].fd[i].kind == LX_FD_PIPE_W))
             {
                 int32 pi = (int32)s_proc[slot].fd[i].pipe;
 
@@ -16217,6 +16294,8 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
                 {
                     continue;
                 }
+                /* 只有管道两端才增读写计数；其它 kind 一律不加，别让
+                 * 未知/无底层对象的槽把其它管道的 writers 抬高。 */
                 if(s_proc[slot].fd[i].kind == LX_FD_PIPE_R)
                 {
                     s_pipe[pi].readers++;
@@ -16238,6 +16317,12 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
         s_proc[slot].ss_size  = s_proc[(uint32)pslot].ss_size;
         s_proc[slot].ss_flags = s_proc[(uint32)pslot].ss_flags;
         s_proc[slot].ss_on    = 0u;
+        /* T137（S4）：地址空间是父的克隆，堆 / mmap 游标一并继承 ——
+         * 子进程 fork 后继续 mmap 必须排在父已划出的段之后，不能从映像
+         * 末尾重新开始（那会压到克隆下来的库页上）。 */
+        s_proc[slot].heap_cur     = s_proc[(uint32)pslot].heap_cur;
+        s_proc[slot].brk_cur      = s_proc[(uint32)pslot].brk_cur;
+        s_proc[slot].mmap_barrier = s_proc[(uint32)pslot].mmap_barrier;
         /* 标准流别名按槽下标 1:1 照抄：fd 表是逐项复制的，子进程里同一格
          * 装的是同一个对象的新引用，别名指过去仍然是对的。 */
         for(i = 0u; i < 3u; i++)
@@ -19909,9 +19994,23 @@ static unsigned long long lx_ino_join(const char *dir, const char *name)
  * （见 lx_ino_of）；atime 与 ctime 没有来源，**如实写 0** —— 见
  * docs/已知限制.md，不拿伪值冒充（一个编出来的时间戳会让 make 一类工具做出
  * 错误的新旧判断，比 0 更糟）。 */
+/* T137：/dev/null 与标准流（控制台）的设备号身份。
+ * GNU grep 3.12 在 main 里用 fstat(STDOUT_FILENO) 与 stat("/dev/null") 的
+ * SAME_INODE（st_dev + st_ino）判定 stdout 是否 /dev/null；判真则置
+ * dev_null_output 并令 out_quiet=true，抑制全部正常输出。此前 /dev/null 与
+ * 控制台都报 st_dev=1、st_ino=0，grep 把控制台当成 /dev/null：退出码正确但
+ * 一个字节都不输出（T137 v5 实测 exec 后 0 次 write syscall）。所以
+ * /dev/null 必须有独立的路径身份（lx_ino_of）与真 rdev(1,3)；控制台/管道
+ * 这类无路径对象 st_ino 保持 0，控制台报 /dev/console 的 rdev(5,1)。 */
+#define LX_RDEV_NULL_MAJOR          (1u)
+#define LX_RDEV_NULL_MINOR          (3u)
+#define LX_RDEV_CONSOLE_MAJOR       (5u)
+#define LX_RDEV_CONSOLE_MINOR       (1u)
+#define LX_RDEV_ENC(maj, min)       ((((maj) & 0xFFFu) << 8) | ((min) & 0xFFu))
+
 static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
                            uint32 uid, uint32 gid, uint32 mtime,
-                           unsigned long long ino)
+                           unsigned long long ino, unsigned long long rdev)
 {
     uint32 blocks = ((size + 511u) / 512u);
     uint32 nlink  = (((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR) ? 2u : 1u);
@@ -19925,7 +20024,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
         lx_st_put32(p, 20u, nlink);                         /* st_nlink */
         lx_st_put32(p, 24u, uid);                           /* st_uid */
         lx_st_put32(p, 28u, gid);                           /* st_gid */
-        lx_st_put64(p, 32u, 0ull);                          /* st_rdev */
+        lx_st_put64(p, 32u, rdev);                          /* st_rdev */
         lx_st_put64(p, 48u, (unsigned long long)size);       /* st_size */
         lx_st_put32(p, 56u, 4096u);                         /* st_blksize */
         lx_st_put64(p, 64u, (unsigned long long)blocks);     /* st_blocks */
@@ -19943,7 +20042,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
         lx_st_put32(p, 20u, nlink);                         /* st_nlink */
         lx_st_put32(p, 24u, uid);                           /* st_uid */
         lx_st_put32(p, 28u, gid);                           /* st_gid */
-        lx_st_put64(p, 32u, 0ull);                          /* st_rdev */
+        lx_st_put64(p, 32u, rdev);                          /* st_rdev */
         lx_st_put64(p, 44u, (unsigned long long)size);       /* st_size */
         lx_st_put32(p, 52u, 4096u);                         /* st_blksize */
         lx_st_put64(p, 56u, (unsigned long long)blocks);     /* st_blocks */
@@ -19962,7 +20061,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
     lx_st_put16(p, 10u, nlink & 0xFFFFu);                   /* st_nlink */
     lx_st_put16(p, 12u, uid & 0xFFFFu);                     /* st_uid */
     lx_st_put16(p, 14u, gid & 0xFFFFu);                     /* st_gid */
-    lx_st_put32(p, 16u, 0u);                                /* st_rdev */
+    lx_st_put32(p, 16u, (uint32)rdev);                      /* st_rdev */
     lx_st_put32(p, 20u, 0u);                                /* __pad1 */
     lx_st_put32(p, 24u, size);                              /* st_size */
     lx_st_put32(p, 28u, 4096u);                             /* st_blksize */
@@ -19979,7 +20078,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
 
 static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
                           uint32 size, uint32 uid, uint32 gid, uint32 mtime,
-                          unsigned long long ino)
+                          unsigned long long ino, unsigned long long rdev)
 {
     uint8  buf[LX_ST_MAX_BYTES];
     uint32 n;
@@ -19988,7 +20087,7 @@ static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
     {
         return -LX_EFAULT;
     }
-    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime, ino);
+    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime, ino, rdev);
     if(arkrtos_copy_to_user((void *)ubuf, buf, n) != 0)
     {
         return -LX_EFAULT;
@@ -20319,14 +20418,16 @@ static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
     {
         return lx_stat_emit(ubuf, layout,
                             (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
-                            0u, 0u, 0u, 0u, 0ull);
+                            0u, 0u, 0u, 0u, lx_ino_of(path),
+                            (unsigned long long)LX_RDEV_ENC(LX_RDEV_NULL_MAJOR,
+                                                            LX_RDEV_NULL_MINOR));
     }
     if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
     {
         return -LX_ENOENT;
     }
     return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
-                        meta.uid, meta.gid, meta.mtime, lx_ino_of(path));
+                        meta.uid, meta.gid, meta.mtime, lx_ino_of(path), 0ull);
 }
 
 /* stat/lstat(path, buf)：路径在第 idx 个参数，缓冲在第 idx+1 个。
@@ -20362,7 +20463,10 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         {
             return lx_stat_emit(ubuf, layout,
                                 (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
-                                0u, 0u, 0u, 0u, 0ull);
+                                0u, 0u, 0u, 0u, 0ull,
+                                (unsigned long long)LX_RDEV_ENC(
+                                    LX_RDEV_CONSOLE_MAJOR,
+                                    LX_RDEV_CONSOLE_MINOR));
         }
     }
     else
@@ -20379,7 +20483,16 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         /* memfd 是普通文件的样子（Linux 上也报 S_IFREG），长度问对象。 */
         return lx_stat_emit(ubuf, layout,
                             (uint32)(ARKRTOS_VFS_S_IFREG | 0x1B6u),
-                            lx_memfd_size(idx), 0u, 0u, 0u, 0ull);
+                            lx_memfd_size(idx), 0u, 0u, 0u, 0ull, 0ull);
+    }
+    if(s_fd[idx].kind == (uint8)LX_FD_NULL)
+    {
+        /* /dev/null 的 fd 必须与 stat("/dev/null") 同一身份（见上）。 */
+        return lx_stat_emit(ubuf, layout,
+                            (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
+                            0u, 0u, 0u, 0u, lx_ino_of(s_fd[idx].path),
+                            (unsigned long long)LX_RDEV_ENC(LX_RDEV_NULL_MAJOR,
+                                                            LX_RDEV_NULL_MINOR));
     }
     if((s_fd[idx].kind == LX_FD_FILE) || (s_fd[idx].kind == LX_FD_DIR))
     {
@@ -20391,11 +20504,11 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         }
         return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
                             meta.uid, meta.gid, meta.mtime,
-                            lx_ino_of(s_fd[idx].path));
+                            lx_ino_of(s_fd[idx].path), 0ull);
     }
     return lx_stat_emit(ubuf, layout,
                         (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
-                        0u, 0u, 0u, 0u, 0ull);
+                        0u, 0u, 0u, 0u, 0ull, 0ull);
 }
 
 /* fstat(80)：fd → 本机原生 64 位布局。 */
@@ -21873,26 +21986,82 @@ static int32 lx_membarrier(void *p_ctx)
 
 static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
                              arkrtos_vfs_app_meta_t *p_meta,
-                             unsigned long long *p_ino)
+                             unsigned long long *p_ino,
+                             uint32 *p_rdev_major, uint32 *p_rdev_minor)
 {
     *p_ino = 0ull;
+    *p_rdev_major = 0u;
+    *p_rdev_minor = 0u;
     if(path[0] == 0)
     {
         int32 idx;
 
-        /* statx(fd, "", AT_EMPTY_PATH, ...)：stat 这个 fd 本身 */
+        /* statx(fd, "", AT_EMPTY_PATH, ...)：stat 这个 fd 本身。口径与
+         * lx_stat_fd 逐条对齐（标准流经 std_slot、/dev/null、memfd、管道）。 */
         if((flags & (uint32)LX_AT_EMPTY_PATH) == 0u)
         {
             return -LX_ENOENT;
         }
-        idx = lx_fd_find(dirfd);
-        if(idx < 0)
+        if((dirfd >= 0) && (dirfd <= 2))
         {
-            if((dirfd < 0) || (dirfd > 2))
+            idx = lx_std_slot(dirfd);
+            if(idx < 0)
+            {
+                /* 标准流：与 fstat 同一条口径（字符设备 0666，无路径身份） */
+                p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
+                p_meta->size  = 0u;
+                p_meta->uid   = 0u;
+                p_meta->gid   = 0u;
+                p_meta->mtime = 0u;
+                *p_rdev_major = LX_RDEV_CONSOLE_MAJOR;
+                *p_rdev_minor = LX_RDEV_CONSOLE_MINOR;
+                return 0;
+            }
+        }
+        else
+        {
+            idx = lx_fd_find(dirfd);
+            if(idx < 0)
             {
                 return -LX_EBADF;
             }
-            /* 标准流：与 fstat 同一条口径（字符设备 0666，无路径身份） */
+        }
+        if(s_fd[idx].kind == (uint8)LX_FD_NULL)
+        {
+            p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
+            p_meta->size  = 0u;
+            p_meta->uid   = 0u;
+            p_meta->gid   = 0u;
+            p_meta->mtime = 0u;
+            *p_ino = lx_ino_of(s_fd[idx].path);
+            *p_rdev_major = LX_RDEV_NULL_MAJOR;
+            *p_rdev_minor = LX_RDEV_NULL_MINOR;
+            return 0;
+        }
+        if(s_fd[idx].kind == (uint8)LX_FD_CONSOLE)
+        {
+            p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
+            p_meta->size  = 0u;
+            p_meta->uid   = 0u;
+            p_meta->gid   = 0u;
+            p_meta->mtime = 0u;
+            *p_rdev_major = LX_RDEV_CONSOLE_MAJOR;
+            *p_rdev_minor = LX_RDEV_CONSOLE_MINOR;
+            return 0;
+        }
+        if(s_fd[idx].kind == (uint8)LX_FD_MEMFD)
+        {
+            p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFREG | 0x1B6u);
+            p_meta->size  = lx_memfd_size(idx);
+            p_meta->uid   = 0u;
+            p_meta->gid   = 0u;
+            p_meta->mtime = 0u;
+            return 0;
+        }
+        if((s_fd[idx].kind != (uint8)LX_FD_FILE) &&
+           (s_fd[idx].kind != (uint8)LX_FD_DIR))
+        {
+            /* 管道 / socket：与 fstat 同口径，字符设备 0666、无路径身份 */
             p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
             p_meta->size  = 0u;
             p_meta->uid   = 0u;
@@ -21922,6 +22091,9 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
         p_meta->uid   = 0u;
         p_meta->gid   = 0u;
         p_meta->mtime = 0u;
+        *p_ino = lx_ino_of(path);
+        *p_rdev_major = LX_RDEV_NULL_MAJOR;
+        *p_rdev_minor = LX_RDEV_NULL_MINOR;
         return 0;
     }
     if(arkrtos_vfs_app_stat_meta(path, p_meta) < 0)
@@ -21934,7 +22106,8 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
 
 static int32 lx_statx_emit(unsigned long ubuf,
                            const arkrtos_vfs_app_meta_t *p_meta,
-                           unsigned long long ino)
+                           unsigned long long ino,
+                           uint32 rdev_major, uint32 rdev_minor)
 {
     uint8  b[LX_STATX_BYTES];
     uint32 mask = (uint32)(LX_STATX_TYPE | LX_STATX_MODE | LX_STATX_UID |
@@ -21959,6 +22132,10 @@ static int32 lx_statx_emit(unsigned long ubuf,
     lx_st_put64(b, 40u,  (unsigned long long)p_meta->size);
     lx_st_put64(b, 48u,  (unsigned long long)((p_meta->size + 511u) / 512u));
     lx_st_put64(b, 112u, (unsigned long long)p_meta->mtime);   /* stx_mtime.tv_sec */
+    /* stx_rdev_major@128 / stx_rdev_minor@132：/dev/null 报 (1,3)、控制台报
+     * (5,1)、其余 0 —— 与 stat 的 st_rdev 同一口径（T137，见 LX_RDEV_*）。 */
+    lx_st_put32(b, 128u, rdev_major);
+    lx_st_put32(b, 132u, rdev_minor);
     /* stx_dev_major@136 / stx_dev_minor@140：与 stat 的 st_dev = 1（makedev(0,1)）
      * 同一口径，ld.so 用 dev+ino 比对已加载对象时两条路径要看到同一个身份。 */
     lx_st_put32(b, 136u, 0u);
@@ -21979,6 +22156,8 @@ static int32 lx_statx(void *p_ctx)
     unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 4u);
     arkrtos_vfs_app_meta_t meta;
     unsigned long long ino = 0ull;
+    uint32 rdev_major = 0u;
+    uint32 rdev_minor = 0u;
     int32  rc;
 
     if(ubuf == 0u)
@@ -21990,12 +22169,13 @@ static int32 lx_statx(void *p_ctx)
     {
         return rc;
     }
-    rc = lx_statx_lookup(dirfd, path, flags, &meta, &ino);
+    rc = lx_statx_lookup(dirfd, path, flags, &meta, &ino,
+                         &rdev_major, &rdev_minor);
     if(rc != 0)
     {
         return rc;
     }
-    return lx_statx_emit(ubuf, &meta, ino);
+    return lx_statx_emit(ubuf, &meta, ino, rdev_major, rdev_minor);
 }
 
 /* ============================================================
@@ -37104,6 +37284,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         char path[LX_PATH_MAX];
         arkrtos_vfs_app_meta_t meta;
         unsigned long long ino = 0ull;
+        uint32 rdev_major = 0u;
+        uint32 rdev_minor = 0u;
         int32 rc;
 
         if(bindex != 0u)
@@ -37120,12 +37302,13 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             return rc;
         }
         rc = lx_statx_lookup(fd, path, (uint32)lx_uring_le32(sqe + 28), &meta,
-                             &ino);
+                             &ino, &rdev_major, &rdev_minor);
         if(rc != 0)
         {
             return rc;
         }
-        return lx_statx_emit((unsigned long)off, &meta, ino);
+        return lx_statx_emit((unsigned long)off, &meta, ino,
+                             rdev_major, rdev_minor);
     }
     case LX_URING_OP_FALLOCATE:
     {
@@ -57798,9 +57981,9 @@ void arkrtos_linux_abi_reset(void)
     lx_shm_reset_all();
 #endif
 
-    s_heap_cur = 0u;
-    s_brk_cur = 0u;
-    s_mmap_barrier = 0u;
+    /* T137（S4）：堆 / mmap 游标在 lx_proc_t 里，上面逐槽 lx_proc_zero 已经
+     * 清过；这里不再写全局（也不在此处调 lx_proc_curp，避免 reset 时给当前
+     * 非 Linux 任务惰性占一个进程槽）。 */
 #if (ARKRTOS_USE_DYNLOAD != 1)
     s_img_end = 0ul;
     s_img_end_done = 0u;

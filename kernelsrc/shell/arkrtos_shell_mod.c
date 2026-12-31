@@ -40,6 +40,11 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
     int32 rc;
     uint32 waited = 0u;
     uint32 space = 0u;
+    /* 经过时间一律按内核毫秒时钟取差值，不再用「每轮轮询加 20 ms」
+     * 累加：装载出的程序可能在 shell 再次被调度前就跑完了（实测 busybox
+     * sh 抢占 shell 跑完整段脚本才回来，`waited` 一次都没加、读数 0 ms，
+     * 而墙钟已近 400 s），轮询被调度延误时累计步长同样会少计。 */
+    uint32 t0 = arkrtos_kernel_get_time();
 #if (ARKRTOS_USE_AUDIT_LOG == 1)
     uint32 task_id = 0u;
 #endif
@@ -84,7 +89,7 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
      * 不该跟着一起等（那会让"并发多实例"在 shell 上看起来又不成立）。 */
     while (arkrtos_elf_running_in(space) != 0)
     {
-        if (waited >= SHELL_EXEC_WAIT_MS)
+        if ((uint32)(arkrtos_kernel_get_time() - t0) >= SHELL_EXEC_WAIT_MS)
         {
             ark_shell_printf("[ELF] %s: still running after %u ms, prompt is "
                              "back (see 'task')\r\n",
@@ -92,8 +97,9 @@ static int shell_exec_file(const char *path, int argc, char *argv[],
             return 0;
         }
         arkrtos_task_wait_internal(SHELL_EXEC_POLL_MS);
-        waited += SHELL_EXEC_POLL_MS;
     }
+
+    waited = (uint32)(arkrtos_kernel_get_time() - t0);
 
     /* U-8（2026-11-17）之前这里只说「结束了」：EXIT 子命令没有 code 参数，
      * TCB 里也没有字段接着。现在子 4（EXIT_CODE）可以带码，装载器在任务
@@ -200,6 +206,7 @@ int cmd_wait(int argc, char *argv[])
     uint32 id32 = 0u;
     uint32 limit = 5000u;
     uint32 waited = 0u;
+    uint32 t0;
 
     if ((argc < 2) || (parse_u32(argv[1], &id32) != 0) ||
         (id32 == 0u) || (id32 > (uint32)ARKRTOS_TASK_MAX_NUM))
@@ -226,8 +233,10 @@ int cmd_wait(int argc, char *argv[])
         return 1;
     }
 
+    t0 = arkrtos_kernel_get_time();
     for (;;)
     {
+        waited = (uint32)(arkrtos_kernel_get_time() - t0);
         if (arkrtos_task_table[id32 - 1u].status == ARKRTOS_TASK_INVALID)
         {
             int32 code = 0;
@@ -254,7 +263,6 @@ int cmd_wait(int argc, char *argv[])
         }
 
         arkrtos_task_wait_internal(SHELL_EXEC_POLL_MS);
-        waited += SHELL_EXEC_POLL_MS;
     }
 }
 #endif /* ARKRTOS_USE_EXIT_CODE */

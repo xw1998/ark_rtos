@@ -118,10 +118,10 @@
  *
  * 4 KB 页帧池（U-3）：避开 App 区、内核区与 pmap test 的 0x03000000 测试
  * VA；8 MB 对齐（PS=22 条目要求 2^(22+1) = 8 MB），port 按容量给它补
- * 1~4 条恒等映射（每条覆盖 8 MB，MTLB +11/+14/+17/+18）。T134 起池子
- * 扩到 32 MB（8192 帧，正好是 ARKRTOS_USE_PAGING_FRAMES 的编译期上限）：
- * MMU 平台资源放开后 python3.14 这类多库大程序单进程就超过 16 MB，
- * 按需缺页拿不到帧会连带退出路径二次缺页致内核停机。
+ * 1~8 条恒等映射（每条覆盖 8 MB，MTLB +11/+14/+17/+18/+19/+25/+26/+27）。
+ * T134 起池子扩到 32 MB（8192 帧），T137 再扩到 64 MB（16384 帧，正好是
+ * ARKRTOS_USE_PAGING_FRAMES 的编译期上限）：jq 动态链接跑 1.57 MB JSON
+ * 单进程堆 + 库就超过 32 MB，用完帧池后缺页重填落空 → 内核 refill 停机。
  *
  * 兼容层路径上限（T134）：MMU 平台资源放开，VFS/FS 路径从 64 放到 256，
  * 单段名从 32 放到 64。git commit 写松散对象时全路径 65 字节、文件名
@@ -143,7 +143,7 @@
 #define ARKRTOS_QEMU_APP_UART        0x024021E0u
 #define ARKRTOS_PAGING_APPS_MAX      4u
 #define ARKRTOS_QEMU_FRAME_BASE      0x04000000u
-#define ARKRTOS_QEMU_FRAME_COUNT     8192u
+#define ARKRTOS_QEMU_FRAME_COUNT     16384u
 #define ARKRTOS_VFS_PATH_MAX         256u
 #define ARKRTOS_VFS_NAME_MAX         64u
 #define ARKRTOS_FS_PATH_MAX          256u
