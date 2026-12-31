@@ -61,7 +61,7 @@
 - [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（34 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（108 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（109 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
@@ -97,7 +97,7 @@
 - [kernelsrc/include/arkrtos_svc_abi.h](#kernelsrcincludearkrtos_svc_abih)（4 项）
 - [kernelsrc/include/arkrtos_svc_call.h](#kernelsrcincludearkrtos_svc_callh)（20 项）
 - [kernelsrc/include/arkrtos_swap_rollback.h](#kernelsrcincludearkrtos_swap_rollbackh)（8 项）
-- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（14 项）
+- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（15 项）
 - [kernelsrc/include/arkrtos_tickless.h](#kernelsrcincludearkrtos_ticklessh)（6 项）
 - [kernelsrc/include/arkrtos_trust.h](#kernelsrcincludearkrtos_trusth)（6 项）
 - [kernelsrc/include/arkrtos_ulog.h](#kernelsrcincludearkrtos_ulogh)（5 项）
@@ -7029,6 +7029,18 @@ uint32 arkrtos_port_get_timer_counter(void);
 ARM 为 SysTick->VAL，RISC-V 可为 mtime 低 32 位，
 LoongArch 可为恒定频率定时器计数，由 port 层映射。
 
+### `uint32 arkrtos_port_get_time_ms(void);`
+
+```c
+uint32 arkrtos_port_get_time_ms(void);
+```
+
+**获取自端口初始化以来的毫秒数（LA64：64 位 rdtime 换算）**
+**返回**：毫秒数，从 arkrtos_port_irq_init() 抓取的 epoch 起算；基准未抓前返回 0
+仅在 ARKRTOS_USE_RDTIME_MS == 1 时声明与实现。读自由运行的
+64 位 rdtime.d，不依赖节拍或中断，因此陷入与关中断期间照常前进；
+返回 uint32，约 49.7 天回绕（与旧 tick 毫秒钟契约一致）。
+
 ### `uint32 arkrtos_port_get_cycle_clock(void);`
 
 ```c
@@ -12914,6 +12926,22 @@ arkrtos_ready_add），但收在一处、自带保存-恢复临界区。
 "复活"（收尸清掉等待登记之后仍可能有迟到的唤醒）。
 当前唯一使用者是 Linux ABI 兼容层（子进程退出唤醒等它的父进程、
 跨任务信号唤醒目标进程）；默认档没有调用点，符号也不产生。
+
+### `void arkrtos_task_exec_watch_arm(uint8 target_prio, uint32 timeout_ms)`
+
+```c
+void arkrtos_task_exec_watch_arm(uint8 target_prio, uint32 timeout_ms);
+```
+
+**Shell exec 30 s 窗口看门狗：arm / bind / disarm（T139）**
+- `target_prio`：后台 ELF 任务的优先级（到点把 shell 有效优先级临时提到 target_prio - 1）
+- `timeout_ms`：从 arm 起算的毫秒上限（到点判定在节拍中断里完成，不依赖 shell 任务被调度）
+arm 记下当前任务（shell）与截止时刻；bind 在装载器返回、读到
+info.task 后补上目标任务号；disarm 撤销并恢复 shell 的有效优先级。
+到点由节拍体里的 arkrtos_exec_watch_tick() 把 shell 有效优先级临时
+提到 target_prio - 1（只改 priority、不动 base_priority）并在 shell
+处于 WAIT 时按 ARKRTOS_WAKE_HANDOFF 唤醒；目标变 INVALID 后自动恢复。
+单槽：重叠 arm 会先恢复旧提升。只在 ARKRTOS_USE_ELF == 1 下编译。
 
 ### `void arkrtos_task_release_resources(int32 task_id);`
 
