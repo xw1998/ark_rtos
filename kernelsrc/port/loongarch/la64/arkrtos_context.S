@@ -329,13 +329,21 @@
 .endm
 #endif
 
+#define LA_FRAME_HALF_BYTES     (LA_FRAME_BYTES / 2)
+
 /* T107：LASX 帧长 2080 超过 addi.d 的 12 位有符号立即数范围（-2048..2047），
- * 开帧/撤帧/由帧算原 sp 都拆成两步（2047 + 余数；立即数上限 2047，写 2048 会溢出）；只用目标寄存器，不借
- * 任何临时寄存器，入口处活寄存器原样保留。LSX 及以下档走原来的单条指令。 */
+ * 开帧/撤帧/由帧算原 sp 都拆成两步（立即数上限 2047，写 2048 会溢出）；只用目标寄存器，不借
+ * 任何临时寄存器，入口处活寄存器原样保留。LSX 及以下档走原来的单条指令。
+ * T140：旧的拆法是 2047 加余数，第一步之后 $sp 变成奇数；切换入口
+ * （CRMD.IE=1）可能正好在两条 addi.d 之间被 tick 抢占，eentry 就会在奇数
+ * 帧基址上开 LASX 帧（2080），对齐闸门判 bogus 后帧错配、ERA 读到 0 停机。
+ * 改为两个等长的偶数步 LA_FRAME_BYTES / 2（2080 档为 1040 = 65 × 16，仍
+ * 16 字节对齐；每步都在立即数范围内），指令条数与帧布局不变，中间态
+ * $sp 始终 16 字节对齐。 */
 .macro LA_FRAME_OPEN
 .if (LA_FRAME_BYTES > 2047)
-    addi.d  $sp, $sp, -2047
-    addi.d  $sp, $sp, -(LA_FRAME_BYTES - 2047)
+    addi.d  $sp, $sp, -LA_FRAME_HALF_BYTES
+    addi.d  $sp, $sp, -LA_FRAME_HALF_BYTES
 .else
     addi.d  $sp, $sp, -LA_FRAME_BYTES
 .endif
@@ -343,8 +351,8 @@
 
 .macro LA_FRAME_CLOSE
 .if (LA_FRAME_BYTES > 2047)
-    addi.d  $sp, $sp, 2047
-    addi.d  $sp, $sp, (LA_FRAME_BYTES - 2047)
+    addi.d  $sp, $sp, LA_FRAME_HALF_BYTES
+    addi.d  $sp, $sp, LA_FRAME_HALF_BYTES
 .else
     addi.d  $sp, $sp, LA_FRAME_BYTES
 .endif
@@ -352,8 +360,8 @@
 
 .macro LA_FRAME_OFF dst, src
 .if (LA_FRAME_BYTES > 2047)
-    addi.d  \dst, \src, 2047
-    addi.d  \dst, \dst, (LA_FRAME_BYTES - 2047)
+    addi.d  \dst, \src, LA_FRAME_HALF_BYTES
+    addi.d  \dst, \dst, LA_FRAME_HALF_BYTES
 .else
     addi.d  \dst, \src, LA_FRAME_BYTES
 .endif
