@@ -87375,6 +87375,799 @@ static void t_t141(t_ctx *c)
     g_write_rc = 0;
 }
 
+static void t_t142(t_ctx *c)
+{
+    uint8 rbuf[8];
+
+    /* ============ 1. FIFO 基本 open/读写/close/stat/statx（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x5151ull;
+    g_stat_size = 77u;
+    g_stat_nlink = 2u;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 FIFO 读端 NONBLOCK 拿 fd 3");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 4, "T142 FIFO 写端 NONBLOCK 拿 fd 4");
+    u_put_str(T_DATA_OFF, "abc");
+    call(c, T_NR_WRITE, 4UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T142 FIFO 写 3 字节");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 3, "T142 FIFO 读 3 字节");
+    u_get(T_DATA_OFF, rbuf, 3u);
+    ck(rbuf[0] == 'a' && rbuf[1] == 'b' && rbuf[2] == 'c', "T142 FIFO 读到 abc");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T142 FIFO 空读 EAGAIN");
+    call(c, T_NR_FSTAT, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO fstat 成功");
+    ck_u((unsigned long)t_st_mode(T_STAT_OFF),
+         (unsigned long)(T_ST_IFIFO | T_ST_0644), "T142 FIFO fstat mode 为 S_IFIFO|0644");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 0UL, "T142 FIFO fstat size 归零");
+    ck_u((unsigned long)t_st_nlink(T_STAT_OFF), 2UL, "T142 FIFO fstat nlink 2");
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF), 0x5151UL, "T142 FIFO fstat ino 0x5151");
+    u_put_str(T_PATH_OFF, "");
+    call5(c, T_NR_STATX, 3UL, u_ptr(T_PATH_OFF), (unsigned long)T_AT_EMPTY_PATH,
+          0UL, u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "T142 FIFO statx 空路径 AT_EMPTY_PATH 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 0u), 0x75FUL, "T142 FIFO statx mask 含 NLINK");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u), 2UL, "T142 FIFO statx nlink 2");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFIFO | T_ST_0644), "T142 FIFO statx mode");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0x5151UL, "T142 FIFO statx ino");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 0UL, "T142 FIFO statx size 归零");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 0UL, "T142 FIFO statx blocks 归零");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO 写端 close");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO 写端关闭后读端 EOF");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO 读端 close");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 FIFO 重开读端拿 fd 3");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO 重开读端 close");
+
+    /* ============ 2. O_RDWR 读写同一 fd（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x5252ull;
+    g_stat_size = 77u;
+    g_stat_nlink = 2u;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDWR | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 FIFO O_RDWR|O_NONBLOCK 拿 fd 3");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T142 FIFO O_RDWR 空读 EAGAIN");
+    u_put_str(T_DATA_OFF, "xy");
+    call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T142 FIFO O_RDWR 写 2 字节");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T142 FIFO O_RDWR 读 2 字节");
+    u_get(T_DATA_OFF, rbuf, 2u);
+    ck(rbuf[0] == 'x' && rbuf[1] == 'y', "T142 FIFO O_RDWR 读回 xy");
+    u_put_str(T_DATA_OFF, "xyz");
+    call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T142 FIFO O_RDWR 写 3 字节");
+    call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIONREAD, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "T142 FIFO ioctl FIONREAD 成功");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 3UL, "T142 FIFO FIONREAD 报 3 字节");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T142 FIFO O_RDWR 读走 3 字节");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO O_RDWR close");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T142 FIFO O_RDWR 阻塞档直接拿 fd 3（不等）");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO O_RDWR 阻塞档 close");
+
+    /* ============ 3. 错误路径（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x5353ull;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_RDWR | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_EINVAL, "T142 FIFO accm=3 回 EINVAL");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_CREAT | 0x80u | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_EEXIST, "T142 FIFO O_CREAT|O_EXCL 回 EEXIST");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_DIRECTORY), 0UL);
+    ck_ret(c, -T_ENOTDIR, "T142 FIFO O_DIRECTORY 回 ENOTDIR");
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_ENOENT, "T142 FIFO 节点不存在回 ENOENT");
+    g_stat_rc = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_ENXIO, "T142 FIFO 写端无读者回 ENXIO");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 FIFO ENXIO 后计数已撤销（读端拿 fd 3）");
+    g_write_calls = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_TRUNC | T_O_CREAT | T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 4, "T142 FIFO O_TRUNC 写端拿 fd 4（有读者）");
+    ck_u((unsigned long)g_write_calls, 0UL, "T142 FIFO open 不写节点内容");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO 写端 close");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO 读端 close");
+
+    /* ============ 4. 两个 inode 的 FIFO 互不干扰（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6001ull;
+    u_put_str(T_PATH_OFF, "/f1");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 FIFO /f1 读端 fd 3");
+    g_stat_ino = 0x6002ull;
+    u_put_str(T_PATH_OFF, "/f2");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 4, "T142 FIFO /f2 读端 fd 4");
+    u_put_str(T_PATH_OFF, "/f2");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 5, "T142 FIFO /f2 写端 fd 5");
+    u_put_str(T_DATA_OFF, "z");
+    call(c, T_NR_WRITE, 5UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 FIFO /f2 写 z");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO /f1 无写者读回 EOF（不是拿到 /f2 数据）");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 4UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 1, "T142 FIFO /f2 读 1 字节");
+    u_get(T_DATA_OFF, rbuf, 1u);
+    ck(rbuf[0] == 'z', "T142 FIFO /f2 读到 z");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO /f1 读端 close");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO /f2 读端 close");
+    call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO /f2 写端 close");
+
+    /* ============ 5. openat2 进入 FIFO 分支（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6100ull;
+    u_put_str(T_PATH_OFF, "/f");
+    u_put64(T_DATA_OFF + 0u, (unsigned long long)(T_O_RDWR | T_O_NONBLOCK));
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put64(T_DATA_OFF + 16u, 0ull);
+    call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, 3, "T142 FIFO openat2 拿 fd 3");
+    u_put_str(T_DATA_OFF, "q");
+    call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 FIFO openat2 fd 写 q");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 FIFO openat2 fd 读 q");
+    u_get(T_DATA_OFF, rbuf, 1u);
+    ck(rbuf[0] == 'q', "T142 FIFO openat2 读到 q");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO openat2 fd close");
+
+    /* ============ 6. fcntl 管道语义（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6200ull;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDWR | T_O_NONBLOCK | T_O_CLOEXEC), 0UL);
+    ck_ret(c, 3, "T142 FIFO fcntl 目标 fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFD, 0UL);
+    ck_ret(c, 1, "T142 FIFO F_GETFD 报 FD_CLOEXEC");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDWR | T_O_NONBLOCK), "T142 FIFO F_GETFL 报 O_RDWR|O_NONBLOCK");
+    (void)fcntl_call(c, 3UL, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, 256, "T142 FIFO F_GETPIPE_SZ 报 256");
+    (void)fcntl_call(c, 3UL, T_F_SETPIPE_SZ, 256UL);
+    ck_ret(c, 256, "T142 FIFO F_SETPIPE_SZ 256 回 256");
+    (void)fcntl_call(c, 3UL, T_F_SETPIPE_SZ, 512UL);
+    ck_ret(c, -T_EPERM, "T142 FIFO F_SETPIPE_SZ 512 回 EPERM");
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 64u;
+    u_put_str(T_PATH_OFF, "/r");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 4, "T142 普通文件 fd 4");
+    (void)fcntl_call(c, 4UL, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T142 普通文件 F_GETPIPE_SZ 回 EBADF");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 普通文件 close");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 FIFO close");
+
+    /* ============ 7. dup/dup3 共享打开计数（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6300ull;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 dup 读端 fd 3");
+    call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T142 dup 读端拿 fd 4");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 dup 后 close 原 fd 3");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 dup 后写端 open 拿 fd 3（读者计数仍为 1）");
+    u_put_str(T_DATA_OFF, "d");
+    call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 dup 后写 d");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 4UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 dup 副本读 d");
+    u_get(T_DATA_OFF, rbuf, 1u);
+    ck(rbuf[0] == 'd', "T142 dup 副本读到 d");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 dup 副本 close");
+    ck(sig_install_act(c, 13u, 1UL, 0UL, 0UL) == 0, "T142 dup 忽略 SIGPIPE");
+    u_put_str(T_DATA_OFF, "e");
+    call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T142 读者全关后写回 EPIPE");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 写端 close");
+
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6301ull;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 7b 读端 fd 3");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 4, "T142 7b 写端 fd 4");
+    call(c, T_NR_DUP, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T142 7b dup 写端拿 fd 5");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7b close 原写端 fd 4");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T142 7b 写者计数仍为 1（读回 EAGAIN）");
+    call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7b close 写端副本 fd 5");
+    call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 0, "T142 7b 写者全关后读回 EOF");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7b 读端 close");
+
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6302ull;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDWR | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 7c O_RDWR fd 3");
+    call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T142 7c dup O_RDWR 拿 fd 4");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7c close 原 fd 3");
+    u_put_str(T_DATA_OFF, "w");
+    call(c, T_NR_WRITE, 4UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 7c 副本写 w");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 4UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 7c 副本读 w");
+    u_get(T_DATA_OFF, rbuf, 1u);
+    ck(rbuf[0] == 'w', "T142 7c 副本读到 w");
+    call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7c 副本 close");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_ENXIO, "T142 7c 副本 close 后无读者回 ENXIO");
+
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6303ull;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 7d 读端 fd 3");
+    call(c, T_NR_DUP3, 3UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 10, "T142 7d dup3 到 fd 10");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7d close 原 fd 3");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 7d 写端 open 拿 fd 3");
+    u_put_str(T_DATA_OFF, "e");
+    call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 7d 写 e");
+    memset(rbuf, 0, sizeof(rbuf));
+    call(c, T_NR_READ, 10UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T142 7d fd 10 读 e");
+    u_get(T_DATA_OFF, rbuf, 1u);
+    ck(rbuf[0] == 'e', "T142 7d fd 10 读到 e");
+    call(c, T_NR_CLOSE, 10UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7d close fd 10");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 7d close fd 3");
+
+    /* ============ 8. 无任务身份：阻塞 open 不假装睡过（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 0;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6400ull;
+    u_put_str(T_PATH_OFF, "/f");
+    g_block_calls = 0;
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, -T_EAGAIN, "T142 无任务身份阻塞读端回 EAGAIN");
+    ck(g_block_calls == 0, "T142 无任务身份不调用 block");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_ENXIO, "T142 无任务身份写端无读者回 ENXIO");
+    arkrtos_current_task_id = 7;
+
+    /* ============ 9. 阻塞 open 遇未决信号回 EINTR（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6500ull;
+    u_put_str(T_PATH_OFF, "/f");
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0, "T142 EINTR 装 SIGUSR1 处理函数");
+    call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 kill 自己 SIGUSR1");
+    g_block_calls = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, -T_EINTR, "T142 阻塞读端遇未决信号回 EINTR");
+    ck(g_block_calls == 0, "T142 EINTR 时不调用 block");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_ENXIO, "T142 EINTR 后计数已撤销（写端无读者回 ENXIO）");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T142 收尾忽略 SIGUSR1");
+    call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 信号收尾后读端 NONBLOCK 拿 fd 3");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 读端 close");
+
+    /* ============ 10. 阻塞 open：可重放档完整流程 / 其余档 ENOSYS ============ */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    {
+        uint32 rfd;
+        uint32 wfd;
+
+        /* 10a 阻塞读端等写端 */
+        fresh(c);
+        t141_reset();
+        arkrtos_current_task_id = 7;
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6600ull;
+        u_put_str(T_PATH_OFF, "/f");
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_wake_calls = 0;
+        g_wake_last = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_RDONLY, 0UL);
+        ck(c->ret_written == 0, "T142 阻塞读端 open 挂起");
+        ck(g_block_calls == 1, "T142 阻塞读端 open block 一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T142 阻塞读端 open block 时间片 100ms");
+        ck(g_wake_calls == 0, "T142 阻塞读端 open 未被唤醒");
+
+        arkrtos_current_task_id = 5;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 对侧写端 open 拿 fd 3");
+        wfd = 3u;
+        ck(g_wake_calls == 1, "T142 写端 open 唤醒等待的读端");
+        ck_u((unsigned long)g_wake_last, 7UL, "T142 被唤醒的是任务 7");
+
+        arkrtos_current_task_id = 7;
+        u_put_str(T_PATH_OFF, "/f");
+        g_block_calls = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_RDONLY, 0UL);
+        ck_ret(c, 4, "T142 读端重放拿 fd 4");
+        rfd = 4u;
+        ck(g_block_calls == 0, "T142 读端重放不再挂起");
+
+        arkrtos_current_task_id = 5;
+        u_put_str(T_DATA_OFF, "hi");
+        call(c, T_NR_WRITE, (unsigned long)wfd, u_ptr(T_DATA_OFF), 2UL, 0UL);
+        ck_ret(c, 2, "T142 写端写 hi");
+
+        arkrtos_current_task_id = 7;
+        memset(rbuf, 0, sizeof(rbuf));
+        call(c, T_NR_READ, (unsigned long)rfd, u_ptr(T_DATA_OFF), 2UL, 0UL);
+        ck_ret(c, 2, "T142 读端读 hi");
+        u_get(T_DATA_OFF, rbuf, 2u);
+        ck(rbuf[0] == 'h' && rbuf[1] == 'i', "T142 读端读到 hi 内容");
+
+        arkrtos_current_task_id = 5;
+        call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 写端 close");
+
+        arkrtos_current_task_id = 7;
+        call(c, T_NR_READ, (unsigned long)rfd, u_ptr(T_DATA_OFF), 2UL, 0UL);
+        ck_ret(c, 0, "T142 写端关闭后读端 EOF");
+        call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 读端 close");
+
+        /* 10b 阻塞写端等读端 */
+        fresh(c);
+        t141_reset();
+        arkrtos_current_task_id = 7;
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6601ull;
+        u_put_str(T_PATH_OFF, "/f");
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_wake_calls = 0;
+        g_wake_last = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_WRONLY, 0UL);
+        ck(c->ret_written == 0, "T142 阻塞写端 open 挂起");
+        ck(g_block_calls == 1, "T142 阻塞写端 open block 一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T142 阻塞写端 open block 时间片 100ms");
+        ck(g_wake_calls == 0, "T142 阻塞写端 open 未被唤醒");
+
+        arkrtos_current_task_id = 5;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 对侧读端 open 拿 fd 3");
+        rfd = 3u;
+        ck(g_wake_calls == 1, "T142 读端 open 唤醒等待的写端");
+        ck_u((unsigned long)g_wake_last, 7UL, "T142 被唤醒的是任务 7");
+
+        arkrtos_current_task_id = 7;
+        u_put_str(T_PATH_OFF, "/f");
+        g_block_calls = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_WRONLY, 0UL);
+        ck_ret(c, 4, "T142 写端重放拿 fd 4");
+        wfd = 4u;
+        ck(g_block_calls == 0, "T142 写端重放不再挂起");
+
+        u_put_str(T_DATA_OFF, "k");
+        call(c, T_NR_WRITE, (unsigned long)wfd, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, 1, "T142 写端写 k");
+
+        arkrtos_current_task_id = 5;
+        memset(rbuf, 0, sizeof(rbuf));
+        call(c, T_NR_READ, (unsigned long)rfd, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, 1, "T142 读端读 k");
+        u_get(T_DATA_OFF, rbuf, 1u);
+        ck(rbuf[0] == 'k', "T142 读端读到 k 内容");
+
+        arkrtos_current_task_id = 7;
+        call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 写端 close");
+
+        arkrtos_current_task_id = 5;
+        call(c, T_NR_READ, (unsigned long)rfd, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, 0, "T142 写端关闭后读端 EOF");
+        call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 读端 close");
+
+        /* 10c 重放复查：重放那一轮对侧已关，仍要重新挂起 */
+        fresh(c);
+        t141_reset();
+        arkrtos_current_task_id = 7;
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6602ull;
+        u_put_str(T_PATH_OFF, "/f");
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_RDONLY, 0UL);
+        ck(c->ret_written == 0, "T142 10c 首次阻塞挂起");
+        ck(g_block_calls == 1, "T142 10c 首次阻塞 block 一次");
+
+        arkrtos_current_task_id = 5;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 10c 写端 open 拿 fd 3");
+        wfd = 3u;
+        call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 10c 写端 close");
+
+        arkrtos_current_task_id = 7;
+        u_put_str(T_PATH_OFF, "/f");
+        g_block_calls = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_RDONLY, 0UL);
+        ck(c->ret_written == 0, "T142 10c 重放时写端已关仍挂起");
+        ck(g_block_calls == 1, "T142 10c 重放再次 block 一次");
+
+        arkrtos_current_task_id = 5;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 10c 写端再次 open 拿 fd 3");
+        wfd = 3u;
+
+        arkrtos_current_task_id = 7;
+        u_put_str(T_PATH_OFF, "/f");
+        g_block_calls = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_RDONLY, 0UL);
+        ck_ret(c, 4, "T142 10c 写端在时重放拿 fd 4");
+        rfd = 4u;
+        ck(g_block_calls == 0, "T142 10c 重放不再挂起");
+        call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 10c 读端 close");
+
+        arkrtos_current_task_id = 5;
+        call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 10c 写端 close");
+
+        /* 10d 任务退出撤销等待中的 open 计数 */
+        fresh(c);
+        t141_reset();
+        arkrtos_current_task_id = 7;
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6603ull;
+        u_put_str(T_PATH_OFF, "/f");
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)T_O_RDONLY, 0UL);
+        ck(c->ret_written == 0, "T142 10d 阻塞读端挂起");
+        ck(g_block_calls == 1, "T142 10d 阻塞读端 block 一次");
+
+        arkrtos_linux_abi_on_task_exit(7);
+
+        arkrtos_current_task_id = 5;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, -T_ENXIO, "T142 10d 任务退出撤销计数后写端 ENXIO");
+
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+    }
+#else
+    /* 其余档：缺省 arkrtos_port_svc_restart 恒回 -1，阻塞 open 如实 -ENOSYS */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+    g_stat_ino = 0x6700ull;
+    u_put_str(T_PATH_OFF, "/f");
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, -T_ENOSYS, "T142 无重放端口阻塞读端 open 回 ENOSYS");
+    ck(g_block_calls == 0, "T142 无重放端口不挂起");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, -T_ENXIO, "T142 无重放端口 ENOSYS 后计数已撤销");
+    g_block_calls = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)T_O_WRONLY, 0UL);
+    ck_ret(c, -T_ENOSYS, "T142 无重放端口阻塞写端 open 回 ENOSYS");
+    ck(g_block_calls == 0, "T142 无重放端口写端不挂起");
+    u_put_str(T_PATH_OFF, "/f");
+    call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+         (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+    ck_ret(c, 3, "T142 无重放端口读端 NONBLOCK 正常拿 fd 3");
+    call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T142 无重放端口 close fd 3");
+    g_restart_rc = -1;
+#endif
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        uint32 rfd;
+        uint32 wfd;
+
+        /* ============ 11. FIFO 的 poll/ppoll 就绪与 HUP/ERR（SELECT 档） ============ */
+        fresh(c);
+        t141_reset();
+        arkrtos_current_task_id = 7;
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6800ull;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 poll 读端 fd 3");
+        rfd = 3u;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 4, "T142 poll 写端 fd 4");
+        wfd = 4u;
+
+        u_put32(T75_POLL + 0u, rfd);
+        u_put32(T75_POLL + 4u, (uint32)T_POLLIN);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL, 0UL);
+        ck_ret(c, 0, "T142 poll 空 FIFO 读端未就绪回 0");
+
+        u_put32(T75_POLL + 0u, wfd);
+        u_put32(T75_POLL + 4u, (uint32)T_POLLOUT);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL, 0UL);
+        ck_ret(c, 1, "T142 poll 空 FIFO 写端就绪回 1");
+        ck((u_get32(T75_POLL + 4u) >> 16) == (uint32)T_POLLOUT,
+           "T142 poll 写端 revents=POLLOUT");
+
+        u_put_str(T_DATA_OFF, "ab");
+        call(c, T_NR_WRITE, (unsigned long)wfd, u_ptr(T_DATA_OFF), 2UL, 0UL);
+        ck_ret(c, 2, "T142 poll 写端写 ab");
+
+        u_put32(T75_POLL + 0u, rfd);
+        u_put32(T75_POLL + 4u, (uint32)T_POLLIN);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL, 0UL);
+        ck_ret(c, 1, "T142 poll 有数据读端就绪回 1");
+        ck((u_get32(T75_POLL + 4u) >> 16) == (uint32)T_POLLIN,
+           "T142 poll 读端 revents=POLLIN");
+
+        call(c, T_NR_READ, (unsigned long)rfd, u_ptr(T_DATA_OFF), 2UL, 0UL);
+        ck_ret(c, 2, "T142 poll 读走 ab");
+        call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 poll 写端 close");
+
+        u_put32(T75_POLL + 0u, rfd);
+        u_put32(T75_POLL + 4u, (uint32)T_POLLIN);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL, 0UL);
+        ck_ret(c, 1, "T142 poll 写端全关后读端回 1");
+        ck((u_get32(T75_POLL + 4u) >> 16) == (uint32)T_POLLHUP,
+           "T142 poll 读端 revents=POLLHUP");
+        call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 poll 读端 close");
+
+        fresh(c);
+        t141_reset();
+        arkrtos_current_task_id = 7;
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6800ull;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 poll 重开读端 fd 3");
+        rfd = 3u;
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 4, "T142 poll 重开写端 fd 4");
+        wfd = 4u;
+        call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 poll 重开读端 close");
+
+        u_put32(T75_POLL + 0u, wfd);
+        u_put32(T75_POLL + 4u, (uint32)T_POLLOUT);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL, 0UL);
+        ck_ret(c, 1, "T142 poll 读者全关写端回 1");
+        ck((u_get32(T75_POLL + 4u) >> 16) == (uint32)(T_POLLOUT | T_POLLERR),
+           "T142 poll 写端 revents=POLLOUT|POLLERR");
+        call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 poll 重开写端 close");
+    }
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        /* ============ 12. fork 继承 FIFO fd（FORK 档） ============ */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_elf_fork_calls = 0;
+        g_elf_fork_rc = ARKRTOS_ELF_OK;
+        g_elf_fork_child = 2;
+        arkrtos_task_table[1].generation = 0u;
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+        t13_bind(c, 7);
+        arkrtos_current_task_id = 7;
+        t141_reset();
+        g_stat_mode = (uint32)(T_ST_IFIFO | T_ST_0644);
+        g_stat_ino = 0x6900ull;
+        g_stat_size = 77u;
+        g_stat_nlink = 2u;
+        u_put_str(T_PATH_OFF, "/f");
+
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_RDONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 3, "T142 fork 父读端 fd 3");
+        u_put_str(T_PATH_OFF, "/f");
+        call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+             (unsigned long)(T_O_WRONLY | T_O_NONBLOCK), 0UL);
+        ck_ret(c, 4, "T142 fork 父写端 fd 4");
+        ck(sig_install_act(c, 13u, 1UL, 0UL, 0UL) == 0, "T142 fork 忽略 SIGPIPE");
+
+        (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T142 fork 回子任务 2");
+
+        call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 fork 父 close 读端 fd 3");
+        u_put_str(T_DATA_OFF, "Q");
+        call(c, T_NR_WRITE, 4UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, 1, "T142 fork 父写 Q");
+
+        arkrtos_current_task_id = 2;
+        memset(rbuf, 0, sizeof(rbuf));
+        call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, 1, "T142 fork 子读 Q");
+        u_get(T_DATA_OFF, rbuf, 1u);
+        ck(rbuf[0] == 'Q', "T142 fork 子读到 Q");
+
+        arkrtos_current_task_id = 7;
+        arkrtos_linux_abi_on_task_exit(2);
+        u_put_str(T_DATA_OFF, "R");
+        call(c, T_NR_WRITE, 4UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, -T_EPIPE, "T142 fork 子退出后父写回 EPIPE");
+        call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T142 fork 父 close 写端 fd 4");
+    }
+    fresh(c);
+    arkrtos_current_task_id = 7;
+#endif
+
+    /* ============ 13. 收尾 ============ */
+    t141_reset();
+    stub_sock_clear();
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    g_write_rc = 0;
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+}
+
 int main(void)
 {
     t_ctx c;
@@ -87575,6 +88368,7 @@ int main(void)
 #endif
     t_siginfo(&c);
     t_t141(&c);
+    t_t142(&c);
     t_cov_edges(&c);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     t_filemap(&c);
