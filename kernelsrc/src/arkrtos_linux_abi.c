@@ -1482,6 +1482,12 @@ static uint8 lx_is_pipe_any(uint8 kind)
 #define LX_INO_WATCH_MAX            (4u)
 #define LX_MEMFD_MAX                (2u)
 #define LX_MEMFD_BYTES              (4096u)
+/* T143：/dev/shm 命名共享内存对象（shm_open 族）。匿名 memfd 仍只占前
+ * LX_MEMFD_MAX 格（保住「第三个 memfd -ENFILE」口径），高段 8 格给命名对象；
+ * 两类共用 lx_memfd_t 对象体与同一 4096 字节容量上限。 */
+#define LX_SHM_MAX                  (8u)
+#define LX_MEMFD_TOTAL              (LX_MEMFD_MAX + LX_SHM_MAX)
+#define LX_SHM_NAME_MAX             (64u)
 /* T26：memfd_secret 对象池与容量上限（同 memfd 一条取舍：宁可 -ENFILE，不铺大 .bss） */
 #define LX_SECMEM_MAX               (2u)
 #define LX_SECMEM_BYTES             (4096u)
@@ -3201,6 +3207,15 @@ typedef struct
     uint8  used;
     uint8  refs;
     uint8  maprefs; /* T82：共享映射引用数（fd 全关后对象仍活到 munmap/槽重置） */
+    uint8  named;   /* T143：1 = /dev/shm 命名对象（shm_open 打开），0 = 匿名 memfd */
+    uint8  unlinked;/* T143：命名对象名字已失效（unlink / 被 rename 覆盖），引用归零后回收 */
+    uint16 nlink;   /* T143：命名对象链接数（创建 1；unlink 0） */
+    uint32 mode;    /* T143：命名对象权限位（S_IFMT 由 stat 侧拼）；匿名 memfd 记 fchmod */
+    uint32 uid;
+    uint32 gid;
+    uint32 mtime;   /* T143：命名对象 mtime（秒；墙钟口径同 T123） */
+    uint32 ino;     /* T143：命名对象 inode（创建时按路径哈希，改名不变） */
+    char   name[LX_SHM_NAME_MAX]; /* T143：命名对象名字（不含 /dev/shm/ 前缀） */
     uint32 size;
     uint32 seals;   /* T35：F_SEAL_* 位图；无 ALLOW_SEALING 时初始 F_SEAL_SEAL */
     uint8  buf[LX_MEMFD_BYTES];
@@ -3239,7 +3254,37 @@ typedef struct
     uint8  val[LX_XATTR_VAL_MAX];
 } lx_xattr_t;
 
-static lx_memfd_t s_memfd[LX_MEMFD_MAX];
+static lx_memfd_t s_memfd[LX_MEMFD_TOTAL];
+
+static void lx_memfd_zero(uint32 oi)
+{
+    uint8 *pz = (uint8 *)&s_memfd[oi];
+    uint32 z;
+
+    for(z = 0u; z < (uint32)sizeof(lx_memfd_t); z++)
+    {
+        pz[z] = 0u;
+    }
+}
+
+/* T143：对象回收统一入口。命名对象只要名字还在（named && !unlinked）就
+ * 不回收——fd 全关、映射全撤后对象仍留在 /dev/shm 目录里，直到 unlink。 */
+static void lx_memfd_reap(uint32 oi)
+{
+    if((oi >= (uint32)LX_MEMFD_TOTAL) || (s_memfd[oi].used == 0u))
+    {
+        return;
+    }
+    if((s_memfd[oi].refs != 0u) || (s_memfd[oi].maprefs != 0u))
+    {
+        return;
+    }
+    if((s_memfd[oi].named != 0u) && (s_memfd[oi].unlinked == 0u))
+    {
+        return;
+    }
+    lx_memfd_zero(oi);
+}
 /* T28：perf_event 对象。软件事件：value 由单调时钟真实兑现（ns）；disabled 期间
  * 冻结、enabled 期间随墙钟增长；anchor_ns 是本段起点，accum_ns 是历次 enabled 段
  * 的累计。read_format 只支持 TOTAL_TIME_ENABLED/RUNNING 两位。 */
@@ -3975,7 +4020,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
 #endif
     case LX_FD_FANOTIFY: if((idx < LX_FAN_MAX) && (s_fan[idx].used != 0u)) { s_fan[idx].refs++; } return;
     case LX_FD_USERFAULTFD: if((idx < LX_UFFD_MAX) && (s_uffd[idx].used != 0u)) { s_uffd[idx].refs++; } return;
-    case LX_FD_MEMFD: if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u)) { s_memfd[idx].refs++; } return;
+    case LX_FD_MEMFD: if((idx < LX_MEMFD_TOTAL) && (s_memfd[idx].used != 0u)) { s_memfd[idx].refs++; } return;
     case LX_FD_PIDFD: if((idx < LX_PIDFD_MAX) && (s_pidfd[idx].used != 0u)) { s_pidfd[idx].refs++; } return;
     case LX_FD_MQ: if((idx < LX_MQ_MAX) && (s_mq[idx].used != 0u)) { s_mq[idx].refs++; } return;
     case LX_FD_URING: if((idx < LX_URING_MAX) && (s_uring[idx].used != 0u)) { s_uring[idx].refs++; } return;
@@ -4070,15 +4115,11 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
         }
         return;
     case LX_FD_MEMFD:
-        if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u) && (s_memfd[idx].refs > 0u))
+        if((idx < LX_MEMFD_TOTAL) && (s_memfd[idx].used != 0u) && (s_memfd[idx].refs > 0u))
         {
             s_memfd[idx].refs--;
-            /* T82：还有共享映射（maprefs>0）时对象不回收。 */
-            if((s_memfd[idx].refs == 0u) && (s_memfd[idx].maprefs == 0u))
-            {
-                s_memfd[idx].used = 0u;
-                s_memfd[idx].size = 0u;
-            }
+            /* T82/T143：还有共享映射或命名对象名字仍在时对象不回收。 */
+            lx_memfd_reap(idx);
         }
         return;
     case LX_FD_PIDFD:
@@ -4364,19 +4405,22 @@ static uint8 lx_memfd_has_shared_map(uint8 midx)
 
 static void lx_memfd_map_unref(uint8 midx)
 {
+    if(midx >= (uint8)LX_MEMFD_TOTAL)
+    {
+        return;
+    }
     if(s_memfd[midx].maprefs > 0u)
     {
         s_memfd[midx].maprefs--;
     }
-    if((s_memfd[midx].refs == 0u) && (s_memfd[midx].maprefs == 0u))
-    {
-        s_memfd[midx].used = 0u;
-        s_memfd[midx].size = 0u;
-    }
+    lx_memfd_reap(midx);
 }
 #endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
 
 /* ------------------------------------------------------------ memfd 本体 */
+/* T143：命名共享内存对象写路径更新时间戳（实现块在 stat 一族之后）。 */
+static void lx_shm_touch(uint8 oi);
+
 static uint32 lx_memfd_size(int32 idx)
 {
     uint8 oi = s_fd[idx].pipe;
@@ -4390,6 +4434,13 @@ static int32 lx_memfd_read_at(int32 idx, unsigned long ua, uint32 want,
     uint8  oi = s_fd[idx].pipe;
     uint32 done = 0u;
 
+    /* T143：命名对象（/dev/shm）按打开模式判读写（Linux vfs_read 口径：写端
+     * 读回 -EBADF）；匿名 memfd 保持原口径（fd 一律 O_RDWR 安装）。 */
+    if((s_memfd[oi].named != 0u) &&
+       ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_WRONLY))
+    {
+        return -LX_EBADF;
+    }
     if(want == 0u)
     {
         return 0;
@@ -4465,6 +4516,12 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
     uint32 n;
     int32  rc;
 
+    /* T143：命名对象只读端写回 -EBADF（Linux vfs_write 口径）。 */
+    if((s_memfd[oi].named != 0u) &&
+       ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY))
+    {
+        return -LX_EBADF;
+    }
     if(want == 0u)
     {
         return 0;
@@ -4510,6 +4567,7 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
         return rc;
     }
 #endif
+    lx_shm_touch(oi);
     if(advance != 0u)
     {
         lx_ofd_f(&s_fd[idx])->off = pos + n;
@@ -11484,6 +11542,12 @@ static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
     uint8  oi;
     uint32 add;
 
+    /* T143：命名共享内存对象（/dev/shm）不是 memfd，封印语义不适用。 */
+    if((idx >= 0) && (s_fd[idx].kind == LX_FD_MEMFD) &&
+       (s_memfd[s_fd[idx].pipe].named != 0u))
+    {
+        return -LX_EINVAL;
+    }
     if(cmd == (uint32)LX_F_GET_SEALS)
     {
         if((idx < 0) || (s_fd[idx].kind != LX_FD_MEMFD))
@@ -13868,6 +13932,12 @@ static uint8 lx_path_is_dev_null(const char *path)
     return (path[i] == 0) ? 1u : 0u;
 }
 
+/* T143：/dev/shm 命名共享内存（shm_open 族）。实现块在 stat 一族之后，
+ * 这里先给 open 分流要用的入口前向声明。 */
+static int32 lx_shm_classify(const char *path, char *name, uint32 cap);
+static int32 lx_shm_open_dir(const char *path, uint32 flags);
+static int32 lx_shm_open(char *path, uint32 flags, uint32 creat_mode);
+
 /* ------------------------------------------------ 命名管道（FIFO，T142）
  * FIFO 节点（mknod S_IFIFO）上的 open 得到一条真管道：同一 inode 的 open
  * 共用 s_pipe 里的一格（is_fifo=1 + fifo_ino 绑定）；O_RDONLY 得到 PIPE_R、
@@ -14130,7 +14200,7 @@ static int32 lx_fifo_open(void *p_ctx, char *path, uint32 flags)
     return (int32)(3 + i);
 }
 
-static int32 lx_open_core(void *p_ctx, char *path, uint32 flags)
+static int32 lx_open_core(void *p_ctx, char *path, uint32 flags, uint32 creat_mode)
 {
     uint32 size   = 0u;
     uint32 mode   = 0u;
@@ -14206,6 +14276,33 @@ static int32 lx_open_core(void *p_ctx, char *path, uint32 flags)
         s_fd[i].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
         s_fd[i].used    = 1u;
         return (int32)(3u + i);
+    }
+
+    /* T143：/dev/shm 虚拟目录与命名共享内存对象（shm_open 落点）。和
+     * /dev/null 一样在任何 VFS 查询之前分流：名字不在 VFS 里。
+     * 目录本身：只读打开成 LX_FD_DIR（getdents 走 lx_shm_getdents）；
+     * 对象：存在即打开（共享同一对象体），O_CREAT 不存在则建。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            if(((flags & (uint32)LX_O_CREAT) != 0u) &&
+               ((flags & (uint32)LX_O_EXCL) != 0u))
+            {
+                return -LX_EEXIST;
+            }
+            return lx_shm_open_dir(path, flags);
+        }
+        if(sc == 2)
+        {
+            return lx_shm_open(path, flags, creat_mode);
+        }
     }
 
     /* T141：O_NOFOLLOW —— 末级是符号链接时不跟随，直接回 -ELOOP（Linux
@@ -14495,7 +14592,7 @@ static int32 lx_openat(void *p_ctx)
     {
         return rc;
     }
-    return lx_open_core(p_ctx, path, ARKRTOS_SVC_ARG(p_ctx, 2u));
+    return lx_open_core(p_ctx, path, ARKRTOS_SVC_ARG(p_ctx, 2u), ARKRTOS_SVC_ARG(p_ctx, 3u));
 }
 
 /* 关掉一个 fd 槽（含管道引用计数）。参数是**显式槽位**：任务退出时收尸
@@ -20434,6 +20531,497 @@ static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
     return 0;
 }
 
+/* ==================================================== T143：/dev/shm 命名共享内存
+ *
+ * shm_open(name, oflag, mode) 在 glibc 里就是 open("/dev/shm" + name,
+ * oflag | O_NOFOLLOW | O_CLOEXEC, mode)；shm_unlink(name) 是
+ * unlink("/dev/shm" + name)。本层没有 devfs 投影，/dev/shm 在 ABI 层做虚拟
+ * 目录（和 /dev/null 同一条特判思路，不改上游 VFS）：
+ *   - "/dev/shm" 本身：目录（S_IFDIR|01777），只读打开得到 LX_FD_DIR，
+ *     getdents64 列 "." / ".." 与全部活着的命名对象；
+ *   - "/dev/shm/<name>"：命名对象，对象体就是 lx_memfd_t（高段 LX_SHM_MAX
+ *     格），内容存在 .bss，容量同 LX_MEMFD_BYTES；fd 是 LX_FD_MEMFD。
+ * 语义边界（照实写，不假装）：
+ *   - 名字只在 /dev/shm 一层，不能有子目录；名字长度 < LX_SHM_NAME_MAX。
+ *   - 对象跨进程共享（同一对象体、同一 ino），但不落盘，重启即空。
+ *   - 封印（F_ADD_SEALS/F_GET_SEALS）对命名对象回 -EINVAL（不是 memfd）。
+ *   - 文件权限位只记账：读/写/执行判据用 mode 里的权限位，没有 uid 模型。 */
+
+static uint8 lx_shm_name_eq(const char *a, const char *b)
+{
+    uint32 i = 0u;
+
+    while((a[i] != 0) && (a[i] == b[i]))
+    {
+        i++;
+    }
+    return (a[i] == b[i]) ? 1u : 0u;
+}
+
+/* 按名字找活着的命名对象（unlinked 的不算）。找不到回 -1。 */
+static int32 lx_shm_find(const char *name)
+{
+    int32 oi;
+
+    for(oi = (int32)LX_MEMFD_MAX; oi < (int32)LX_MEMFD_TOTAL; oi++)
+    {
+        if((s_memfd[oi].used != 0u) && (s_memfd[oi].named != 0u) &&
+           (s_memfd[oi].unlinked == 0u) &&
+           (lx_shm_name_eq(s_memfd[oi].name, name) != 0u))
+        {
+            return oi;
+        }
+    }
+    return -1;
+}
+
+/* 第 nth 个活着的命名对象（getdents 条目序号，0 起）；越界回 -1。 */
+static int32 lx_shm_nth(uint32 nth)
+{
+    int32 oi;
+
+    for(oi = (int32)LX_MEMFD_MAX; oi < (int32)LX_MEMFD_TOTAL; oi++)
+    {
+        if((s_memfd[oi].used != 0u) && (s_memfd[oi].named != 0u) &&
+           (s_memfd[oi].unlinked == 0u))
+        {
+            if(nth == 0u)
+            {
+                return oi;
+            }
+            nth--;
+        }
+    }
+    return -1;
+}
+
+/* /dev/shm 路径判定。返回 0 = 不是 /dev/shm 之下的路径（交给 VFS 照常走）；
+ * 1 = /dev/shm 目录本身；2 = /dev/shm/<name>（名字写进 name）；
+ * <0 = errno：名字过长 -ENAMETOOLONG；多段路径 /dev/shm/<name>/... 按父对象
+ * 在不在回 -ENOTDIR / -ENOENT。前缀按整段比：/dev/shmx 不算。 */
+static int32 lx_shm_classify(const char *path, char *name, uint32 cap)
+{
+    static const char pfx[] = "/dev/shm";
+    uint32 i;
+    uint32 n = 0u;
+
+    for(i = 0u; i < 8u; i++)
+    {
+        if(path[i] != pfx[i])
+        {
+            return 0;
+        }
+    }
+    if(path[8] == 0)
+    {
+        return 1;
+    }
+    if(path[8] != '/')
+    {
+        return 0;
+    }
+    i = 9u;
+    while(path[i] == '/')
+    {
+        i++;
+    }
+    if(path[i] == 0)
+    {
+        return 1;
+    }
+    while((path[i] != 0) && (path[i] != '/'))
+    {
+        if((n + 1u) >= cap)
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        name[n] = path[i];
+        n++;
+        i++;
+    }
+    if(n == 0u)
+    {
+        return 1;
+    }
+    if(n >= (uint32)LX_SHM_NAME_MAX)
+    {
+        return -LX_ENAMETOOLONG;
+    }
+    name[n] = 0;
+    if(path[i] == '/')
+    {
+        /* 第二段：/dev/shm/<name> 是普通文件（不是目录），其下再来路径按
+         * POSIX 口径回 -ENOTDIR（对象在）或 -ENOENT（对象不在）。 */
+        if(lx_shm_find(name) >= 0)
+        {
+            return -LX_ENOTDIR;
+        }
+        return -LX_ENOENT;
+    }
+    return 2;
+}
+
+static void lx_shm_touch(uint8 oi)
+{
+    if((oi < (uint8)LX_MEMFD_TOTAL) && (s_memfd[oi].named != 0u))
+    {
+        s_memfd[oi].mtime = (arkrtos_kernel_get_time() + s_wall_epoch_ms) / 1000u;
+    }
+}
+
+/* 路径 → /dev/shm 对象元数据（stat/statx 共用）。返回 0 = 不是 /dev/shm 路径；
+ * 1 = 已填 *p_meta 与 *p_ino；<0 = errno（不存在 / 名字过长等）。 */
+static int32 lx_shm_meta_of_path(const char *path,
+                                 arkrtos_vfs_app_meta_t *p_meta,
+                                 unsigned long long *p_ino)
+{
+    char  name[LX_SHM_NAME_MAX];
+    int32 sc;
+    int32 oi;
+
+    sc = lx_shm_classify(path, name, (uint32)sizeof(name));
+    if(sc < 0)
+    {
+        return sc;
+    }
+    if(sc == 0)
+    {
+        return 0;
+    }
+    p_meta->rdev = 0u;
+    if(sc == 1)
+    {
+        /* /dev/shm 目录：S_IFDIR | 01777（sticky 位照 tmpfs 惯例），nlink 2。 */
+        p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFDIR | 0x3FFu);
+        p_meta->size  = 0u;
+        p_meta->uid   = 0u;
+        p_meta->gid   = 0u;
+        p_meta->mtime = 0u;
+        p_meta->nlink = 2u;
+        p_meta->ino   = 0ull;
+        *p_ino = lx_ino_of("/dev/shm");
+        return 1;
+    }
+    oi = lx_shm_find(name);
+    if(oi < 0)
+    {
+        return -LX_ENOENT;
+    }
+    p_meta->mode  = (uint32)ARKRTOS_VFS_S_IFREG | s_memfd[oi].mode;
+    p_meta->size  = s_memfd[oi].size;
+    p_meta->uid   = s_memfd[oi].uid;
+    p_meta->gid   = s_memfd[oi].gid;
+    p_meta->mtime = s_memfd[oi].mtime;
+    p_meta->nlink = (uint32)s_memfd[oi].nlink;
+    p_meta->ino   = (unsigned long long)s_memfd[oi].ino;
+    *p_ino = (unsigned long long)s_memfd[oi].ino;
+    return 1;
+}
+
+/* 截断落点：匿名 memfd 与命名对象共用。封印判序先于容量上限（T35 原口径：
+ * 内核对太长的 truncate 不会先撞容量，封印拒绝语义应一致）；等长放行。 */
+static int32 lx_shm_truncate_oi(uint8 oi, uint32 len)
+{
+    if((len < s_memfd[oi].size) &&
+       ((s_memfd[oi].seals & (uint32)LX_F_SEAL_SHRINK) != 0u))
+    {
+        return -LX_EPERM;
+    }
+    if((len > s_memfd[oi].size) &&
+       ((s_memfd[oi].seals & (uint32)LX_F_SEAL_GROW) != 0u))
+    {
+        return -LX_EPERM;
+    }
+    if(len > (uint32)LX_MEMFD_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        int32 frc = lx_memfd_maps_flush(oi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
+    while(s_memfd[oi].size < len)
+    {
+        s_memfd[oi].buf[s_memfd[oi].size] = 0u;
+        s_memfd[oi].size++;
+    }
+    s_memfd[oi].size = len;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        int32 rrc = lx_memfd_maps_reload(oi);
+
+        if(rrc != 0)
+        {
+            return rrc;
+        }
+    }
+#endif
+    lx_shm_touch(oi);
+    return 0;
+}
+
+/* 打开 /dev/shm 目录本身：只读目录句柄（与 VFS 目录同一条口径：写打开或
+ * O_CREAT / O_TRUNC 回 -EISDIR）。 */
+static int32 lx_shm_open_dir(const char *path, uint32 flags)
+{
+    uint32 accm = flags & (uint32)LX_O_ACCMODE;
+    uint32 i;
+    uint16 fl;
+
+    if((accm != (uint32)LX_O_RDONLY) ||
+       ((flags & (uint32)LX_O_CREAT) != 0u) ||
+       ((flags & (uint32)LX_O_TRUNC) != 0u))
+    {
+        return -LX_EISDIR;
+    }
+    for(i = 0u; i < LX_MAX_FD; i++)
+    {
+        if(s_fd[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i == LX_MAX_FD)
+    {
+        return -LX_ENFILE;
+    }
+    fl = (uint16)LX_O_RDONLY;
+    if((flags & (uint32)LX_O_NONBLOCK) != 0u)
+    {
+        fl |= (uint16)LX_O_NONBLOCK;
+    }
+    if(lx_fd_bind_ofd(i, fl, 0u, 0) < 0)
+    {
+        s_fd[i].used = 0u;
+        return -LX_ENFILE;
+    }
+    lx_copy_str(s_fd[i].path, (uint32)sizeof(s_fd[i].path), path);
+    s_fd[i].kind     = (uint8)LX_FD_DIR;
+    s_fd[i].pipe     = 0u;
+    s_fd[i].size     = 0u;
+    s_fd[i].wr       = 0u;
+    s_fd[i].unlinked = 0u;
+    s_fd[i].cloexec  = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
+    s_fd[i].used     = 1u;
+    return (int32)(3u + i);
+}
+
+/* 打开 /dev/shm/<name>（shm_open 落点）。存在 → 按访问模式装一个 fd（对象
+ * 引用 +1）；不存在且带 O_CREAT → 在高段找空槽建命名对象。 */
+static int32 lx_shm_open(char *path, uint32 flags, uint32 creat_mode)
+{
+    char   name[LX_SHM_NAME_MAX];
+    uint32 accm = flags & (uint32)LX_O_ACCMODE;
+    int32  oi;
+    int32  fresh = 0;
+    uint32 i;
+    uint16 fl;
+
+    if(lx_shm_classify(path, name, (uint32)sizeof(name)) != 2)
+    {
+        return -LX_EINVAL;          /* 调用方已分流，不该到这里 */
+    }
+    if((flags & (uint32)LX_O_DIRECTORY) != 0u)
+    {
+        return -LX_ENOTDIR;
+    }
+    if((flags & (uint32)LX_O_TMPFILE) != 0u)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    oi = lx_shm_find(name);
+    if(oi >= 0)
+    {
+        if(((flags & (uint32)LX_O_CREAT) != 0u) &&
+           ((flags & (uint32)LX_O_EXCL) != 0u))
+        {
+            return -LX_EEXIST;
+        }
+        if(((flags & (uint32)LX_O_TRUNC) != 0u) &&
+           (accm != (uint32)LX_O_RDONLY))
+        {
+            s_memfd[oi].size = 0u;
+            lx_shm_touch((uint8)oi);
+        }
+    }
+    else
+    {
+        if((flags & (uint32)LX_O_CREAT) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        for(i = (uint32)LX_MEMFD_MAX; i < (uint32)LX_MEMFD_TOTAL; i++)
+        {
+            if(s_memfd[i].used == 0u)
+            {
+                break;
+            }
+        }
+        if(i >= (uint32)LX_MEMFD_TOTAL)
+        {
+            return -LX_ENFILE;
+        }
+        oi = (int32)i;
+        lx_memfd_zero((uint32)oi);
+        s_memfd[oi].used     = 1u;
+        s_memfd[oi].named    = 1u;
+        s_memfd[oi].unlinked = 0u;
+        s_memfd[oi].nlink    = 1u;
+        s_memfd[oi].mode     = (creat_mode & 0777u) & ~s_umask;
+        s_memfd[oi].ino      = (uint32)lx_ino_of(path);
+        s_memfd[oi].seals    = (uint32)LX_F_SEAL_SEAL;
+        lx_copy_str(s_memfd[oi].name, (uint32)sizeof(s_memfd[oi].name), name);
+        lx_shm_touch((uint8)oi);
+        fresh = 1;
+    }
+    for(i = 0u; i < LX_MAX_FD; i++)
+    {
+        if(s_fd[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i == LX_MAX_FD)
+    {
+        if(fresh != 0)
+        {
+            lx_memfd_zero((uint32)oi);
+        }
+        return -LX_ENFILE;
+    }
+    if(accm == (uint32)LX_O_WRONLY)
+    {
+        fl = (uint16)LX_O_WRONLY;
+    }
+    else if(accm == (uint32)LX_O_RDWR)
+    {
+        fl = (uint16)LX_O_RDWR;
+    }
+    else
+    {
+        fl = (uint16)LX_O_RDONLY;
+    }
+    if((flags & (uint32)LX_O_APPEND) != 0u)
+    {
+        fl |= (uint16)LX_O_APPEND;
+    }
+    if((flags & (uint32)LX_O_NONBLOCK) != 0u)
+    {
+        fl |= (uint16)LX_O_NONBLOCK;
+    }
+    if(lx_fd_bind_ofd(i, fl, 0u, 0) < 0)
+    {
+        s_fd[i].used = 0u;
+        if(fresh != 0)
+        {
+            lx_memfd_zero((uint32)oi);
+        }
+        return -LX_ENFILE;
+    }
+    lx_copy_str(s_fd[i].path, (uint32)sizeof(s_fd[i].path), path);
+    s_fd[i].kind     = (uint8)LX_FD_MEMFD;
+    s_fd[i].pipe     = (uint8)oi;
+    s_fd[i].size     = s_memfd[oi].size;
+    s_fd[i].wr       = (accm != (uint32)LX_O_RDONLY) ? 1u : 0u;
+    s_fd[i].unlinked = 0u;
+    s_fd[i].cloexec  = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
+    s_fd[i].used     = 1u;
+    s_memfd[oi].refs++;
+    return (int32)(3u + i);
+}
+
+/* getdents64 对 /dev/shm 的落点：".", ".." 与全部活着的命名对象（按槽序）。
+ * 游标沿用 fd 的 dir_off（已发条目数）；每轮从头按序号重放到游标处再取，
+ * 与 VFS 目录同一条做法（目录项少，不另挂下层句柄）。 */
+static int32 lx_shm_getdents(int32 idx, unsigned long ubuf, uint32 count)
+{
+    uint8  ent[LX_DIRENT_HDR + LX_SHM_NAME_MAX + 8u];
+    uint32 written = 0u;
+    unsigned long long off = lx_ofd_f(&s_fd[idx])->dir_off;
+    unsigned long long k = 0ull;
+    uint32 i;
+
+    for(;;)
+    {
+        const char *nm = 0;
+        unsigned long long dino = 0ull;
+        uint32 dtype = (uint32)LX_DT_REG;
+        uint32 nlen = 0u;
+        uint32 reclen;
+
+        if(k == 0ull)
+        {
+            nm = ".";
+            dino = lx_ino_of("/dev/shm");
+            dtype = (uint32)LX_DT_DIR;
+        }
+        else if(k == 1ull)
+        {
+            nm = "..";
+            dino = lx_ino_of("/dev");
+            dtype = (uint32)LX_DT_DIR;
+        }
+        else
+        {
+            int32 oi = lx_shm_nth((uint32)(k - 2ull));
+
+            if(oi < 0)
+            {
+                break;
+            }
+            nm = s_memfd[oi].name;
+            dino = (unsigned long long)s_memfd[oi].ino;
+        }
+        while(((nlen + 1u) < (uint32)sizeof(ent)) && (nm[nlen] != 0))
+        {
+            nlen++;
+        }
+        reclen = (LX_DIRENT_HDR + nlen + 1u + 7u) & ~7u;
+        if(k < off)
+        {
+            k++;
+            continue;
+        }
+        if((written + reclen) > count)
+        {
+            if(written == 0u)
+            {
+                lx_ofd_f(&s_fd[idx])->dir_off = off;
+                return -LX_EINVAL;      /* 一条都放不下：别回 0 骗调用方 */
+            }
+            break;
+        }
+        for(i = 0u; i < reclen; i++)
+        {
+            ent[i] = 0u;
+        }
+        lx_st_put64(ent, 0u, dino);
+        lx_st_put64(ent, 8u, k + 1ull);
+        lx_st_put16(ent, 16u, reclen);
+        ent[18] = (uint8)dtype;
+        for(i = 0u; i < nlen; i++)
+        {
+            ent[LX_DIRENT_HDR + i] = (uint8)nm[i];
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)(ubuf + written),
+                                ent, reclen) != 0)
+        {
+            lx_ofd_f(&s_fd[idx])->dir_off = k;
+            return (written > 0u) ? (int32)written : -LX_EFAULT;
+        }
+        written += reclen;
+        k++;
+    }
+    lx_ofd_f(&s_fd[idx])->dir_off = k;
+    return (int32)written;
+}
+
 /* VFS 错误码 → POSIX errno。认不出的（含 EIO）一律 -EIO：这些码只在本模块与
  * VFS 之间走，落进 default 说明有人在 VFS 里加了新码而没在这里补映射，
  * 回 -EIO 比回一个「看似的成功」安全。 */
@@ -20766,6 +21354,22 @@ static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
                                                             LX_RDEV_NULL_MINOR),
                             0u);
     }
+    {
+        arkrtos_vfs_app_meta_t smeta;
+        unsigned long long sino = 0ull;
+        int32 src = lx_shm_meta_of_path(path, &smeta, &sino);
+
+        if(src < 0)
+        {
+            return src;
+        }
+        if(src == 1)
+        {
+            return lx_stat_emit(ubuf, layout, smeta.mode, smeta.size,
+                                smeta.uid, smeta.gid, smeta.mtime, sino, 0ull,
+                                (uint32)smeta.nlink);
+        }
+    }
     /* T141：nofollow 时取符号链接本身的元数据（lstat）。ino/rdev/nlink 来自
      * VFS 核心（硬链接同 inode 同数、nlink 是真链接数）；旧桩给 0 时回退到
      * 路径哈希/1，保持既有口径。 */
@@ -20836,9 +21440,27 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
 
     if(s_fd[idx].kind == LX_FD_MEMFD)
     {
-        /* memfd 是普通文件的样子（Linux 上也报 S_IFREG），长度问对象。 */
+        /* memfd 是普通文件的样子（Linux 上也报 S_IFREG），长度问对象。
+         * T143：/dev/shm 命名对象报真实 mode/uid/gid/mtime/ino/nlink；
+         * 匿名 memfd 的 fchmod 记录 mode（未改过仍报 0666 旧口径）。 */
+        uint32 oi = (uint32)s_fd[idx].pipe;
+        uint32 fmode = 0x1B6u;
+
+        if((oi < (uint32)LX_MEMFD_TOTAL) && (s_memfd[oi].named != 0u))
+        {
+            return lx_stat_emit(ubuf, layout,
+                                (uint32)ARKRTOS_VFS_S_IFREG | s_memfd[oi].mode,
+                                s_memfd[oi].size, s_memfd[oi].uid,
+                                s_memfd[oi].gid, s_memfd[oi].mtime,
+                                (unsigned long long)s_memfd[oi].ino, 0ull,
+                                (uint32)s_memfd[oi].nlink);
+        }
+        if((oi < (uint32)LX_MEMFD_TOTAL) && (s_memfd[oi].mode != 0u))
+        {
+            fmode = s_memfd[oi].mode;
+        }
         return lx_stat_emit(ubuf, layout,
-                            (uint32)(ARKRTOS_VFS_S_IFREG | 0x1B6u),
+                            (uint32)(ARKRTOS_VFS_S_IFREG | fmode),
                             lx_memfd_size(idx), 0u, 0u, 0u, 0ull, 0ull, 0u);
     }
     if(s_fd[idx].kind == (uint8)LX_FD_NULL)
@@ -21006,6 +21628,15 @@ static int32 lx_getdents64(void *p_ctx)
     {
         return -LX_ENOTDIR;
     }
+    {
+        char shm_nm[LX_SHM_NAME_MAX];
+
+        if(lx_shm_classify(s_fd[idx].path, shm_nm,
+                           (uint32)sizeof(shm_nm)) == 1)
+        {
+            return lx_shm_getdents(idx, ubuf, count);
+        }
+    }
 
     h = arkrtos_vfs_app_open(s_fd[idx].path,
                              (uint32)(ARKRTOS_VFS_O_RDONLY |
@@ -21102,6 +21733,41 @@ static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
     {
         return rc;
     }
+    /* T143：/dev/shm 命名对象与目录本身。unlink 对象 = 标 unlinked 摘名，
+     * 已开 fd 仍可读写，最后一个引用释放时回收槽位；rmdir 对象回 -ENOTDIR；
+     * 对目录本身 unlink 回 -EISDIR、rmdir 回 -EBUSY（挂载点口径）。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+        int32 oi;
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return ((flags & (uint32)LX_AT_REMOVEDIR) != 0u) ? -LX_EBUSY
+                                                             : -LX_EISDIR;
+        }
+        if(sc == 2)
+        {
+            oi = lx_shm_find(shm_name);
+            if((flags & (uint32)LX_AT_REMOVEDIR) != 0u)
+            {
+                return (oi >= 0) ? -LX_ENOTDIR : -LX_ENOENT;
+            }
+            if(oi < 0)
+            {
+                return -LX_ENOENT;
+            }
+            s_memfd[oi].unlinked = 1u;
+            s_memfd[oi].nlink    = 0u;
+            s_memfd[oi].name[0]  = 0;
+            lx_memfd_reap((uint32)oi);
+            return 0;
+        }
+    }
     /* T91：unlink/rmdir 是写路径，先打破该路径上的文件租约（同 open 口径），
      * 再落 VFS。 */
     lx_lease_break_path(path, 1u);
@@ -21190,6 +21856,24 @@ static int32 lx_mkdirat_core(int32 dirfd, char *path)
     {
         return rc;
     }
+    /* T143：/dev/shm 是扁平的命名对象目录，不支持子目录。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EEXIST;
+        }
+        if(sc == 2)
+        {
+            return (lx_shm_find(shm_name) >= 0) ? -LX_EEXIST : -LX_EOPNOTSUPP;
+        }
+    }
     rc = arkrtos_vfs_app_mkdir(path);
     if(rc < 0)
     {
@@ -21237,6 +21921,54 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
     if(rc != 0)
     {
         return rc;
+    }
+    /* T143：/dev/shm 命名对象与目录本身。rename 只在 /dev/shm 内部生效
+     * （跨边界 -EXDEV）；目录本身 -EBUSY；目标已存在则替换（旧目标摘名，
+     * 其已开 fd 仍可读写直到关闭）。 */
+    {
+        char  oname[LX_SHM_NAME_MAX];
+        char  nname[LX_SHM_NAME_MAX];
+        int32 osc = lx_shm_classify(opath, oname, (uint32)sizeof(oname));
+        int32 nsc = lx_shm_classify(npath, nname, (uint32)sizeof(nname));
+        int32 oi;
+        int32 di;
+
+        if((osc < 0) || (nsc < 0))
+        {
+            return (osc < 0) ? osc : nsc;
+        }
+        if((osc == 1) || (nsc == 1))
+        {
+            return -LX_EBUSY;
+        }
+        if((osc == 2) || (nsc == 2))
+        {
+            if((osc == 2) && (nsc == 2))
+            {
+                oi = lx_shm_find(oname);
+                if(oi < 0)
+                {
+                    return -LX_ENOENT;
+                }
+                if(lx_shm_name_eq(oname, nname) != 0u)
+                {
+                    return 0;
+                }
+                di = lx_shm_find(nname);
+                if((di >= 0) && (di != oi))
+                {
+                    s_memfd[di].unlinked = 1u;
+                    s_memfd[di].nlink    = 0u;
+                    s_memfd[di].name[0]  = 0;
+                    lx_memfd_reap((uint32)di);
+                }
+                lx_copy_str(s_memfd[oi].name,
+                            (uint32)sizeof(s_memfd[oi].name), nname);
+                lx_shm_touch((uint8)oi);
+                return 0;
+            }
+            return -LX_EXDEV;
+        }
     }
     /* T91：rename 对 old/new 两路径都先打破租约。 */
     lx_lease_break_path(opath, 1u);
@@ -21455,6 +22187,30 @@ static int32 lx_truncate(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    /* T143：/dev/shm 命名对象（4096 上限，超出 -EINVAL）。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+        int32 oi;
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EISDIR;
+        }
+        if(sc == 2)
+        {
+            oi = lx_shm_find(shm_name);
+            if(oi < 0)
+            {
+                return -LX_ENOENT;
+            }
+            return lx_shm_truncate_oi((uint8)oi, len);
+        }
+    }
     /* T41：截断是写访问，任何租约（读/写）都冲突并被打破。 */
     lx_lease_break_path(path, 1u);
     rc = arkrtos_vfs_app_truncate_path(path, len);
@@ -21488,49 +22244,16 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
     {
         uint8 oi = f->pipe;
 
-        /* T35：封印先于本层 4096 容量上限（内核对太长的 truncate 不会先撞
-         * 容量，封印拒绝语义应一致）。等长放行。 */
-        if((len < s_memfd[oi].size) &&
-           ((s_memfd[oi].seals & (uint32)LX_F_SEAL_SHRINK) != 0u))
-        {
-            return -LX_EPERM;
-        }
-        if((len > s_memfd[oi].size) &&
-           ((s_memfd[oi].seals & (uint32)LX_F_SEAL_GROW) != 0u))
-        {
-            return -LX_EPERM;
-        }
-        if(len > (uint32)LX_MEMFD_BYTES)
+        /* T143：命名对象（/dev/shm）只读 fd 不能 truncate（Linux ftruncate 对
+         * O_RDONLY fd 回 -EINVAL）；匿名 memfd 本层 fd 一律 O_RDWR，原样放行。 */
+        if((s_memfd[oi].named != 0u) &&
+           ((lx_ofd_f(f)->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY))
         {
             return -LX_EINVAL;
         }
-#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
-        {
-            int32 frc = lx_memfd_maps_flush(oi);
-
-            if(frc != 0)
-            {
-                return frc;
-            }
-        }
-#endif
-        while(s_memfd[oi].size < len)
-        {
-            s_memfd[oi].buf[s_memfd[oi].size] = 0u;
-            s_memfd[oi].size++;
-        }
-        s_memfd[oi].size = len;
-#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
-        {
-            int32 rrc = lx_memfd_maps_reload(oi);
-
-            if(rrc != 0)
-            {
-                return rrc;
-            }
-        }
-#endif
-        return 0;
+        /* T35 封印判序与容量上限在 lx_shm_truncate_oi 里（原样搬过去，
+         * 匿名 memfd 与命名对象共用同一条截断落点）。 */
+        return lx_shm_truncate_oi(oi, len);
     }
     if(f->kind == LX_FD_SECMEM)
     {
@@ -21622,6 +22345,34 @@ static int32 lx_access_core(const char *path, uint32 amode)
     {
         /* /dev/null 是 0666 字符设备：F_OK/R_OK/W_OK 通过，X_OK 拒绝。 */
         return ((amode & (uint32)LX_X_OK) != 0u) ? -LX_EACCES : 0;
+    }
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+        int32 oi;
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return 0;
+        }
+        if(sc == 2)
+        {
+            oi = lx_shm_find(shm_name);
+            if(oi < 0)
+            {
+                return -LX_ENOENT;
+            }
+            if(((amode & (uint32)LX_X_OK) != 0u) &&
+               ((s_memfd[oi].mode & 0x49u) == 0u))
+            {
+                return -LX_EACCES;
+            }
+            return 0;
+        }
     }
     if(arkrtos_vfs_app_stat(path, &size, &mode) < 0)
     {
@@ -21755,7 +22506,35 @@ static int32 lx_fd_path(int32 fd, char *path, uint32 cap)
 /* chmod 一族共用：路径已解出，mode 只留权限位（类型位由文件系统给）。 */
 static int32 lx_chmod_apply(const char *path, uint32 mode)
 {
-    int32 rc = arkrtos_vfs_app_chmod(path, mode & (uint32)ARKRTOS_VFS_S_PERM);
+    int32 rc;
+
+    /* T143：/dev/shm 命名对象改 mode 记账；目录本身不支持改权限。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+        int32 oi;
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if(sc == 2)
+        {
+            oi = lx_shm_find(shm_name);
+            if(oi < 0)
+            {
+                return -LX_ENOENT;
+            }
+            s_memfd[oi].mode = mode & 0777u;
+            lx_shm_touch((uint8)oi);
+            return 0;
+        }
+    }
+    rc = arkrtos_vfs_app_chmod(path, mode & (uint32)ARKRTOS_VFS_S_PERM);
 
     if(rc < 0)
     {
@@ -21830,6 +22609,20 @@ static int32 lx_fchmodat2(void *p_ctx)
     {
         return rc;
     }
+    /* T143：/dev/shm 命名对象没有符号链接概念，NOFOLLOW 照常改对象。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc != 0)
+        {
+            return lx_chmod_apply(path, ARKRTOS_SVC_ARG(p_ctx, 2u));
+        }
+    }
     {
         arkrtos_vfs_app_meta_t meta;
 
@@ -21859,6 +22652,23 @@ static int32 lx_fchmod(void *p_ctx)
     char  path[LX_PATH_MAX];
     int32 rc;
 
+    /* T143：memfd / /dev/shm 命名对象的 fd 直接改对象（unlink 后 fd 仍有效，
+     * 不能按路径找）。匿名 memfd 记 mode 供 fstat/statx 读回。 */
+    {
+        int32 fidx = lx_fd_find((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+
+        if((fidx >= 0) && (s_fd[fidx].kind == (uint8)LX_FD_MEMFD))
+        {
+            uint32 oi = (uint32)s_fd[fidx].pipe;
+
+            if(oi < (uint32)LX_MEMFD_TOTAL)
+            {
+                s_memfd[oi].mode = ARKRTOS_SVC_ARG(p_ctx, 1u) & 0777u;
+                lx_shm_touch((uint8)oi);
+            }
+            return 0;
+        }
+    }
     rc = lx_fd_path((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
                     (uint32)sizeof(path));
     if(rc != 0)
@@ -21871,7 +22681,42 @@ static int32 lx_fchmod(void *p_ctx)
 /* chown 一族共用。 */
 static int32 lx_chown_apply(const char *path, uint32 uid, uint32 gid)
 {
-    int32 rc = arkrtos_vfs_app_chown(path, uid, gid);
+    int32 rc;
+
+    /* T143：/dev/shm 命名对象 uid/gid 记账（-1 表示不改该位）。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+        int32 oi;
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if(sc == 2)
+        {
+            oi = lx_shm_find(shm_name);
+            if(oi < 0)
+            {
+                return -LX_ENOENT;
+            }
+            if(uid != 0xFFFFFFFFu)
+            {
+                s_memfd[oi].uid = uid;
+            }
+            if(gid != 0xFFFFFFFFu)
+            {
+                s_memfd[oi].gid = gid;
+            }
+            lx_shm_touch((uint8)oi);
+            return 0;
+        }
+    }
+    rc = arkrtos_vfs_app_chown(path, uid, gid);
 
     if(rc < 0)
     {
@@ -21909,6 +22754,28 @@ static int32 lx_fchownat(void *p_ctx)
         {
             return -LX_ENOENT;
         }
+        {
+            int32 fidx = lx_fd_find(dirfd);
+
+            if((fidx >= 0) && (s_fd[fidx].kind == (uint8)LX_FD_MEMFD))
+            {
+                uint32 oi = (uint32)s_fd[fidx].pipe;
+
+                if(oi < (uint32)LX_MEMFD_TOTAL)
+                {
+                    if(uid != 0xFFFFFFFFu)
+                    {
+                        s_memfd[oi].uid = uid;
+                    }
+                    if(gid != 0xFFFFFFFFu)
+                    {
+                        s_memfd[oi].gid = gid;
+                    }
+                    lx_shm_touch((uint8)oi);
+                }
+                return 0;
+            }
+        }
         rc = lx_fd_path(dirfd, path, (uint32)sizeof(path));
         if(rc != 0)
         {
@@ -21920,6 +22787,20 @@ static int32 lx_fchownat(void *p_ctx)
     if(rc != 0)
     {
         return rc;
+    }
+    /* T143：/dev/shm 命名对象没有符号链接概念，NOFOLLOW 照常改对象。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc != 0)
+        {
+            return lx_chown_apply(path, uid, gid);
+        }
     }
     if((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
     {
@@ -21941,6 +22822,29 @@ static int32 lx_fchown(void *p_ctx)
     char  path[LX_PATH_MAX];
     int32 rc;
 
+    /* T143：memfd / /dev/shm 命名对象的 fd 直接改对象。 */
+    {
+        int32 fidx = lx_fd_find((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+
+        if((fidx >= 0) && (s_fd[fidx].kind == (uint8)LX_FD_MEMFD))
+        {
+            uint32 oi = (uint32)s_fd[fidx].pipe;
+
+            if(oi < (uint32)LX_MEMFD_TOTAL)
+            {
+                if(ARKRTOS_SVC_ARG(p_ctx, 1u) != 0xFFFFFFFFu)
+                {
+                    s_memfd[oi].uid = ARKRTOS_SVC_ARG(p_ctx, 1u);
+                }
+                if(ARKRTOS_SVC_ARG(p_ctx, 2u) != 0xFFFFFFFFu)
+                {
+                    s_memfd[oi].gid = ARKRTOS_SVC_ARG(p_ctx, 2u);
+                }
+                lx_shm_touch((uint8)oi);
+            }
+            return 0;
+        }
+    }
     rc = lx_fd_path((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
                     (uint32)sizeof(path));
     if(rc != 0)
@@ -22504,11 +23408,28 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
         }
         if(s_fd[idx].kind == (uint8)LX_FD_MEMFD)
         {
-            p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFREG | 0x1B6u);
+            uint32 oi = (uint32)s_fd[idx].pipe;
+            uint32 fmode = 0x1B6u;
+
             p_meta->size  = lx_memfd_size(idx);
             p_meta->uid   = 0u;
             p_meta->gid   = 0u;
             p_meta->mtime = 0u;
+            if((oi < (uint32)LX_MEMFD_TOTAL) && (s_memfd[oi].named != 0u))
+            {
+                fmode = s_memfd[oi].mode;
+                p_meta->uid   = s_memfd[oi].uid;
+                p_meta->gid   = s_memfd[oi].gid;
+                p_meta->mtime = s_memfd[oi].mtime;
+                p_meta->nlink = (uint32)s_memfd[oi].nlink;
+                p_meta->ino   = (unsigned long long)s_memfd[oi].ino;
+                *p_ino        = (unsigned long long)s_memfd[oi].ino;
+            }
+            else if((oi < (uint32)LX_MEMFD_TOTAL) && (s_memfd[oi].mode != 0u))
+            {
+                fmode = s_memfd[oi].mode;
+            }
+            p_meta->mode  = (uint32)ARKRTOS_VFS_S_IFREG | fmode;
             return 0;
         }
         if(((s_fd[idx].kind != (uint8)LX_FD_FILE) &&
@@ -22565,6 +23486,22 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
         *p_rdev_major = LX_RDEV_NULL_MAJOR;
         *p_rdev_minor = LX_RDEV_NULL_MINOR;
         return 0;
+    }
+    {
+        arkrtos_vfs_app_meta_t smeta;
+        unsigned long long sino = 0ull;
+        int32 src = lx_shm_meta_of_path(path, &smeta, &sino);
+
+        if(src < 0)
+        {
+            return src;
+        }
+        if(src == 1)
+        {
+            *p_meta = smeta;
+            *p_ino  = sino;
+            return 0;
+        }
     }
     {
         int32 prc = ((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
@@ -23358,7 +24295,7 @@ static int32 lx_open_tree(void *p_ctx)
         }
     }
     return lx_open_core(p_ctx, path, (uint32)(((flags & (uint32)LX_T18_OPEN_TREE_CLOEXEC) != 0u) ?
-                                             (uint32)LX_O_CLOEXEC : 0u));
+                                             (uint32)LX_O_CLOEXEC : 0u), 0u);
 }
 
 /* move_mount(429)：内核第一条就是 may_mount()，参数的 EINVAL 全在它之后。 */
@@ -24414,6 +25351,24 @@ static int32 lx_mknodat(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    /* T143：/dev/shm 是扁平的命名对象目录，不支持在其下建节点。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EEXIST;
+        }
+        if(sc == 2)
+        {
+            return (lx_shm_find(shm_name) >= 0) ? -LX_EEXIST : -LX_EOPNOTSUPP;
+        }
+    }
     rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
@@ -24496,6 +25451,24 @@ static int32 lx_symlinkat(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    /* T143：/dev/shm 下不支持建符号链接。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EEXIST;
+        }
+        if(sc == 2)
+        {
+            return (lx_shm_find(shm_name) >= 0) ? -LX_EEXIST : -LX_EOPNOTSUPP;
+        }
+    }
     rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 1u), path,
                         (uint32)sizeof(path));
     if(rc != 0)
@@ -24533,6 +25506,39 @@ static int32 lx_linkat_core(int32 oldfd, char *opath, int32 newfd,
     if(rc != 0)
     {
         return rc;
+    }
+    /* T143：/dev/shm 命名对象不支持硬链接（本层能力上限，回 -EOPNOTSUPP）；
+     * 目录本身 -EPERM；跨边界 -EXDEV。 */
+    {
+        char  oname[LX_SHM_NAME_MAX];
+        char  nname[LX_SHM_NAME_MAX];
+        int32 osc = lx_shm_classify(opath, oname, (uint32)sizeof(oname));
+        int32 nsc = lx_shm_classify(npath, nname, (uint32)sizeof(nname));
+
+        if((osc < 0) || (nsc < 0))
+        {
+            return (osc < 0) ? osc : nsc;
+        }
+        if((osc == 1) || (nsc == 1))
+        {
+            return -LX_EPERM;
+        }
+        if((osc == 2) || (nsc == 2))
+        {
+            if((osc == 2) && (nsc == 2))
+            {
+                if(lx_shm_find(oname) < 0)
+                {
+                    return -LX_ENOENT;
+                }
+                if(lx_shm_find(nname) >= 0)
+                {
+                    return -LX_EEXIST;
+                }
+                return -LX_EOPNOTSUPP;
+            }
+            return -LX_EXDEV;
+        }
     }
     rc = lx_dirfd_check(newfd, npath, (uint32)LX_PATH_MAX);
     if(rc != 0)
@@ -24708,6 +25714,24 @@ static int32 lx_chdir(void *p_ctx)
     if(rc != 0)
     {
         return rc;
+    }
+    /* T143：/dev/shm 目录可作 cwd；对象不是目录。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return lx_cwd_set(path);
+        }
+        if(sc == 2)
+        {
+            return (lx_shm_find(shm_name) >= 0) ? -LX_ENOTDIR : -LX_ENOENT;
+        }
     }
     if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
     {
@@ -25237,12 +26261,14 @@ static int32 lx_path_resolve_openat2(int32 dirfd, char *path, uint32 cap,
 #define LX_OPEN_HOW_VER0            (24u)
 
 static int32 lx_openat2_parse_how(unsigned long uhow, uint32 size,
-                                  uint32 *p_flags, uint32 *p_resolve)
+                                  uint32 *p_flags, uint32 *p_resolve,
+                                  uint32 *p_mode)
 {
     unsigned long long how[3];
     uint32 i;
     uint32 flags;
     uint32 resolve;
+    uint32 mode;
 
     if(uhow == 0ul)
     {
@@ -25285,6 +26311,11 @@ static int32 lx_openat2_parse_how(unsigned long uhow, uint32 size,
     }
     flags   = (uint32)how[0];
     resolve = (uint32)how[2];
+    if((how[1] & ~07777ull) != 0ull)
+    {
+        return -LX_EINVAL;          /* T143：mode 只允许权限位 + 特殊位 */
+    }
+    mode = (uint32)how[1];
     if((resolve & ~(uint32)(LX_RESOLVE_NO_XDEV | LX_RESOLVE_NO_MAGICLINKS |
                             LX_RESOLVE_NO_SYMLINKS | LX_RESOLVE_BENEATH |
                             LX_RESOLVE_IN_ROOT | LX_RESOLVE_CACHED)) != 0u)
@@ -25305,6 +26336,7 @@ static int32 lx_openat2_parse_how(unsigned long uhow, uint32 size,
     }
     *p_flags   = flags;
     *p_resolve = resolve;
+    *p_mode    = mode;
     return 0;
 }
 
@@ -25314,9 +26346,10 @@ static int32 lx_openat2_core(void *p_ctx, int32 dirfd, unsigned long upath,
     char   path[LX_PATH_MAX];
     uint32 flags = 0u;
     uint32 resolve = 0u;
+    uint32 mode = 0u;
     int32  rc;
 
-    rc = lx_openat2_parse_how(uhow, size, &flags, &resolve);
+    rc = lx_openat2_parse_how(uhow, size, &flags, &resolve, &mode);
     if(rc != 0)
     {
         return rc;
@@ -25336,7 +26369,7 @@ static int32 lx_openat2_core(void *p_ctx, int32 dirfd, unsigned long upath,
     {
         return -LX_ELOOP;
     }
-    return lx_open_core(p_ctx, path, flags);
+    return lx_open_core(p_ctx, path, flags, mode);
 }
 
 static int32 lx_openat2(void *p_ctx)
@@ -26007,6 +27040,32 @@ static int32 lx_utimes_apply(const char *path, uint32 mtime_sec,
 {
     int32 rc;
 
+    /* T143：/dev/shm 命名对象改 mtime 记账（显式时刻，不 touch）；目录本身
+     * 不支持改时间。 */
+    {
+        char  shm_name[LX_SHM_NAME_MAX];
+        int32 sc = lx_shm_classify(path, shm_name, (uint32)sizeof(shm_name));
+        int32 oi;
+
+        if(sc < 0)
+        {
+            return sc;
+        }
+        if(sc == 1)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if(sc == 2)
+        {
+            oi = lx_shm_find(shm_name);
+            if(oi < 0)
+            {
+                return -LX_ENOENT;
+            }
+            s_memfd[oi].mtime = mtime_sec;
+            return 0;
+        }
+    }
     rc = (nofollow != 0u) ? arkrtos_vfs_app_lutimes(path, mtime_sec)
                           : arkrtos_vfs_app_utimes(path, mtime_sec);
     if(rc < 0)
@@ -26121,6 +27180,24 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     {
         /* mtime 不改。VFS 没有 atime 可改，所以这里只剩「确认路径存在」这一
          * 件事：路径不存在时 Linux 回 -ENOENT，不能因为「无事可做」就回 0。 */
+        {
+            char  shm_name[LX_SHM_NAME_MAX];
+            int32 sc = lx_shm_classify(path, shm_name,
+                                       (uint32)sizeof(shm_name));
+
+            if(sc < 0)
+            {
+                return sc;
+            }
+            if(sc == 1)
+            {
+                return 0;
+            }
+            if(sc == 2)
+            {
+                return (lx_shm_find(shm_name) >= 0) ? 0 : -LX_ENOENT;
+            }
+        }
         rc = (nofollow != 0u) ? arkrtos_vfs_app_lstat_meta(path, &meta)
                               : arkrtos_vfs_app_stat_meta(path, &meta);
         return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
@@ -26628,7 +27705,7 @@ static int32 lx_mmap_memfd(void *p_ctx, int32 idx, uint32 len, uint32 prot, uint
         return -LX_EBADF;
     }
     oi = s_fd[idx].pipe;
-    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
+    if((oi >= LX_MEMFD_TOTAL) || (s_memfd[oi].used == 0u))
     {
         return -LX_EBADF;
     }
@@ -34902,6 +35979,15 @@ static int32 lx_memfd_create(void *p_ctx)
     s_memfd[oi].used = 1u;
     s_memfd[oi].refs = 1u;
     s_memfd[oi].maprefs = 0u;
+    s_memfd[oi].named = 0u;
+    s_memfd[oi].unlinked = 0u;
+    s_memfd[oi].nlink = 0u;
+    s_memfd[oi].mode = 0u;
+    s_memfd[oi].uid = 0u;
+    s_memfd[oi].gid = 0u;
+    s_memfd[oi].mtime = 0u;
+    s_memfd[oi].ino = 0u;
+    s_memfd[oi].name[0] = 0;
     s_memfd[oi].size = 0u;
     /* T35：无 ALLOW_SEALING 时初始即 F_SEAL_SEAL（F_GET_SEALS 回 1，不能再加）；
      * 带 ALLOW_SEALING 时初始 0。
@@ -37930,7 +39016,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return rc;
         }
-        return lx_open_core(p_ctx, path, (uint32)lx_uring_le32(sqe + 28));
+        return lx_open_core(p_ctx, path, (uint32)lx_uring_le32(sqe + 28), (uint32)lx_uring_le32(sqe + 24));
     }
     case LX_URING_OP_STATX:
     {
@@ -38026,8 +39112,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             uint32 hf = 0u;
             uint32 hr = 0u;
+            uint32 hm = 0u;
             int32  hrc = lx_openat2_parse_how((unsigned long)off, len,
-                                              &hf, &hr);
+                                              &hf, &hr, &hm);
 
             if(hrc != 0)
             {
@@ -58334,6 +59421,13 @@ void arkrtos_linux_abi_reset(void)
     for(slot = 0u; slot < (uint32)LX_PROC_MAX; slot++)
     {
         lx_proc_zero(slot);
+    }
+    /* T143：/dev/shm 命名对象随镜像作废：fd 表与映射引用上面已逐槽归还，
+     * 但「名字还在」的对象按回收规则会留下来；换镜像时名字也该消失，
+     * 否则下一个程序能打开上一个程序留在 /dev/shm 里的对象。 */
+    for(i = 0u; i < (uint32)LX_MEMFD_TOTAL; i++)
+    {
+        lx_memfd_zero(i);
     }
     /* T38：换镜像时打开文件描述表整表作废（上面逐槽退还后已全空，这里兜底
      * SCM 在途快照等没有槽可还的引用）。 */

@@ -87375,6 +87375,872 @@ static void t_t141(t_ctx *c)
     g_write_rc = 0;
 }
 
+/* T143：/dev/shm 命名共享内存（shm_open 落点）——目录本身、对象 CRUD、
+ * 权限/属主/时间、access、mkdirat/symlinkat/mknodat/linkat/renameat/chdir、
+ * openat2 mode 透传；mmap 共享/私有快照在 FILEMAP 档。 */
+static int32 t143_open(t_ctx *c, const char *path, unsigned long flags,
+                       unsigned long mode)
+{
+    u_put_str(T_PATH_OFF, path);
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               flags, mode);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static int32 t143_statx(t_ctx *c, const char *path)
+{
+    u_put_str(T_PATH_OFF, path);
+    (void)call5(c, T_NR_STATX, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0UL, 0UL, u_ptr(T_STAT_OFF));
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static void t143_dent(uint32 off, const char *name, uint32 dtype,
+                      unsigned long long ino, unsigned long long doff,
+                      uint32 reclen, const char *what)
+{
+    uint32 base = T_DIRENT_OFF + off;
+
+    ck(((uint32)u_get32(base + 16u) & 0xFFFFu) == reclen, what);
+    ck((uint32)u_get8(base + 18u) == dtype, what);
+    ck(u_get64(base) == ino, what);
+    ck(u_get64(base + 8u) == doff, what);
+    ck(strcmp((const char *)&g_user[base + 19u], name) == 0, what);
+}
+
+static void t_t143(t_ctx *c)
+{
+    uint8  rbuf[8];
+    uint32 saved_ms;
+    uint32 saved_step;
+    char   lname[96];
+    char   nm[32];
+    uint32 i;
+
+    saved_ms = g_ms;
+    saved_step = g_ms_step;
+    g_ms = 1234567u;
+    g_ms_step = 0u;
+
+    /* ============ 1. /dev/shm 目录本身（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    ck(t143_statx(c, "/dev/shm") == 0, "T143 statx /dev/shm 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 0u), 0x75FUL, "T143 /dev/shm statx mask 0x75F");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 4u), 4096UL, "T143 /dev/shm blksize 4096");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u), 2UL, "T143 /dev/shm nlink 2");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 0UL, "T143 /dev/shm uid 0");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 0UL, "T143 /dev/shm gid 0");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFDIR | 0x3FFu), "T143 /dev/shm mode S_IFDIR|01777");
+    ck(u_get64(T_STAT_OFF + 32u) == t_ino_of("/dev/shm"), "T143 /dev/shm ino 为路径哈希");
+    ck(u_get64(T_STAT_OFF + 40u) == 0ull, "T143 /dev/shm size 0");
+    ck(u_get64(T_STAT_OFF + 48u) == 0ull, "T143 /dev/shm blocks 0");
+    ck(u_get64(T_STAT_OFF + 112u) == 0ull, "T143 /dev/shm mtime 0");
+
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "T143 newfstatat /dev/shm 成功");
+    ck_u((unsigned long)t_st_mode(T_STAT_OFF),
+         (unsigned long)(T_ST_IFDIR | 0x3FFu), "T143 newfstatat /dev/shm mode");
+    ck_u((unsigned long)t_st_nlink(T_STAT_OFF), 2UL, "T143 newfstatat /dev/shm nlink 2");
+    ck(t_st_size(T_STAT_OFF) == 0ull, "T143 newfstatat /dev/shm size 0");
+    ck(t_st_ino(T_STAT_OFF) == t_ino_of("/dev/shm"), "T143 newfstatat /dev/shm ino");
+
+    ck(t143_open(c, "/dev/shm", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 open /dev/shm O_RDONLY 拿 fd 3");
+    ck(t143_open(c, "/dev/shm", (unsigned long)T_O_WRONLY, 0UL) == -T_EISDIR,
+       "T143 open /dev/shm O_WRONLY -> -EISDIR");
+    ck(t143_open(c, "/dev/shm", (unsigned long)(T_O_RDONLY | T_O_CREAT), 0600UL) == -T_EISDIR,
+       "T143 open /dev/shm O_RDONLY|O_CREAT -> -EISDIR");
+    ck(t143_open(c, "/dev/shm", (unsigned long)(T_O_RDONLY | T_O_CREAT | 0x80u), 0600UL) == -T_EEXIST,
+       "T143 open /dev/shm O_CREAT|O_EXCL -> -EEXIST");
+    ck(t143_open(c, "/dev/shm", (unsigned long)(T_O_RDONLY | T_O_TRUNC), 0UL) == -T_EISDIR,
+       "T143 open /dev/shm O_TRUNC -> -EISDIR");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close 目录 fd 3");
+    ck(t143_open(c, "/dev/shm/", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 open /dev/shm/ 尾斜杠拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close /dev/shm/ fd");
+    ck(t143_open(c, "/dev/shm//", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 open /dev/shm// 多斜杠拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close /dev/shm// fd");
+
+    ck(t143_statx(c, "/dev/shmx") == 0, "T143 statx /dev/shmx 走 VFS 桩成功");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "T143 /dev/shmx 仍是 VFS 桩 mode");
+    ck(u_get64(T_STAT_OFF + 32u) == t_ino_of("/dev/shmx"),
+       "T143 /dev/shmx ino 走 VFS 桩路径哈希");
+
+    ck(t143_open(c, "/dev/shm", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 空目录 getdents 前 open 目录拿 fd 3");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 48, "T143 空目录 getdents 出 . 与 .. 共 48 字节");
+    t143_dent(0u, ".", 4u, t_ino_of("/dev/shm"), 1ull, 24u, "T143 getdents 条目 .");
+    t143_dent(24u, "..", 4u, t_ino_of("/dev"), 2ull, 24u, "T143 getdents 条目 ..");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 0, "T143 空目录 getdents 到 EOF 回 0");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 31UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 getdents count<32 -> -EINVAL");
+    (void)call(c, T_NR_GETDENTS64, 3UL, 0UL, 256UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T143 getdents ubuf=0 -> -EFAULT");
+    (void)call(c, T_NR_GETDENTS64, 99UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, -T_EBADF, "T143 getdents 坏 fd 99 -> -EBADF");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close 空目录 fd 3");
+
+    /* ============ 2. 创建/打开/读写/stat/截断/名长（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_UMASK, 022UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 umask(022) -> 0");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_CREAT | T_O_RDWR), 0666UL) == 3,
+       "T143 open /dev/shm/a O_CREAT|O_RDWR 拿 fd 3");
+    ck(t143_statx(c, "/dev/shm/a") == 0, "T143 statx /dev/shm/a 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 0u), 0x75FUL, "T143 对象 statx mask 0x75F");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u), 1UL, "T143 对象 nlink 1");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 0UL, "T143 对象 uid 0");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 0UL, "T143 对象 gid 0");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "T143 对象 mode 0666&~022=0644");
+    ck(u_get64(T_STAT_OFF + 32u) == (unsigned long long)(uint32)t_ino_of("/dev/shm/a"),
+       "T143 对象 ino 为创建路径哈希低 32 位");
+    ck(u_get64(T_STAT_OFF + 40u) == 0ull, "T143 对象 size 0");
+    ck(u_get64(T_STAT_OFF + 48u) == 0ull, "T143 对象 blocks 0");
+    ck(u_get64(T_STAT_OFF + 112u) == 1234ull, "T143 对象 mtime 为开机秒 1234");
+
+    u_put_str(T_DATA_OFF, "hello");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "T143 write hello -> 5");
+    ck(t143_statx(c, "/dev/shm/a") == 0, "T143 写后 statx 成功");
+    ck(u_get64(T_STAT_OFF + 40u) == 5ull, "T143 写后 size 5");
+    ck(u_get64(T_STAT_OFF + 48u) == 1ull, "T143 写后 blocks 1");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close fd 3");
+
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 重开 O_RDONLY 拿 fd 3");
+    memset(rbuf, 0, sizeof(rbuf));
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 5, "T143 O_RDONLY read 5 字节");
+    u_get(T_DATA_OFF, rbuf, 5u);
+    ck(memcmp(rbuf, "hello", 5u) == 0, "T143 读回 hello");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T143 读到 EOF 回 0");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "T143 O_RDONLY 写 -> -EBADF");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close O_RDONLY fd 3");
+
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)T_O_WRONLY, 0UL) == 3,
+       "T143 开 O_WRONLY 拿 fd 3");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "T143 O_WRONLY 读 -> -EBADF");
+    u_put_str(T_DATA_OFF, "world");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "T143 O_WRONLY write world -> 5");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close O_WRONLY fd 3");
+
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_CREAT | T_O_RDWR | 0x80u), 0600UL) == -T_EEXIST,
+       "T143 已存在 O_CREAT|O_EXCL -> -EEXIST");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_RDONLY | T_O_TRUNC), 0UL) == 3,
+       "T143 O_RDONLY|O_TRUNC 打开成功拿 fd 3");
+    ck(t143_statx(c, "/dev/shm/a") == 0, "T143 O_RDONLY|O_TRUNC 后 statx");
+    ck(u_get64(T_STAT_OFF + 40u) == 5ull, "T143 O_RDONLY|O_TRUNC 不截断 size 仍 5");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close O_RDONLY|O_TRUNC fd");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_RDWR | T_O_TRUNC), 0UL) == 3,
+       "T143 O_RDWR|O_TRUNC 打开成功拿 fd 3");
+    ck(t143_statx(c, "/dev/shm/a") == 0, "T143 O_RDWR|O_TRUNC 后 statx");
+    ck(u_get64(T_STAT_OFF + 40u) == 0ull, "T143 O_RDWR|O_TRUNC 截断 size 0");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close O_RDWR|O_TRUNC fd");
+
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_RDONLY | T_O_DIRECTORY), 0UL) == -T_ENOTDIR,
+       "T143 对象 O_DIRECTORY -> -ENOTDIR");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_TMPFILE | T_O_RDWR), 0600UL) == -T_EOPNOTSUPP,
+       "T143 O_TMPFILE -> -EOPNOTSUPP");
+    ck(t143_open(c, "/dev/shm/zz", (unsigned long)T_O_RDONLY, 0UL) == -T_ENOENT,
+       "T143 打开不存在对象 -> -ENOENT");
+    ck(t143_statx(c, "/dev/shm/zz") == -T_ENOENT, "T143 statx 不存在对象 -> -ENOENT");
+
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 只读打开准备 ftruncate 拿 fd 3");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 16UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 只读 fd ftruncate -> -EINVAL");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close 只读 fd 3");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)T_O_RDWR, 0UL) == 3,
+       "T143 读写打开准备 ftruncate 拿 fd 3");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 16UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 ftruncate 16 -> 0");
+    ck(t143_statx(c, "/dev/shm/a") == 0, "T143 ftruncate 后 statx");
+    ck(u_get64(T_STAT_OFF + 40u) == 16ull, "T143 ftruncate 后 size 16");
+    ck(u_get64(T_STAT_OFF + 48u) == 1ull, "T143 ftruncate 后 blocks 1");
+    memset(&g_user[T_DATA_OFF], 0xFF, 16u);
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T_DATA_OFF), 4UL, 12UL);
+    ck_ret(c, 4, "T143 pread64 尾部补零区 -> 4");
+    ck(u_get32(T_DATA_OFF) == 0u, "T143 扩容补零区全 0");
+    u_put_str(T_DATA_OFF, "q");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T_DATA_OFF), 1UL, 4096UL);
+    ck_ret(c, -T_ENOSPC, "T143 pwrite64 到 4096 边界 -> -ENOSPC");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 4096UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 ftruncate 4096 -> 0");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 4097UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 ftruncate 4097 超上限 -> -EINVAL");
+    (void)call(c, T_NR_FCNTL, 3UL, (unsigned long)T82_F_GET_SEALS, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 命名对象 F_GET_SEALS -> -EINVAL");
+    (void)call(c, T_NR_FCNTL, 3UL, (unsigned long)T82_F_ADD_SEALS, 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 命名对象 F_ADD_SEALS -> -EINVAL");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close fd 3");
+
+    memcpy(lname, "/dev/shm/", 9u);
+    for(i = 0u; i < 63u; i++)
+    {
+        lname[9u + i] = 'n';
+    }
+    lname[9u + 63u] = 0;
+    ck(t143_open(c, lname, (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 63 字符名对象创建成功拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 close 63 字符名对象 fd");
+    lname[9u + 63u] = 'n';
+    lname[9u + 64u] = 0;
+    ck(t143_open(c, lname, (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == -T_ENAMETOOLONG,
+       "T143 64 字符名 -> -ENAMETOOLONG");
+
+    /* ============ 3. 目录列举 / unlink / 槽位上限（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 3a 建 a 拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3a close a");
+    ck(t143_open(c, "/dev/shm/b", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 3a 建 b 拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3a close b");
+    ck(t143_open(c, "/dev/shm", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 3a open 目录拿 fd 3");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 96, "T143 getdents 出 ., .., a, b 共 96 字节");
+    t143_dent(0u, ".", 4u, t_ino_of("/dev/shm"), 1ull, 24u, "T143 3a 条目 .");
+    t143_dent(24u, "..", 4u, t_ino_of("/dev"), 2ull, 24u, "T143 3a 条目 ..");
+    t143_dent(48u, "a", 8u, (unsigned long long)(uint32)t_ino_of("/dev/shm/a"),
+              3ull, 24u, "T143 3a 条目 a");
+    t143_dent(72u, "b", 8u, (unsigned long long)(uint32)t_ino_of("/dev/shm/b"),
+              4ull, 24u, "T143 3a 条目 b");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 0, "T143 3a getdents 到 EOF 回 0");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3a close 目录 fd");
+
+    u_put_str(T_PATH_OFF, "/dev/shm/a");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T143 unlink /dev/shm/a -> 0");
+    ck(t143_statx(c, "/dev/shm/a") == -T_ENOENT, "T143 unlink 后 statx a -> -ENOENT");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)T_O_RDONLY, 0UL) == -T_ENOENT,
+       "T143 unlink 后 open a -> -ENOENT");
+    u_put_str(T_PATH_OFF, "/dev/shm/a");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 重复 unlink a -> -ENOENT");
+
+    ck(t143_open(c, "/dev/shm/b", (unsigned long)T_O_RDWR, 0UL) == 3,
+       "T143 3a open b O_RDWR 拿 fd 3");
+    u_put_str(T_DATA_OFF, "hi");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T143 3a write b hi -> 2");
+    u_put_str(T_PATH_OFF, "/dev/shm/b");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T143 unlink 已开 b -> 0");
+    ck(t143_statx(c, "/dev/shm/b") == -T_ENOENT, "T143 unlink 后 statx b -> -ENOENT");
+    u_put_str(T_DATA_OFF, "ok");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T143 unlink 后已开 fd pwrite64 -> 2");
+    memset(rbuf, 0, sizeof(rbuf));
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 2, "T143 unlink 后已开 fd pread64 -> 2");
+    u_get(T_DATA_OFF, rbuf, 2u);
+    ck(rbuf[0] == 'o' && rbuf[1] == 'k', "T143 unlink 后已开 fd 读到 ok");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3a close b fd 3");
+
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_AT_REMOVEDIR, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 unlinkat 不存在对象 AT_REMOVEDIR -> -ENOENT");
+    ck(t143_open(c, "/dev/shm/c", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 3a 建 c 拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3a close c");
+    u_put_str(T_PATH_OFF, "/dev/shm/c");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_AT_REMOVEDIR, 0UL);
+    ck_ret(c, -T_ENOTDIR, "T143 unlinkat 对象 AT_REMOVEDIR -> -ENOTDIR");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EISDIR, "T143 unlinkat /dev/shm 无 REMOVEDIR -> -EISDIR");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_AT_REMOVEDIR, 0UL);
+    ck_ret(c, -T_EBUSY, "T143 unlinkat /dev/shm AT_REMOVEDIR -> -EBUSY");
+
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    memcpy(nm, "/dev/shm/c0", 12u);
+    for(i = 0u; i < 8u; i++)
+    {
+        nm[10u] = (char)('0' + (int)i);
+        ck(t143_open(c, nm, (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+           "T143 槽满前 8 个命名对象逐个创建");
+        (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T143 槽满循环 close");
+    }
+    ck(t143_open(c, "/dev/shm/c8", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == -T_ENFILE,
+       "T143 第 9 个命名对象 -> -ENFILE");
+    u_put_str(T_PATH_OFF, "t143m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T143 槽满时 memfd_create 第 1 个仍拿 fd 3");
+    u_put_str(T_PATH_OFF, "t143m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T143 槽满时 memfd_create 第 2 个仍拿 fd 4");
+    u_put_str(T_PATH_OFF, "t143m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T143 memfd 匿名槽用尽 -> -ENFILE");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 槽满 close 匿名 fd 3");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 槽满 close 匿名 fd 4");
+    u_put_str(T_PATH_OFF, "/dev/shm/c0");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T143 槽满后 unlink c0 腾出槽位");
+    ck(t143_open(c, "/dev/shm/c8", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 腾槽后建第 9 个对象成功拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 槽满收尾 close fd 3");
+
+    /* ============ 3b. 63 字符名目录条目（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    memcpy(lname, "/dev/shm/", 9u);
+    for(i = 0u; i < 63u; i++)
+    {
+        lname[9u + i] = 'n';
+    }
+    lname[9u + 63u] = 0;
+    ck(t143_open(c, lname, (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 3b 建 63 字符名对象拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3b close 对象 fd");
+    ck(t143_open(c, "/dev/shm", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 3b open 目录拿 fd 3");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 136, "T143 63 字符名 getdents 共 136 字节");
+    t143_dent(0u, ".", 4u, t_ino_of("/dev/shm"), 1ull, 24u, "T143 3b 条目 .");
+    t143_dent(24u, "..", 4u, t_ino_of("/dev"), 2ull, 24u, "T143 3b 条目 ..");
+    t143_dent(48u, lname + 9, 8u, (unsigned long long)(uint32)t_ino_of(lname),
+              3ull, 88u, "T143 3b 63 字符名条目 reclen 88");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 0, "T143 3b 到 EOF 回 0");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3b close 目录 fd");
+
+    /* ============ 3c. 小缓冲分次取（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    memcpy(lname, "/dev/shm/", 9u);
+    for(i = 0u; i < 63u; i++)
+    {
+        lname[9u + i] = 'n';
+    }
+    lname[9u + 63u] = 0;
+    ck(t143_open(c, lname, (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 3c 建 63 字符名对象拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3c close 对象 fd");
+    ck(t143_open(c, "/dev/shm", (unsigned long)T_O_RDONLY, 0UL) == 3,
+       "T143 3c open 目录拿 fd 3");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    ck_ret(c, 48, "T143 小缓冲 64 字节只装得下 . 与 ..");
+    t143_dent(0u, ".", 4u, t_ino_of("/dev/shm"), 1ull, 24u, "T143 3c 条目 .");
+    t143_dent(24u, "..", 4u, t_ino_of("/dev"), 2ull, 24u, "T143 3c 条目 ..");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 一条都放不下 -> -EINVAL");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 128UL, 0UL);
+    ck_ret(c, 88, "T143 游标复位后 128 字节拿到 63 字符名条目 88 字节");
+    t143_dent(0u, lname + 9, 8u, (unsigned long long)(uint32)t_ino_of(lname),
+              3ull, 88u, "T143 3c 长名条目从缓冲头写起");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 128UL, 0UL);
+    ck_ret(c, 0, "T143 3c 到 EOF 回 0");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 31UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 count 31 < 32 -> -EINVAL");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 3c close 目录 fd");
+
+    /* ============ 4. 权限 / 属主 / 时间（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    ck(t143_open(c, "/dev/shm/p", (unsigned long)(T_O_CREAT | T_O_RDWR), 0644UL) == 3,
+       "T143 4 建 /dev/shm/p 0644 拿 fd 3");
+    (void)call(c, T_NR_FCHMOD, 3UL, 0600UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 fchmod 0600 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchmod 后 statx 成功");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | 0600u), "T143 fchmod 后 mode 0600");
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call5(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0640UL, (unsigned long)T_AT_SYMLINK_NOFOLLOW, 0UL);
+    ck_ret(c, 0, "T143 fchmodat2 NOFOLLOW 0640 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchmodat2 NOFOLLOW 后 statx");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | 0640u), "T143 fchmodat2 NOFOLLOW 后 mode 0640");
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call5(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0600UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 fchmodat2 flags=0 0600 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchmodat2 flags=0 后 statx");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | 0600u), "T143 fchmodat2 flags=0 后 mode 0600");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call5(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0755UL, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 fchmodat2 目录 -> -EOPNOTSUPP");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call5(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0644UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 fchmodat2 不存在对象 -> -ENOENT");
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call5(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0644UL, (unsigned long)T_AT_EMPTY_PATH, 0UL);
+    ck_ret(c, -T_EINVAL, "T143 fchmodat2 未知 flags -> -EINVAL");
+
+    (void)call(c, T_NR_FCHOWN, 3UL, 13UL, 14UL, 0UL);
+    ck_ret(c, 0, "T143 fchown 13:14 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchown 后 statx 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 13UL, "T143 fchown 后 uid 13");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 14UL, "T143 fchown 后 gid 14");
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                21UL, 22UL, 0UL);
+    ck_ret(c, 0, "T143 fchownat 21:22 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchownat 后 statx 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 21UL, "T143 fchownat 后 uid 21");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 22UL, "T143 fchownat 后 gid 22");
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0xFFFFFFFFUL, 23UL, 0UL);
+    ck_ret(c, 0, "T143 fchownat uid=-1 只改 gid -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchownat uid=-1 后 statx 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 21UL, "T143 fchownat uid=-1 不动 uid");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 23UL, "T143 fchownat uid=-1 改 gid 23");
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                24UL, 0xFFFFFFFFUL, 0UL);
+    ck_ret(c, 0, "T143 fchownat gid=-1 只改 uid -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchownat gid=-1 后 statx 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 24UL, "T143 fchownat gid=-1 改 uid 24");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 23UL, "T143 fchownat gid=-1 不动 gid");
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_FCHOWNAT, 3UL, u_ptr(T_PATH_OFF), 31UL, 32UL,
+                (unsigned long)T_AT_EMPTY_PATH);
+    ck_ret(c, 0, "T143 fchownat 空路径 AT_EMPTY_PATH 改 fd 对象 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 fchownat 空路径后 statx 成功");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 31UL, "T143 fchownat 空路径 uid 31");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 32UL, "T143 fchownat 空路径 gid 32");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                1UL, 1UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 fchownat 目录 -> -EOPNOTSUPP");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                1UL, 1UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 fchownat 不存在对象 -> -ENOENT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                1UL, 1UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 fchownat 空路径无 AT_EMPTY_PATH -> -ENOENT");
+
+    t_ts_put(T_TIME_OFF, 100LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 200LL, 0LL);
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T143 utimensat 显式时刻 -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 utimensat 后 statx 成功");
+    ck(u_get64(T_STAT_OFF + 112u) == 200ull, "T143 utimensat mtime 200");
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, (long long)T_UTIME_OMIT);
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T143 utimensat UTIME_OMIT -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 UTIME_OMIT 后 statx 成功");
+    ck(u_get64(T_STAT_OFF + 112u) == 200ull, "T143 UTIME_OMIT 不改 mtime");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "T143 UTIME_OMIT 不存在对象 -> -ENOENT");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T143 UTIME_OMIT 目录 -> 0");
+    g_ms = 9000u;
+    g_ms_step = 0u;
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, (long long)T_UTIME_NOW);
+    u_put_str(T_PATH_OFF, "/dev/shm/p");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T143 utimensat UTIME_NOW -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 UTIME_NOW 后 statx 成功");
+    ck(u_get64(T_STAT_OFF + 112u) == 9ull, "T143 UTIME_NOW 取墙钟 9 秒");
+    g_ms = 12000u;
+    g_ms_step = 0u;
+    u_put_str(T_DATA_OFF, "x");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T143 pwrite64 触发 touch -> 1");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 pwrite64 后 statx 成功");
+    ck(u_get64(T_STAT_OFF + 112u) == 12ull, "T143 pwrite64 后 mtime 12");
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 300LL, 0LL);
+    (void)call(c, T_NR_UTIMENSAT, 3UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T143 futimens(pathname=NULL) -> 0");
+    ck(t143_statx(c, "/dev/shm/p") == 0, "T143 futimens 后 statx 成功");
+    ck(u_get64(T_STAT_OFF + 112u) == 300ull, "T143 futimens mtime 300");
+    (void)call(c, T_NR_UTIMENSAT, 3UL, 0UL, u_ptr(T_TIME_OFF),
+               (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, -T_EINVAL, "T143 futimens 带 AT_SYMLINK_NOFOLLOW -> -EINVAL");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 utimensat 显式时刻对目录 -> -EOPNOTSUPP");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "T143 utimensat 显式时刻对不存在对象 -> -ENOENT");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 4 close fd 3");
+
+    /* ============ 5. access / faccessat2（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    ck(t143_open(c, "/dev/shm/x", (unsigned long)(T_O_CREAT | T_O_RDWR), 0644UL) == 3,
+       "T143 5 建 /dev/shm/x 0644 拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 5 close x");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, 0, "T143 faccessat /dev/shm F_OK -> 0");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_R_OK, 0UL);
+    ck_ret(c, 0, "T143 faccessat x R_OK -> 0");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_X_OK, 0UL);
+    ck_ret(c, -T_EACCES, "T143 faccessat x X_OK 0644 -> -EACCES");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call5(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0755UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 5 fchmodat2 x 0755 -> 0");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_X_OK, 0UL);
+    ck_ret(c, 0, "T143 faccessat x X_OK 0755 -> 0");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 faccessat 不存在对象 -> -ENOENT");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_R_OK, 0UL);
+    ck_ret(c, 0, "T143 faccessat2 x R_OK -> 0");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_X_OK, 0UL);
+    ck_ret(c, 0, "T143 faccessat2 x X_OK -> 0");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 faccessat2 不存在对象 -> -ENOENT");
+    u_put_str(T_PATH_OFF, "/dev/shm/x");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0x400UL);
+    ck_ret(c, -T_EINVAL, "T143 faccessat2 未知 flags -> -EINVAL");
+
+    /* ============ 6. mkdirat/symlinkat/mknodat/linkat/renameat/chdir（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0755UL, 0UL);
+    ck_ret(c, -T_EEXIST, "T143 mkdirat /dev/shm -> -EEXIST");
+    u_put_str(T_PATH_OFF, "/dev/shm/newdir");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0755UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 mkdirat /dev/shm/newdir -> -EOPNOTSUPP");
+    ck(t143_open(c, "/dev/shm/a", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 6 建 /dev/shm/a 拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 6 close a");
+    u_put_str(T_PATH_OFF, "/dev/shm/a");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0755UL, 0UL);
+    ck_ret(c, -T_EEXIST, "T143 mkdirat 已存在对象 -> -EEXIST");
+
+    u_put_str(T_DATA_OFF, "tgt");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_DATA_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EEXIST, "T143 symlinkat /dev/shm -> -EEXIST");
+    u_put_str(T_DATA_OFF, "tgt");
+    u_put_str(T_PATH_OFF, "/dev/shm/a");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_DATA_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EEXIST, "T143 symlinkat 已存在对象 -> -EEXIST");
+    u_put_str(T_DATA_OFF, "tgt");
+    u_put_str(T_PATH_OFF, "/dev/shm/newlink");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_DATA_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 symlinkat 新名字 -> -EOPNOTSUPP");
+    u_put_str(T_DATA_OFF, "");
+    u_put_str(T_PATH_OFF, "/dev/shm/newlink");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_DATA_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "T143 symlinkat 空目标 -> -ENOENT");
+
+    u_put_str(T_PATH_OFF, "/dev/shm/a");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFREG | T_ST_0644), 0UL);
+    ck_ret(c, -T_EEXIST, "T143 mknodat 已存在对象 -> -EEXIST");
+    u_put_str(T_PATH_OFF, "/dev/shm/node");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFREG | T_ST_0644), 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 mknodat 新名字 -> -EOPNOTSUPP");
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFREG | T_ST_0644), 0UL);
+    ck_ret(c, -T_EEXIST, "T143 mknodat /dev/shm -> -EEXIST");
+
+    u_put_str(T_OLD_OFF, "/dev/shm/a");
+    u_put_str(T_PATH_OFF, "/dev/shm/b");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 linkat 对象到新名字 -> -EOPNOTSUPP");
+    u_put_str(T_OLD_OFF, "/dev/shm/a");
+    u_put_str(T_PATH_OFF, "/dev/shm/a");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EEXIST, "T143 linkat 目标已存在 -> -EEXIST");
+    u_put_str(T_OLD_OFF, "/dev/shm/zz");
+    u_put_str(T_PATH_OFF, "/dev/shm/b");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "T143 linkat 源不存在 -> -ENOENT");
+    u_put_str(T_OLD_OFF, "/dev/shm/a");
+    u_put_str(T_PATH_OFF, "/x");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EXDEV, "T143 linkat shm 到 /x -> -EXDEV");
+    u_put_str(T_OLD_OFF, "/dev/shm");
+    u_put_str(T_PATH_OFF, "/x");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EPERM, "T143 linkat 目录 -> -EPERM");
+    u_put_str(T_OLD_OFF, "/dev/shm/a");
+    u_put_str(T_PATH_OFF, "/dev/shm/b");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 1UL);
+    ck_ret(c, -T_EINVAL, "T143 linkat 未知 flags -> -EINVAL");
+
+    u_put_str(T_OLD_OFF, "/dev/shm/a");
+    u_put_str(T_PATH_OFF, "/dev/shm/c");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+               (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF));
+    ck_ret(c, 0, "T143 renameat a -> c -> 0");
+    ck(t143_statx(c, "/dev/shm/a") == -T_ENOENT, "T143 rename 后旧名 a -> -ENOENT");
+    ck(t143_statx(c, "/dev/shm/c") == 0, "T143 rename 后新名 c statx 成功");
+    ck(u_get64(T_STAT_OFF + 32u) == (unsigned long long)(uint32)t_ino_of("/dev/shm/a"),
+       "T143 rename 不改对象 ino");
+    u_put_str(T_OLD_OFF, "/dev/shm/c");
+    u_put_str(T_PATH_OFF, "/dev/shm/c");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+               (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF));
+    ck_ret(c, 0, "T143 renameat 同名 -> 0");
+    ck(t143_open(c, "/dev/shm/d", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 6 建 d 拿 fd 3");
+    u_put_str(T_DATA_OFF, "old");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T143 6 write d old -> 3");
+    u_put_str(T_OLD_OFF, "/dev/shm/c");
+    u_put_str(T_PATH_OFF, "/dev/shm/d");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+               (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF));
+    ck_ret(c, 0, "T143 renameat c -> d 替换已存在目标 -> 0");
+    ck(t143_statx(c, "/dev/shm/c") == -T_ENOENT, "T143 替换后旧名 c -> -ENOENT");
+    ck(t143_statx(c, "/dev/shm/d") == 0, "T143 替换后 d statx 成功");
+    ck(u_get64(T_STAT_OFF + 32u) == (unsigned long long)(uint32)t_ino_of("/dev/shm/a"),
+       "T143 替换后 d 是 c 的对象（ino 不变）");
+    u_put_str(T_DATA_OFF, "X");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "T143 被替换旧对象已开 fd 仍可 pwrite64 -> 1");
+    memset(rbuf, 0, sizeof(rbuf));
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 3, "T143 被替换旧对象已开 fd 仍可 pread64 -> 3");
+    u_get(T_DATA_OFF, rbuf, 3u);
+    ck(rbuf[0] == 'X' && rbuf[1] == 'l' && rbuf[2] == 'd',
+       "T143 被替换旧对象读到 Xld");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 6 close 旧对象 fd 3");
+    u_put_str(T_OLD_OFF, "/dev/shm/d");
+    u_put_str(T_PATH_OFF, "/x");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+               (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF));
+    ck_ret(c, -T_EXDEV, "T143 renameat shm 到 /x -> -EXDEV");
+    u_put_str(T_OLD_OFF, "/dev/shm");
+    u_put_str(T_PATH_OFF, "/dev/shm/e");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+               (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF));
+    ck_ret(c, -T_EBUSY, "T143 renameat 目录本身 -> -EBUSY");
+    u_put_str(T_OLD_OFF, "/dev/shm/zz");
+    u_put_str(T_PATH_OFF, "/dev/shm/e");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+               (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF));
+    ck_ret(c, -T_ENOENT, "T143 renameat 源不存在 -> -ENOENT");
+    u_put_str(T_OLD_OFF, "/dev/shm/d");
+    u_put_str(T_PATH_OFF, "/dev/shm/e");
+    (void)call5(c, T_NR_RENAMEAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_OLD_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 1UL);
+    ck_ret(c, -T_EINVAL, "T143 renameat2 非 0 flags -> -EINVAL");
+
+    u_put_str(T_PATH_OFF, "/dev/shm");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 chdir /dev/shm -> 0");
+    memset(&g_user[T_DATA_OFF], 0, 64u);
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 9, "T143 getcwd 返回 9（含 NUL）");
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/dev/shm") == 0,
+       "T143 getcwd 为 /dev/shm");
+    u_put_str(T_PATH_OFF, "/dev/shm/d");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "T143 chdir 命名对象 -> -ENOTDIR");
+    u_put_str(T_PATH_OFF, "/dev/shm/zz");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T143 chdir 不存在对象 -> -ENOENT");
+    g_stat_rc = 0;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 chdir / 恢复 -> 0");
+    memset(&g_user[T_DATA_OFF], 0, 64u);
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "T143 getcwd / 返回 2");
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/") == 0, "T143 getcwd 为 /");
+
+    /* ============ 7. openat2 mode 透传（全档） ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    u_put64(T_DATA_OFF, (unsigned long long)(T_O_CREAT | T_O_RDWR));
+    u_put64(T_DATA_OFF + 8u, 0600ull);
+    u_put64(T_DATA_OFF + 16u, 0ull);
+    u_put_str(T_PATH_OFF, "/dev/shm/o2");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, 3, "T143 openat2 O_CREAT|O_RDWR mode 0600 建 /dev/shm/o2 拿 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 7 close o2");
+    ck(t143_statx(c, "/dev/shm/o2") == 0, "T143 7 statx o2 成功");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | 0600u), "T143 openat2 mode 0600 透传到对象");
+    u_put64(T_DATA_OFF, (unsigned long long)(T_O_CREAT | T_O_RDWR));
+    u_put64(T_DATA_OFF + 8u, 0x10000ull);
+    u_put64(T_DATA_OFF + 16u, 0ull);
+    u_put_str(T_PATH_OFF, "/dev/shm/o3");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EINVAL, "T143 openat2 mode 高位非权限位 -> -EINVAL");
+    u_put64(T_DATA_OFF, (unsigned long long)(T_O_TMPFILE | T_O_RDWR));
+    u_put64(T_DATA_OFF + 8u, 0600ull);
+    u_put64(T_DATA_OFF + 16u, 0ull);
+    u_put_str(T_PATH_OFF, "/dev/shm/o4");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T143 openat2 O_TMPFILE 到 /dev/shm -> -EOPNOTSUPP");
+    u_put64(T_DATA_OFF, (unsigned long long)(T_O_CREAT | T_O_RDWR | 0x80u));
+    u_put64(T_DATA_OFF + 8u, 0600ull);
+    u_put64(T_DATA_OFF + 16u, 0ull);
+    u_put_str(T_PATH_OFF, "/dev/shm/o2");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EEXIST, "T143 openat2 O_CREAT|O_EXCL 已存在 -> -EEXIST");
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* ============ 8. FILEMAP 档：命名对象的文件映射 ============ */
+    fresh(c);
+    t141_reset();
+    arkrtos_current_task_id = 7;
+    ck(t143_open(c, "/dev/shm/m", (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL) == 3,
+       "T143 8 建 /dev/shm/m 拿 fd 3");
+    u_put_str(T_DATA_OFF, "abc");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T143 8 write abc -> 3");
+    {
+        unsigned long ma;
+
+        ma = t82_map(c, 3, 4096UL,
+                     (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                     (unsigned long)T_MAP_PRIVATE, 0UL);
+        ck((ma >= U_BASE) && (ma < (U_BASE + (unsigned long)U_SIZE)),
+           "T143 8 命名对象 MAP_PRIVATE 映射落在堆窗口");
+        ck(g_user[ma - U_BASE] == (uint8)'a' &&
+           g_user[ma - U_BASE + 1u] == (uint8)'b' &&
+           g_user[ma - U_BASE + 2u] == (uint8)'c',
+           "T143 8 私有映射读到对象内容 abc");
+        ck(g_user[ma - U_BASE + 10u] == 0u, "T143 8 私有映射对象尾后补零");
+        g_user[ma - U_BASE] = (uint8)'X';
+        ck(t82_pr(c, 3, 3UL, 0UL) == 3, "T143 8 私有映射改后对象读回 3");
+        ck(u_get8(T82_RD) == (uint32)'a', "T143 8 私有映射改字节不回写对象");
+        ck(t82_unmap(c, ma, 4096UL) == 0, "T143 8 munmap 私有映射 -> 0");
+    }
+    {
+        unsigned long ma;
+
+        ma = t82_map(c, 3, 4096UL, (unsigned long)T_PROT_READ,
+                     (unsigned long)T_MAP_PRIVATE, 0UL);
+        ck((ma >= U_BASE) && (ma < (U_BASE + (unsigned long)U_SIZE)),
+           "T143 8 只读私有映射落在堆窗口");
+        ck(g_user[ma - U_BASE] == (uint8)'a' &&
+           g_user[ma - U_BASE + 2u] == (uint8)'c',
+           "T143 8 只读私有映射读到 abc");
+        ck(t82_unmap(c, ma, 4096UL) == 0, "T143 8 munmap 只读映射 -> 0");
+    }
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T143 8 close fd 3");
+#endif
+
+    g_ms = saved_ms;
+    g_ms_step = saved_step;
+}
+
 static void t_t142(t_ctx *c)
 {
     uint8 rbuf[8];
@@ -88369,6 +89235,7 @@ int main(void)
     t_siginfo(&c);
     t_t141(&c);
     t_t142(&c);
+    t_t143(&c);
     t_cov_edges(&c);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     t_filemap(&c);
