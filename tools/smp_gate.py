@@ -685,8 +685,8 @@ def run_la64_pin_v(cc):
             bad += 1
         else:
             mut_src = os.path.join(td, "ctx_mut.S")
-            raw = open(src, "rb").read().replace(
-                b"    csrwr   $t1, 0x2\r\n", b"    nop\r\n")
+            raw = open(src, "rb").read().replace(b"\r\n", b"\n").replace(
+                b"    csrwr   $t1, 0x2\n", b"    nop\n")
             with open(mut_src, "wb") as f:
                 f.write(raw)
             mut = assemble("smpmut", True, mut_src)
