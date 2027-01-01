@@ -2297,6 +2297,11 @@ typedef struct
     uint32 off;
     uint32 size;
     char   path[LX_PATH_MAX];
+    /* T144：可写共享文件映射的窗口影子（按窗口偏移）。与影子一致的字节是
+     * 「干净字节」，文件被 write/truncate 改动后重装时跟文件走；与影子不同的
+     * 是「脏字节」，重装时保留，等 msync/munmap 整文件写回。只读映射与 memfd
+     * 映射不用它（memfd 的影子就是对象缓冲本身）。 */
+    uint8  base[LX_FILEMAP_WB_MAX];
 } lx_filemap_t;
 #endif
 
@@ -4274,6 +4279,9 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
 static uint32 lx_proc_cur(void);
+/* T144：普通文件共享映射的一致性助手（本体定义在 lx_filemap_sync 之后）。 */
+static int32 lx_filemap_maps_flush(const char *path);
+static int32 lx_filemap_maps_reload(const char *path);
 
 /* T82：memfd 共享映射与对象内容的一致性助手（只在文件映射档生效）。
  *   flush  ：把进程里该 memfd 的可写共享映射窗口收进对象缓冲（按 fmap 槽顺序，
@@ -5301,6 +5309,7 @@ static void lx_proc_zero(uint32 slot)
         s_proc[slot].fmap[i].off  = 0u;
         s_proc[slot].fmap[i].size = 0u;
         s_proc[slot].fmap[i].path[0] = 0;
+        /* base（T144 影子）不清：used=0 即无效，省掉每次 8 KB 清零。 */
     }
 #endif
     for(i = 0u; i < (uint32)LX_NSIG; i++)
@@ -9832,6 +9841,16 @@ static int32 lx_sendfile64(void *p_ctx)
     if(in_kind == LX_FD_MEMFD)
     {
         int32 frc = lx_memfd_maps_flush((uint8)in_pi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+    if(in_kind == LX_FD_FILE)
+    {
+        /* T144：源文件有未写回的可写共享映射：先收进文件再读。 */
+        int32 frc = lx_filemap_maps_flush(s_fd[in_idx].path);
 
         if(frc != 0)
         {
@@ -14483,6 +14502,10 @@ static int32 lx_open_core(void *p_ctx, char *path, uint32 flags, uint32 creat_mo
                     return lx_vfs_to_errno(wrc);
                 }
                 size = 0u;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+                /* T144：O_TRUNC 也是文件内容变了：同路径的共享映射重装成空。 */
+                (void)lx_filemap_maps_reload(path);
+#endif
             }
             wr = 1u;
         }
@@ -17832,6 +17855,17 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     {
         return -LX_EFAULT;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        /* T144：文件有未写回的可写共享映射：先收进文件再读。 */
+        int32 frc = lx_filemap_maps_flush(s_fd[idx].path);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
 
     /* 分块读写：内核只碰自己的 buf，用户地址每次都单独校验。 */
     while(done < want)
@@ -18133,6 +18167,17 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
             }
             LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
             LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                /* T144：文件变了：同路径的共享映射重装（脏字节保留）。 */
+                int32 rrc = lx_filemap_maps_reload(s_fd[idx].path);
+
+                if(rrc != 0)
+                {
+                    return rrc;
+                }
+            }
+#endif
         }
         return wrc;
     }
@@ -20201,6 +20246,18 @@ static int32 lx_pread64(void *p_ctx)
     {
         return lx_memfd_read_at(idx, ua, want, pos, 0u);
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    if(s_fd[idx].kind == LX_FD_FILE)
+    {
+        /* T144：文件有未写回的可写共享映射：先收进文件再读。 */
+        int32 frc = lx_filemap_maps_flush(s_fd[idx].path);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
 
     while(done < want)
     {
@@ -22211,6 +22268,14 @@ static int32 lx_truncate(void *p_ctx)
             return lx_shm_truncate_oi((uint8)oi, len);
         }
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* T144：截断前先把同路径可写共享映射的未写回字节收进文件，免得丢改动。 */
+    rc = lx_filemap_maps_flush(path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     /* T41：截断是写访问，任何租约（读/写）都冲突并被打破。 */
     lx_lease_break_path(path, 1u);
     rc = arkrtos_vfs_app_truncate_path(path, len);
@@ -22220,6 +22285,14 @@ static int32 lx_truncate(void *p_ctx)
     }
     LX_INO_NOTE_SELF(path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
     LX_FAN_NOTE_SELF(path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* T144：文件变了：同路径的共享映射重装（截短后越界部分清零）。 */
+    rc = lx_filemap_maps_reload(path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     return 0;
 }
 
@@ -22301,6 +22374,14 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
     {
         return -LX_EINVAL;          /* 只读打开的 fd 不能截断（POSIX） */
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* T144：截断前先把同路径可写共享映射的未写回字节收进文件。 */
+    rc = lx_filemap_maps_flush(f->path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     /* T41：前置检查（对象类、只读 fd）都过了才打破租约 —— 只读 fd 的
      * ftruncate 先回 -EINVAL，不触发 break（与真机一致）。 */
     lx_lease_break_path(f->path, 1u);
@@ -22312,6 +22393,14 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
     f->size = len;
     LX_INO_NOTE_SELF(f->path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
     LX_FAN_NOTE_SELF(f->path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* T144：文件变了：同路径的共享映射重装。 */
+    rc = lx_filemap_maps_reload(f->path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     return 0;
 }
 
@@ -24921,6 +25010,17 @@ static int32 lx_pwrite64(void *p_ctx)
             }
             LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
             LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                /* T144：文件变了：同路径的共享映射重装（脏字节保留）。 */
+                int32 rrc = lx_filemap_maps_reload(s_fd[idx].path);
+
+                if(rrc != 0)
+                {
+                    return rrc;
+                }
+            }
+#endif
         }
         return wrc;
     }
@@ -24957,6 +25057,17 @@ static int32 lx_preadv(void *p_ctx)
     {
         return -LX_ESPIPE;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        /* T144：文件有未写回的可写共享映射：先收进文件再读。 */
+        int32 frc = lx_filemap_maps_flush(s_fd[idx].path);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
 
     for(i = 0; i < cnt; i++)
     {
@@ -25135,6 +25246,18 @@ static int32 lx_pwritev(void *p_ctx)
             LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
             LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
         }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+        if(total > 0)
+        {
+            /* T144：文件变了：同路径的共享映射重装（脏字节保留）。 */
+            int32 rrc = lx_filemap_maps_reload(s_fd[idx].path);
+
+            if(rrc != 0)
+            {
+                return rrc;
+            }
+        }
+#endif
         return total;
     }
     if(s_fd[idx].kind == LX_FD_DIR)
@@ -26672,6 +26795,17 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
     {
         return 0;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        /* T144：文件可能被拉长：先把同路径可写共享映射收进文件。 */
+        int32 frc = lx_filemap_maps_flush(s_fd[idx].path);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
     {
         uint32 sz = 0u;
         uint32 md = 0u;
@@ -26698,6 +26832,17 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
             s_fd[idx].size = (uint32)end;
             LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
             LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                /* T144：文件变长了：同路径的共享映射重装（脏字节保留）。 */
+                int32 rrc = lx_filemap_maps_reload(s_fd[idx].path);
+
+                if(rrc != 0)
+                {
+                    return rrc;
+                }
+            }
+#endif
         }
     }
     return 0;
@@ -27391,11 +27536,297 @@ static int32 lx_filemap_sync(lx_filemap_t *p_m)
         }
         LX_INO_NOTE_SELF(p_m->path, LX_IN_MODIFY);
         LX_FAN_NOTE_SELF(p_m->path, LX_IN_MODIFY);
+        /* T144：写回成功 = 窗口与文件重新一致，影子跟上窗口内容。 */
+        {
+            uint32 k;
+
+            for(k = 0u; k < n; k++)
+            {
+                p_m->base[k] = s_fm_wb[p_m->off + k];
+            }
+        }
     }
     rc = 0;
 out:
     lx_fm_wb_end();
     return rc;
+}
+
+/* T144：普通文件共享映射的一致性助手（只在文件映射档生效）。
+ *   flush  ：把本进程里指向这条路径的可写共享映射窗口收进文件（与 msync
+ *            同一条写回路径，按 fmap 槽顺序，后收者覆盖）；
+ *   reload ：文件内容变了（write/pwrite/truncate/别的映射写回）之后，把本进程
+ *            里这条路径的共享映射窗口重新装成最新内容：
+ *              - 只读映射：整段按文件重装，越 EOF 的尾巴清零；
+ *              - 可写映射：与影子一致的「干净字节」跟文件走，与影子不同的
+ *                「脏字节」保留（不让别人的 write 吃掉还没写回的改动），影子
+ *                更新为文件内容；越 EOF 的尾巴清零并清影子；
+ *   fixed_overlap：MAP_FIXED 覆盖到旧映射时的收尾 —— 可写的先写回（失败就
+ *            如实回错、旧记账不丢），再还掉记账（memfd 还要还 maprefs 并重装
+ *            其余映射）。不借 MAP_FIXED 覆盖腾记账槽：槽满时调用方先 munmap。
+ * 窗口访问走 arkrtos_copy_from_user/copy_to_user，失败如实回 -EFAULT；
+ * 本进程没有这条路径的映射时 reload 不碰 VFS。 */
+static uint8 s_fm_rbuf[LX_IO_CHUNK];
+static uint8 s_fm_ubuf[LX_IO_CHUNK];
+
+/* T144：窗口与影子逐字节比：一样就是「没有未写回的改动」。
+ * flush 与 MAP_FIXED 覆盖前只收脏映射 —— 干净映射再写一遍整文件既浪费，
+ * 也会把别人刚写进去的内容用旧窗口盖回去。读不回窗口按脏处理，让后面的
+ * 写回如实报 -EFAULT。 */
+static uint8 lx_filemap_slot_dirty(lx_filemap_t *p_m)
+{
+    uint32 done = 0u;
+
+    while(done < p_m->len)
+    {
+        uint32 take = p_m->len - done;
+        uint32 k;
+
+        if(take > (uint32)sizeof(s_fm_ubuf))
+        {
+            take = (uint32)sizeof(s_fm_ubuf);
+        }
+        if(arkrtos_copy_from_user(s_fm_ubuf,
+                                  (const void *)(unsigned long)(p_m->addr + done),
+                                  take) != 0)
+        {
+            return 1u;
+        }
+        for(k = 0u; k < take; k++)
+        {
+            if(s_fm_ubuf[k] != p_m->base[done + k])
+            {
+                return 1u;
+            }
+        }
+        done += take;
+    }
+    return 0u;
+}
+
+static int32 lx_filemap_slot_flush(uint32 slot, const char *path)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+    {
+        lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+        int32 rc;
+
+        if((p_m->used == 0u) || (p_m->is_memfd != 0u) ||
+           (p_m->writable == 0u) || (lx_path_eq(p_m->path, path) == 0u))
+        {
+            continue;
+        }
+        if(lx_filemap_slot_dirty(p_m) == 0u)
+        {
+            continue;       /* 没有未写回的改动：不碰 VFS */
+        }
+        rc = lx_filemap_sync(p_m);
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+static int32 lx_filemap_slot_reload(uint32 slot, const char *path)
+{
+    uint32 i;
+    uint32 size = 0u;
+    uint32 mode = 0u;
+    uint32 any  = 0u;
+    uint8  zbuf[64];
+    uint32 zk;
+
+    for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+    {
+        lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+
+        if((p_m->used != 0u) && (p_m->is_memfd == 0u) &&
+           (lx_path_eq(p_m->path, path) != 0u))
+        {
+            any = 1u;
+            break;
+        }
+    }
+    if(any == 0u)
+    {
+        return 0;       /* 本进程没有这条路径的映射：不碰 VFS */
+    }
+    if(arkrtos_vfs_app_stat(path, &size, &mode) < 0)
+    {
+        return -LX_EIO;
+    }
+    for(zk = 0u; zk < (uint32)sizeof(zbuf); zk++)
+    {
+        zbuf[zk] = 0u;
+    }
+    for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+    {
+        lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+        uint32 n = 0u;
+        uint32 done = 0u;
+        uint32 k;
+
+        if((p_m->used == 0u) || (p_m->is_memfd != 0u) ||
+           (lx_path_eq(p_m->path, path) == 0u))
+        {
+            continue;
+        }
+        p_m->size = size;
+        if(p_m->off < size)
+        {
+            n = size - p_m->off;
+            if(n > p_m->len)
+            {
+                n = p_m->len;
+            }
+        }
+        while(done < n)
+        {
+            uint32 take = n - done;
+            uint32 got  = 0u;
+
+            if(take > (uint32)sizeof(s_fm_rbuf))
+            {
+                take = (uint32)sizeof(s_fm_rbuf);
+            }
+            if(arkrtos_vfs_read_at(path, s_fm_rbuf, take,
+                                   p_m->off + done, &got) < 0)
+            {
+                return -LX_EIO;
+            }
+            if(got == 0u)
+            {
+                break;
+            }
+            if(p_m->writable != 0u)
+            {
+                if(arkrtos_copy_from_user(s_fm_ubuf,
+                                          (const void *)(unsigned long)(p_m->addr + done),
+                                          got) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                for(k = 0u; k < got; k++)
+                {
+                    if(s_fm_ubuf[k] == p_m->base[done + k])
+                    {
+                        s_fm_ubuf[k] = s_fm_rbuf[k];
+                    }
+                }
+                if(arkrtos_copy_to_user((void *)(unsigned long)(p_m->addr + done),
+                                        s_fm_ubuf, got) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                for(k = 0u; k < got; k++)
+                {
+                    p_m->base[done + k] = s_fm_rbuf[k];
+                }
+            }
+            else
+            {
+                if(arkrtos_copy_to_user((void *)(unsigned long)(p_m->addr + done),
+                                        s_fm_rbuf, got) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+            }
+            done += got;
+            if(got < take)
+            {
+                break;
+            }
+        }
+        if(p_m->writable != 0u)
+        {
+            for(k = done; k < p_m->len; k++)
+            {
+                p_m->base[k] = 0u;
+            }
+        }
+        while(done < p_m->len)
+        {
+            uint32 take = p_m->len - done;
+
+            if(take > (uint32)sizeof(zbuf))
+            {
+                take = (uint32)sizeof(zbuf);
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)(p_m->addr + done),
+                                    zbuf, take) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            done += take;
+        }
+    }
+    return 0;
+}
+
+static int32 lx_filemap_maps_flush(const char *path)
+{
+    return lx_filemap_slot_flush(lx_proc_cur(), path);
+}
+
+static int32 lx_filemap_maps_reload(const char *path)
+{
+    return lx_filemap_slot_reload(lx_proc_cur(), path);
+}
+
+static int32 lx_fmap_fixed_overlap(uint32 slot, unsigned long start,
+                                   unsigned long end)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+    {
+        lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+        unsigned long m_start;
+        unsigned long m_end;
+        int32 rc;
+
+        if(p_m->used == 0u)
+        {
+            continue;
+        }
+        m_start = (unsigned long)p_m->addr;
+        m_end   = m_start + lx_align_up((unsigned long)p_m->len);
+        if((m_end <= start) || (m_start >= end))
+        {
+            continue;
+        }
+        if(p_m->is_memfd != 0u)
+        {
+            uint8 midx = p_m->midx;
+
+            rc = lx_memfd_maps_flush(midx);
+            if(rc != 0)
+            {
+                return rc;
+            }
+            lx_memfd_map_unref(midx);
+            p_m->used = 0u;
+            (void)lx_memfd_maps_reload(midx);
+        }
+        else
+        {
+            if((p_m->writable != 0u) && (lx_filemap_slot_dirty(p_m) != 0u))
+            {
+                rc = lx_filemap_sync(p_m);
+                if(rc != 0)
+                {
+                    return rc;
+                }
+            }
+            p_m->used = 0u;
+            (void)lx_filemap_maps_reload(p_m->path);
+        }
+    }
+    return 0;
 }
 
 /* T82：一条 fmap 记账的同步入口 —— 普通文件走 VFS 整文件写回；memfd 共享
@@ -27409,6 +27840,10 @@ static int32 lx_filemap_entry_sync(uint32 slot, lx_filemap_t *p_m)
     if(p_m->is_memfd != 0u)
     {
         return lx_memfd_slot_flush(slot, p_m->midx);
+    }
+    if(p_m->writable == 0u)
+    {
+        return 0;       /* T144：只读共享映射没有要写回的东西 */
     }
     return lx_filemap_sync(p_m);
 }
@@ -27454,6 +27889,15 @@ static int32 lx_msync(void *p_ctx)
         if(rc != 0)
         {
             return rc;
+        }
+        if((p_m->is_memfd == 0u) && (p_m->writable != 0u))
+        {
+            /* T144：刚写回的内容要让同一路径的其余共享映射也看见。 */
+            rc = lx_filemap_maps_reload(p_m->path);
+            if(rc != 0)
+            {
+                return rc;
+            }
         }
         s_stat[LX_STAT_FILEMAP]++;
         return 0;
@@ -27507,17 +27951,23 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
     {
         return -LX_EINVAL;
     }
-    if(((flags & LX_MAP_SHARED) != 0u) && ((prot & LX_PROT_WRITE) != 0u))
+    if((flags & LX_MAP_SHARED) != 0u)
     {
-        /* 可写共享映射：必须 O_RDWR 打开（Linux 用 -EACCES 表达），且文件
-         * 必须装得进写回缓冲（现在就 -ENOMEM，而不是以后只写得回一半）。 */
-        if(s_fd[idx].wr == 0u)
+        /* T144：共享映射（只读也算）都占一格记账槽 —— 文件被 write/truncate
+         * 改动时靠它把窗口重新装成最新内容。可写共享映射另要 O_RDWR 打开
+         * （Linux 用 -EACCES 表达），且文件与窗口都必须装得进写回缓冲与影子
+         * （现在就 -ENOMEM，而不是以后只写得回一半）。 */
+        if((prot & LX_PROT_WRITE) != 0u)
         {
-            return -LX_EACCES;
-        }
-        if(s_fd[idx].size > (uint32)LX_FILEMAP_WB_MAX)
-        {
-            return -LX_ENOMEM;
+            if(s_fd[idx].wr == 0u)
+            {
+                return -LX_EACCES;
+            }
+            if((s_fd[idx].size > (uint32)LX_FILEMAP_WB_MAX) ||
+               (len > (uint32)LX_FILEMAP_WB_MAX))
+            {
+                return -LX_ENOMEM;
+            }
         }
         for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
         {
@@ -27529,7 +27979,7 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
         }
         if(p_m == 0)
         {
-            return -LX_ENOMEM;  /* 写回记账槽用满 */
+            return -LX_ENOMEM;  /* 映射记账槽用满 */
         }
     }
     size = s_fd[idx].size;
@@ -27554,6 +28004,13 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
         if((end == 0u) || (end > limit))
         {
             return -LX_ENOMEM;
+        }
+        /* T144：FIXED 覆盖到的旧映射先收尾（可写共享映射写回、memfd 减引用），
+         * 否则同一段地址上会叠着两条互相看不见的记账。 */
+        rc = lx_fmap_fixed_overlap(lx_proc_cur(), start, end);
+        if(rc != 0)
+        {
+            return rc;
         }
         if(end > s_heap_cur)
         {
@@ -27580,6 +28037,14 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
         }
         s_heap_cur = end;
         lx_mmap_note(start);
+    }
+
+    /* T144：先把同一路径其他可写共享映射的未写回字节收进文件，再装内容 ——
+     * 这次映射看到的必须是最新文件，不是别的映射写回之前的旧文件。 */
+    rc = lx_filemap_maps_flush(s_fd[idx].path);
+    if(rc != 0)
+    {
+        goto fail;
     }
 
     /* 文件内容：EOF 之前按 LX_IO_CHUNK 分块拷进映射区，EOF 之后清零。
@@ -27617,6 +28082,15 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
             rc = -LX_EFAULT;
             goto fail;
         }
+        if((p_m != 0) && ((prot & LX_PROT_WRITE) != 0u))
+        {
+            uint32 k;
+
+            for(k = 0u; k < got; k++)
+            {
+                p_m->base[done + k] = buf[k];
+            }
+        }
         done += got;
         if(got < want)
         {
@@ -27643,6 +28117,15 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
                 rc = -LX_EFAULT;
                 goto fail;
             }
+            if((p_m != 0) && ((prot & LX_PROT_WRITE) != 0u))
+            {
+                uint32 k;
+
+                for(k = 0u; k < want; k++)
+                {
+                    p_m->base[done + k] = 0u;
+                }
+            }
             done += want;
         }
     }
@@ -27650,6 +28133,9 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
     if(p_m != 0)
     {
         p_m->used = 1u;
+        p_m->is_memfd = 0u;
+        p_m->midx = 0u;
+        p_m->writable = ((prot & LX_PROT_WRITE) != 0u) ? 1u : 0u;
         p_m->addr = (uint32)start;
         p_m->len  = len;
         p_m->off  = uoff;
@@ -27760,6 +28246,12 @@ static int32 lx_mmap_memfd(void *p_ctx, int32 idx, uint32 len, uint32 prot, uint
         if((end == 0u) || (end > limit))
         {
             return -LX_ENOMEM;
+        }
+        /* T144：FIXED 覆盖到的旧映射先收尾（memfd 减引用并刷新剩余映射）。 */
+        rc = lx_fmap_fixed_overlap(lx_proc_cur(), start, end);
+        if(rc != 0)
+        {
+            goto fail;
         }
         if(end > s_heap_cur)
         {
@@ -28014,8 +28506,8 @@ static int32 lx_mmap(void *p_ctx)
 
         /* MAP_FIXED 的意思就是「就在这个地址」：不原样接受就如实拒绝，绝不在
          * 别处分配一个还给同一个地址 —— 那样程序会以为自己手里是那块内存。
-         *   1) 只支持匿名私有（文件映射 + MAP_FIXED 与共享 + MAP_FIXED 都回
-         *      -ENOSYS，不半做）；
+         *   1) 匿名映射只支持私有（匿名共享 + MAP_FIXED 仍回 -ENOSYS）；文件与
+         *      memfd 映射交给各自本体（T144 起共享 + FIXED 也支持）；
          *   2) 必须是 4 KB 对齐，且整段落在堆窗口里（窗口外是程序自己的映像、
          *      解释器区与栈区，把它们「丢掉」只会制造一场谁都不该负责的停机）；
          *   3) 丢掉这一段：驻留的私有对就地清零，写时复制共享的对先复制
@@ -28029,28 +28521,22 @@ static int32 lx_mmap(void *p_ctx)
              *  用 MAP_FIXED 钉在 l_addr + vaddr 上）。交给 lx_mmap_file 按同一
              *  地址装进去；回 -ENOSYS 的话 ld.so 只会得到一句
              *  "failed to map segment from shared object"。
-             *  共享 + FIXED 仍如实拒绝：写回记账和「覆盖别处映射」叠加在一起
-             *  还没有验证过，不假装做过。 */
+             *  T144：共享 + FIXED 也已支持（memfd 与普通文件各走本体；覆盖到的
+             *  旧映射由本体在装内容之前先写回并清账）。非文件 fd 由本体回 -EBADF。 */
             #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
             {
                 int32 fidx = lx_fd_find((int32)ARKRTOS_SVC_ARG(p_ctx, 4u));
 
                 if((fidx >= 0) && (s_fd[fidx].kind == LX_FD_MEMFD))
                 {
-                    if((flags & LX_MAP_SHARED) == 0u)
-                    {
-                        return lx_mmap_memfd(p_ctx, fidx, len,
-                                             ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
-                    }
-                    return -LX_ENOSYS;  /* MAP_FIXED + 共享 memfd 仍如实拒绝 */
+                    return lx_mmap_memfd(p_ctx, fidx, len,
+                                         ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
                 }
-            }
-            if((flags & LX_MAP_SHARED) == 0u)
-            {
                 return lx_mmap_file(p_ctx, len, ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
             }
-            #endif
+            #else
             return -LX_ENOSYS;
+            #endif
         }
         if((flags & LX_MAP_SHARED) != 0u)
         {
@@ -28207,12 +28693,16 @@ static int32 lx_munmap(void *p_ctx)
                 (void)lx_memfd_maps_reload(midx);
                 break;
             }
-            rc = lx_filemap_sync(&s_fmap[i]);
-            if(rc != 0)
+            if(s_fmap[i].writable != 0u)
             {
-                return rc;
+                rc = lx_filemap_sync(&s_fmap[i]);
+                if(rc != 0)
+                {
+                    return rc;
+                }
             }
             s_fmap[i].used = 0u;
+            (void)lx_filemap_maps_reload(s_fmap[i].path);
             break;
         }
     }
@@ -38395,6 +38885,17 @@ static int32 lx_uring_rw(void *p_ctx, const lx_fd_t *f, int32 idx,
         }
         return lx_uring_memfd_read(f, ua, len, pos, advance);
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        /* T144：文件有未写回的可写共享映射：先收进文件再读。 */
+        int32 frc = lx_filemap_maps_flush(f->path);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
     /* LX_FD_FILE：只读，按 pread 逐块读（与 lx_pread64 同语义）。 */
     while(done < len)
     {
@@ -49406,6 +49907,16 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
     if(out_kind == LX_FD_MEMFD)
     {
         int32 frc = lx_memfd_maps_flush((uint8)out_pi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+    if(in_kind == LX_FD_FILE)
+    {
+        /* T144：源文件有未写回的可写共享映射：先收进文件再读。 */
+        int32 frc = lx_filemap_maps_flush(fin->path);
 
         if(frc != 0)
         {

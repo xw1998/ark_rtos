@@ -6429,6 +6429,7 @@ static void t_filemap(t_ctx *c)
     uint32 i;
     int fd;
     int fdrd;
+    int wc0;
 
     fresh(c);
     g_stat_rc = 0;
@@ -6634,11 +6635,29 @@ static void t_filemap(t_ctx *c)
                 (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED),
                 (unsigned long)fd, 0UL);
     ck_ret(c, -T_EINVAL, "文件 MAP_FIXED 落在堆窗口之下回 -EINVAL（不覆盖程序映像）");
+    wc0 = g_write_calls;
     (void)call6(c, T_NR_MMAP, base + 0x9000UL, 0x1000UL,
                 (unsigned long)(T_PROT_READ | T_PROT_WRITE),
                 (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
                 (unsigned long)fdrd, 0UL);
-    ck_ret(c, -T_ENOSYS, "共享 + MAP_FIXED 仍如实 -ENOSYS（写回与覆盖叠加未验证）");
+    ck_u(c->ret, base + 0x9000UL, "T144 共享 + MAP_FIXED 返回请求地址");
+    {
+        uint32 off = (uint32)((base + 0x9000UL) - U_BASE);
+
+        ck_u(u_get8(off + 1u), 'B', "T144 共享 + MAP_FIXED 装载文件内容");
+        ck_u(u_get8(off + 10u), 'A', "T144 共享 + MAP_FIXED 读到此前写回的内容");
+        ck_u(u_get8(off + 11u), 'B', "T144 共享 + MAP_FIXED 读到此前写回的第二字节");
+        u_put(off + 5u, "ZZ", 2u);
+        (void)call(c, T_NR_MSYNC, base + 0x9000UL, 0x1000UL,
+                   (unsigned long)T_MS_SYNC, 0UL);
+        ck_ret(c, 0, "T144 共享 + MAP_FIXED 映射可写、msync 回 0");
+        ck(g_write_calls == wc0 + 1, "T144 共享 + MAP_FIXED msync 写回一次");
+        ck_u((uint32)g_wbuf[5], (uint32)'Z', "T144 写回带上映射里的改动");
+        ck_u((uint32)g_wbuf[1], (uint32)'B', "T144 写回保留未改动内容");
+        (void)call(c, T_NR_MUNMAP, base + 0x9000UL, 0x1000UL, 0UL, 0UL);
+        ck_ret(c, 0, "T144 共享 + MAP_FIXED munmap 回 0");
+        ck(g_write_calls == wc0 + 2, "T144 munmap 再写回一次（可写共享映射的收尾）");
+    }
 }
 #endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
 
@@ -66380,10 +66399,15 @@ static void t_t82_body(t_ctx *c)
     (void)t82_map(c, pr, 4096UL, (unsigned long)T_PROT_READ,
                   (unsigned long)T_MAP_PRIVATE, 0UL);
     ck_ret(c, -T_EBADF, "T82 判据1: 管道读端映射 -> -EBADF");
-    (void)t82_map_at(c, base + 0x8000UL, fd, 4096UL,
-                     (unsigned long)(T_PROT_READ | T_PROT_WRITE),
-                     (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
-    ck_ret(c, -T_ENOSYS, "T82 判据1: MAP_FIXED+共享 memfd -> -ENOSYS");
+    a = t82_map_at(c, base + 0x8000UL, fd, 4096UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_u(a, base + 0x8000UL, "T82 判据1: MAP_FIXED+共享 memfd 返回指定地址");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), 0UL, "T82 判据1: 共享 memfd 初值 0");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'F';
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据1: 共享 memfd FIXED munmap -> 0");
+    ck(t82_pr(c, fd, 4UL, 0UL) == 4, "T82 判据1: pread 4 -> 4");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'F', "T82 判据1: 共享 FIXED 写回对象");
 
     /* ---- 判据2：MAP_PRIVATE 快照 ---- */
     fresh(c);
@@ -88241,6 +88265,554 @@ static void t_t143(t_ctx *c)
     g_ms_step = saved_step;
 }
 
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+/* T144：共享文件页与 MAP_SHARED+MAP_FIXED 的用例组。
+ * 覆盖：脏字节判定（读不回窗口按脏处理）、整文件写回/重装（只读与可写两条
+ * 分支、尾巴清零）、13 处同步点（读/写/截断/fallocate/sendfile/splice/
+ * uring 的 flush 与 reload）、MAP_FIXED 覆盖旧映射的收尾（文件与 memfd、
+ * 写回失败旧记账不丢）。 */
+static void t144_reset(void)
+{
+    t141_reset();
+    g_stat_size = 300u;
+    g_stat_mode = 0u;
+    g_file_len = 0u;
+    memset(g_file, 0, sizeof(g_file));
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_read_fail_after = -1;
+    g_read_path[0] = 0;
+    g_write_rc = 0;
+    g_write_calls = 0;
+    g_wlen = 0u;
+    g_write_path[0] = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_vfs_path[0] = 0;
+    g_vfs_path2[0] = 0;
+    g_vfs_trunc_len = 0u;
+    g_write_at_calls = 0;
+    g_write_at_rc = 0;
+    g_write_at_path[0] = 0;
+    g_write_at_off = 0u;
+    g_write_at_len = 0u;
+    g_write_at_max_put = 0u;
+    g_write_at_fail_at = 0;
+    g_write_at_zero_put = 0;
+    g_stub_writable_rc = 0;
+    g_stub_mount_ro = 0u;
+}
+
+static int32 t144_open_rw(t_ctx *c, uint32 size, uint32 flen,
+                          unsigned long flags)
+{
+    uint32 i;
+    int32 fd;
+
+    fresh(c);
+    t144_reset();
+    g_stat_size = size;
+    g_file_len = flen;
+    for(i = 0u; i < flen; i++)
+    {
+        g_file[i] = (uint8)('A' + (i % 26u));
+    }
+    u_put_str(T_PATH_OFF, "/mnt/ram/fm");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), flags, 0UL);
+    fd = c->ret_written ? (int32)c->ret : (int32)(-999);
+    return fd;
+}
+
+static int32 t144_memfd(t_ctx *c, unsigned long len)
+{
+    int32 mfd;
+
+    u_put_str(T82_DAT, "t144m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T82_DAT), 0UL, 0UL, 0UL);
+    mfd = c->ret_written ? (int32)c->ret : (int32)(-999);
+    if(mfd < 0)
+    {
+        return mfd;
+    }
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)mfd, len, 0UL, 0UL);
+    return mfd;
+}
+
+static void t_t144(t_ctx *c)
+{
+    unsigned long base = U_BASE + ((unsigned long)U_SIZE / 2UL);
+    unsigned long addr;
+    unsigned long a2;
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long pflags;
+    int32 fd;
+    int32 mfd;
+    int32 ring;
+    int32 pfd;
+    int32 wfd;
+    uint32 res;
+    uint32 i;
+
+    /* ===== A：脏判定与整文件写回（只读/可写、尾巴清零） ===== */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    ck(fd == 3, "T144 A1: O_RDWR 打开文件拿到 fd 3");
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 A1: 可写共享映射落在堆窗口半程");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 0u), 'A', "T144 A1: 映射首字节是文件首字节");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 25u), 'Z', "T144 A1: 映射内容按 pattern 前进");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 300u), 0u, "T144 A1: EOF 之后清零");
+    u_put((uint32)(addr - U_BASE) + 1u, "X", 1u);
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T144 A2: 读前先写回脏字节，read 回 4");
+    ck(g_write_calls == 1, "T144 A2: 脏共享映射在 read 前写回一次");
+    ck_u((uint32)g_wbuf[1], (uint32)'X', "T144 A2: 写回内容带上窗口里的脏字节");
+    ck_u(u_get8(T_DATA_OFF + 0u), 'A', "T144 A2: read 读到文件首字节");
+    ck_u(u_get8(T_DATA_OFF + 1u), 'X', "T144 A2: read 读到刚写回的字节");
+    ck_u((uint32)g_file[1], (uint32)'X', "T144 A2: 文件缓冲也更新为 X");
+
+    /* A3：窗口读不回来时按脏处理，写回 copy_from_user 失败如实 -EFAULT */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 A3: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "X", 1u);
+    g_from_budget = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T144 A3: 脏检查读不回窗口按脏处理，写回失败回 -EFAULT");
+    ck(g_write_calls == 0, "T144 A3: 写回没走到 VFS");
+    g_from_budget = -1;
+
+    /* A4：只读共享映射 msync 没有要写回的东西 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 A4: 只读共享映射落在堆窗口半程");
+    (void)call(c, T_NR_MSYNC, addr, 0x1000UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T144 A4: 只读共享映射 msync 回 0");
+    ck(g_write_calls == 0, "T144 A4: 只读共享映射没有要写回的东西");
+
+    /* A5：msync 写回成功但重装 copy_to_user 失败（可写分支与 msync 入口） */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 A5: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 2u, "Q", 1u);
+    g_to_budget = 0;
+    (void)call(c, T_NR_MSYNC, addr, 0x1000UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, -T_EFAULT, "T144 A5: 写回后重装 copy_to_user 失败回 -EFAULT");
+    ck(g_write_calls == 1, "T144 A5: 失败前已写回一次");
+    g_to_budget = -1;
+    (void)call(c, T_NR_MSYNC, addr, 0x1000UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T144 A5: 恢复后 msync 回 0");
+    ck(g_write_calls == 2, "T144 A5: 第二次 msync 再写回一次");
+
+    /* ===== B：写路径后的重装（只读/可写、短读、n 截断、失败各分支） ===== */
+    /* B2a：只读共享映射整段重装（正常路径） */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2a: 只读共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "ZZZZ");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 10UL);
+    ck_ret(c, 4, "T144 B2a: pwrite64 回 4");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 10u), 'Z', "T144 B2a: 只读共享映射看见写入");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 13u), 'Z', "T144 B2a: 写入末字节也刷新");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 299u),
+         (unsigned long)('A' + (299u % 26u)), "T144 B2a: EOF 前最后一字节仍是文件内容");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 300u), 0u, "T144 B2a: EOF 之后清零");
+    ck(g_write_calls == 0, "T144 B2a: 只读共享映射重装不写回");
+
+    /* B2b：只读重装 copy_to_user 失败（数据段与 tail 清零两处） */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2b: 只读共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "YYYY");
+    g_to_budget = 0;
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 20UL);
+    ck_ret(c, -T_EFAULT, "T144 B2b: 只读重装 copy_to_user 失败回 -EFAULT");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 20u),
+         (unsigned long)('A' + (20u % 26u)), "T144 B2b: 重装失败时窗口保持旧内容");
+    g_to_budget = 3;
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 21UL);
+    ck_ret(c, -T_EFAULT, "T144 B2b: 数据段成功后 tail 清零 copy_to_user 失败回 -EFAULT");
+    g_to_budget = -1;
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 22UL);
+    ck_ret(c, 4, "T144 B2b: 恢复预算后 pwrite64 回 4");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 22u), 'Y', "T144 B2b: 恢复后窗口刷新");
+
+    /* B2c：短读（文件实际字节少于 app_stat 报的长度）走 got<take 提前收尾 */
+    fd = t144_open_rw(c, 300u, 100u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2c: 只读共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "WW");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 2UL, 10UL);
+    ck_ret(c, 2, "T144 B2c: pwrite64 回 2");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 10u), 'W', "T144 B2c: 短读前已拷到的字节刷新");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 100u), 0u, "T144 B2c: 短读后尾巴清零");
+
+    /* B2d：读回 0 字节（空文件）走 got==0 提前收尾 */
+    fd = t144_open_rw(c, 300u, 0u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2d: 只读共享映射落在堆窗口半程");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T144 B2d: ftruncate(0) 回 0");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 0u), 0u, "T144 B2d: 空文件重装后窗口清零");
+
+    /* B2e：映射长度小于文件长度，重装的 n 截到映射长度 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x100UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2e: 256 字节只读共享映射落在堆窗口半程");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 255u),
+         (unsigned long)('A' + (255u % 26u)), "T144 B2e: 映射末字节是文件第 256 字节");
+    u_put_str(T_DATA_OFF, "VV");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 2UL, 10UL);
+    ck_ret(c, 2, "T144 B2e: pwrite64 回 2");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 10u), 'V', "T144 B2e: 重装只刷映射长度内的字节");
+    ck_u(u_get8((uint32)(addr - U_BASE) + 11u), 'V', "T144 B2e: 第二个字节也刷新");
+
+    /* B2f：重装 app_stat 失败回 -EIO（pwrite64 把错误交回调用方） */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2f: 只读共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "UU");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 2UL, 10UL);
+    ck_ret(c, -T_EIO, "T144 B2f: 重装 app_stat 失败回 -EIO");
+    g_stat_rc = 0;
+
+    /* B2g：重装 read_at 失败回 -EIO */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2g: 只读共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "SS");
+    g_read_rc = -1;
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 2UL, 10UL);
+    ck_ret(c, -T_EIO, "T144 B2g: 重装 read_at 失败回 -EIO");
+    g_read_rc = 0;
+
+    /* B2h：可写映射重装 copy_from_user 失败回 -EFAULT */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 B2h: 可写共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "TT");
+    g_from_budget = 1;
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 2UL, 10UL);
+    ck_ret(c, -T_EFAULT, "T144 B2h: 可写重装 copy_from_user 失败回 -EFAULT");
+    g_from_budget = -1;
+
+    /* ===== C：MAP_FIXED 覆盖旧映射的收尾 ===== */
+    /* C3a：不重叠的旧映射跳过（continue），FIXED 映射成功 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 C3a: 第一条可写共享映射落在堆窗口半程");
+    a2 = t82_map_at(c, base + 0x5000UL, fd, 0x1000UL,
+                    (unsigned long)T_PROT_READ,
+                    (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_u(a2, base + 0x5000UL, "T144 C3a: 不重叠的 MAP_FIXED 映射成功");
+    ck_u(u_get8((uint32)(a2 - U_BASE) + 0u), 'A', "T144 C3a: 新映射装载文件内容");
+
+    /* C3b：覆盖到脏映射且写回失败，如实回错、旧记账不丢 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 C3b: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "S", 1u);
+    g_write_rc = -1;
+    (void)t82_map_at(c, base, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                     (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_ret(c, -T_EIO, "T144 C3b: MAP_FIXED 覆盖脏映射写回失败回 -EIO");
+    ck(g_write_calls == 1, "T144 C3b: 覆盖前尝试写回一次");
+    g_write_rc = 0;
+    (void)call(c, T_NR_MSYNC, addr, 0x1000UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T144 C3b: 覆盖失败后旧映射记账仍在，msync 回 0");
+    ck(g_write_calls == 2, "T144 C3b: 旧映射的脏字节随后写回成功");
+
+    /* C3c：覆盖到干净的可写映射，不写回、直接还记账并重装其余映射 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 C3c: 可写共享映射落在堆窗口半程");
+    a2 = t82_map_at(c, base, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                    (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_u(a2, base, "T144 C3c: 覆盖干净映射的 MAP_FIXED 返回请求地址");
+    ck(g_write_calls == 0, "T144 C3c: 干净映射覆盖前不写回");
+    ck_u(u_get8((uint32)(a2 - U_BASE) + 1u), 'B', "T144 C3c: 覆盖后的新映射装载文件内容");
+
+    /* C3d：覆盖到 memfd 映射，写回对象、减引用、还记账并重装 */
+    fresh(c);
+    t144_reset();
+    mfd = t144_memfd(c, 4096UL);
+    ck(mfd >= 3, "T144 C3d: memfd 落 fd");
+    u_put_str(T82_DAT, "ABCD");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)mfd, u_ptr(T82_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T144 C3d: memfd 预写 ABCD 回 4");
+    addr = t82_map(c, mfd, 4096UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 C3d: 共享 memfd 映射落在堆窗口半程");
+    a2 = t82_map_at(c, base, mfd, 4096UL,
+                    (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                    (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_u(a2, base, "T144 C3d: MAP_FIXED 覆盖 memfd 映射返回请求地址");
+    ck_u(u_get8((uint32)(a2 - U_BASE) + 0u), 'A', "T144 C3d: 覆盖后的 memfd 映射装载对象内容");
+
+    /* C3e：覆盖到 memfd 映射且写回失败，如实回 -EFAULT，旧记账不丢 */
+    fresh(c);
+    t144_reset();
+    mfd = t144_memfd(c, 4096UL);
+    ck(mfd >= 3, "T144 C3e: memfd 落 fd");
+    addr = t82_map(c, mfd, 4096UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 C3e: 共享 memfd 映射落在堆窗口半程");
+    g_from_budget = 0;
+    (void)t82_map_at(c, base, mfd, 4096UL, (unsigned long)T_PROT_READ,
+                     (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_ret(c, -T_EFAULT, "T144 C3e: memfd 覆盖收尾 flush 失败回 -EFAULT");
+    g_from_budget = -1;
+    (void)call(c, T_NR_MUNMAP, addr, 4096UL, 0UL, 0UL);
+    ck_ret(c, 0, "T144 C3e: 失败后旧 memfd 映射记账仍在，munmap 回 0");
+
+    /* C3g：新映射装载前的 flush 失败，走 fail 清掉新记账 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 C3g: 第一条可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "R", 1u);
+    g_write_rc = -1;
+    (void)t82_map(c, fd, 0x1000UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_SHARED, 0UL);
+    ck_ret(c, -T_EIO, "T144 C3g: 新映射前的 flush 失败回 -EIO");
+    g_write_rc = 0;
+    (void)call(c, T_NR_MSYNC, addr, 0x1000UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T144 C3g: 失败后旧映射记账仍在，msync 回 0");
+    ck(g_write_calls == 2, "T144 C3g: 旧映射脏字节随后写回成功");
+
+    /* ===== D：13 处同步点（flush / reload 失败如实交回调用方） ===== */
+    /* D4a：read 前 flush 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4a: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "P", 1u);
+    g_write_rc = -1;
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4a: read 前 flush 失败回 -EIO");
+    g_write_rc = 0;
+
+    /* D4b：pread64 前 flush 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4b: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "O", 1u);
+    g_write_rc = -1;
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4b: pread64 前 flush 失败回 -EIO");
+    g_write_rc = 0;
+
+    /* D4c：preadv 前 flush 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4c: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "N", 1u);
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    g_write_rc = -1;
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4c: preadv 前 flush 失败回 -EIO");
+    g_write_rc = 0;
+
+    /* D4d：write 后 reload 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4d: 可写共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "NNNN");
+    g_read_rc = -1;
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4d: write 后 reload 失败回 -EIO");
+    ck(g_write_at_calls == 1, "T144 D4d: 写入本身已落到 VFS");
+    g_read_rc = 0;
+
+    /* D4e：pwritev 后 reload 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4e: 可写共享映射落在堆窗口半程");
+    u_put_str(T_DATA_OFF, "MMMM");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    g_read_rc = -1;
+    (void)call(c, T_NR_PWRITEV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4e: pwritev 后 reload 失败回 -EIO");
+    ck(g_write_at_calls == 1, "T144 D4e: pwritev 已写入 VFS");
+    g_read_rc = 0;
+
+    /* D4f：sendfile64 源文件 flush 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4f: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "L", 1u);
+    mfd = t144_memfd(c, 4096UL);
+    ck(mfd >= 3, "T144 D4f: memfd 落 fd");
+    g_write_rc = -1;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)mfd, (unsigned long)fd, 0UL, 4UL);
+    ck_ret(c, -T_EIO, "T144 D4f: sendfile64 源文件 flush 失败回 -EIO");
+    g_write_rc = 0;
+
+    /* D4g：truncate 前 flush 失败 / 后 reload 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4g: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "K", 1u);
+    u_put_str(T_PATH_OFF, "/mnt/ram/fm");
+    g_write_rc = -1;
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 100UL, 0UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4g: truncate 前 flush 失败回 -EIO");
+    g_write_rc = 0;
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4g2: 可写共享映射落在堆窗口半程");
+    u_put_str(T_PATH_OFF, "/mnt/ram/fm");
+    g_read_rc = -1;
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 100UL, 0UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4g: truncate 后 reload 失败回 -EIO");
+    g_read_rc = 0;
+
+    /* D4h：ftruncate 前 flush 失败 / 后 reload 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4h: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "J", 1u);
+    g_write_rc = -1;
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 100UL, 0UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4h: ftruncate 前 flush 失败回 -EIO");
+    g_write_rc = 0;
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4h2: 可写共享映射落在堆窗口半程");
+    g_read_rc = -1;
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 100UL, 0UL, 0UL);
+    ck_ret(c, -T_EIO, "T144 D4h: ftruncate 后 reload 失败回 -EIO");
+    g_read_rc = 0;
+
+    /* D4i：fallocate 前 flush 失败 / 后 reload 失败 */
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4i: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "H", 1u);
+    g_write_rc = -1;
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4096UL);
+    ck_ret(c, -T_EIO, "T144 D4i: fallocate 前 flush 失败回 -EIO");
+    g_write_rc = 0;
+    fd = t144_open_rw(c, 300u, 300u, (unsigned long)T_O_RDWR);
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4i2: 可写共享映射落在堆窗口半程");
+    g_read_rc = -1;
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4096UL);
+    ck_ret(c, -T_EIO, "T144 D4i: fallocate 后 reload 失败回 -EIO");
+    g_read_rc = 0;
+
+    /* D4j：splice 目的 memfd flush 失败 */
+    fresh(c);
+    t144_reset();
+    mfd = t144_memfd(c, 4096UL);
+    ck(mfd >= 3, "T144 D4j: memfd 落 fd");
+    addr = t82_map(c, mfd, 4096UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4j: 共享 memfd 映射落在堆窗口半程");
+    t82_pipe(c, &pfd, &wfd);
+    g_from_budget = 0;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)pfd, 0UL, (unsigned long)mfd, 0UL,
+                 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T144 D4j: splice 目的 memfd flush 失败回 -EFAULT");
+    g_from_budget = -1;
+
+    /* D4k：io_uring READ 源文件 flush 失败（CQE.res=-EIO） */
+    fresh(c);
+    t144_reset();
+    g_stat_size = 300u;
+    g_file_len = 300u;
+    for(i = 0u; i < 300u; i++)
+    {
+        g_file[i] = (uint8)('A' + (i % 26u));
+    }
+    u_put_str(T_PATH_OFF, "/mnt/ram/fm");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    fd = c->ret_written ? (int32)c->ret : (int32)(-999);
+    ck(fd == 3, "T144 D4k: O_RDWR 打开文件拿到 fd 3");
+    addr = t82_map(c, fd, 0x1000UL,
+                   (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                   (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(addr, base, "T144 D4k: 可写共享映射落在堆窗口半程");
+    u_put((uint32)(addr - U_BASE) + 1u, "G", 1u);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T19_P_OFF), 0UL, 0UL);
+    ring = c->ret_written ? (int32)c->ret : (int32)(-999);
+    ck(ring >= 3, "T144 D4k: io_uring_setup 落 fd");
+    pflags = (unsigned long)(T_PROT_READ | T_PROT_WRITE);
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)ring, T19_OFF_SQ_RING);
+    sq_va = c->ret;
+    ck(c->ret_written && (sq_va > 0u), "T144 D4k: 映射 SQ 环");
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)ring, T19_OFF_CQ_RING);
+    cq_va = c->ret;
+    ck(c->ret_written && (cq_va > 0u), "T144 D4k: 映射 CQ 环");
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)ring, T19_OFF_SQES);
+    sqe_va = c->ret;
+    ck(c->ret_written && (sqe_va > 0u), "T144 D4k: 映射 SQE 数组");
+    g_write_rc = -1;
+    res = t19_one(c, ring, sq_va, cq_va, sqe_va, (uint8)T19_OP_READ, fd, 0ull,
+                  (unsigned long long)u_ptr(T19_DATA_OFF), 4u, 0x144ull, 0u);
+    ck((int32)res == -T_EIO, "T144 D4k: uring READ 源文件 flush 失败 CQE=-EIO");
+    g_write_rc = 0;
+}
+#endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
+
 static void t_t142(t_ctx *c)
 {
     uint8 rbuf[8];
@@ -89240,6 +89812,7 @@ int main(void)
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     t_filemap(&c);
     t_filemap_edge(&c);
+    t_t144(&c);
 #endif
 
     if(g_fails != 0)
