@@ -51886,7 +51886,7 @@ static void t_t78(t_ctx *c)
         for(i = 194u; i <= 197u; i++)
         {
             (void)call(c, i, 0UL, 0UL, 0UL, 0UL);
-            ck_ret(c, -T_ENOSYS, "T78: 非 SHM 档 shm*(194-197) 保持 -ENOSYS");
+            ck_ret(c, -T_EINVAL, "T78: 默认档 shm*(194-197) 零参数回 -EINVAL");
         }
     }
 #endif
@@ -52416,13 +52416,13 @@ static void t_t30(t_ctx *c)
 #endif
 #if (ARKRTOS_USE_PAGING_SHM != 1)
     (void)call(c, T30_NR_SHMGET, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: shmget 关档 -> -ENOSYS");
+    ck_ret(c, -T_EINVAL, "T30: shmget 默认档零参数 -> -EINVAL");
     (void)call(c, T30_NR_SHMCTL, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: shmctl 关档 -> -ENOSYS");
+    ck_ret(c, -T_EINVAL, "T30: shmctl 默认档零参数 -> -EINVAL");
     (void)call(c, T30_NR_SHMAT, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: shmat 关档 -> -ENOSYS");
+    ck_ret(c, -T_EINVAL, "T30: shmat 默认档零参数 -> -EINVAL");
     (void)call(c, T30_NR_SHMDT, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: shmdt 关档 -> -ENOSYS");
+    ck_ret(c, -T_EINVAL, "T30: shmdt 默认档零参数 -> -EINVAL");
 #endif
 
     /* 表态表里没有的号仍是 -ENOSYS（与「表里登记的 ENOSYS」分开计数） */
@@ -89606,6 +89606,870 @@ static void t_t142(t_ctx *c)
     g_restart_rc = -1;
 }
 
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+#define T145_EIDRM      43
+#define T145_IPC_INFO   3u
+#define T145_SHM_STAT   13u
+#define T145_SHM_INFO   14u
+#define T145_SHM_RDONLY 0x1000u
+#define T145_SHM_RND    0x2000u
+#define T145_SHM_REMAP  0x4000u
+#define T145_SHM_EXEC   0x8000u
+#define T145_NR_SHMGET  194u
+#define T145_NR_SHMCTL  195u
+#define T145_NR_SHMAT   196u
+#define T145_NR_SHMDT   197u
+#define T145_DS_OFF     0x44000u
+#define T145_INFO_OFF   0x44100u
+
+static int32 t145_shmget_ok(t_ctx *c, uint32 key, unsigned long sz,
+                            uint32 flg, const char *what)
+{
+    int32 id;
+
+    (void)call(c, T145_NR_SHMGET, (unsigned long)key, sz,
+               (unsigned long)flg, 0UL);
+    g_checks++;
+    if(c->ret_written == 0)
+    {
+        g_fails++;
+        printf("FAIL %s: ret not written (line %d)\n", what, __LINE__);
+        return 0;
+    }
+    id = (int32)c->ret;
+    if(id <= 0)
+    {
+        g_fails++;
+        printf("FAIL %s: got %d, want > 0 (line %d)\n", what, (int)id, __LINE__);
+        return 0;
+    }
+    return id;
+}
+
+static unsigned long t145_shmat_ok(t_ctx *c, int32 id, unsigned long uaddr,
+                                   uint32 flg, const char *what)
+{
+    unsigned long va;
+
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, uaddr,
+               (unsigned long)flg, 0UL);
+    g_checks++;
+    if(c->ret_written == 0)
+    {
+        g_fails++;
+        printf("FAIL %s: ret not written (line %d)\n", what, __LINE__);
+        return 0UL;
+    }
+    va = c->ret;
+    if((va < U_BASE) || (va >= (U_BASE + (unsigned long)U_SIZE)))
+    {
+        g_fails++;
+        printf("FAIL %s: got 0x%lx, not a window pointer (line %d)\n",
+               what, va, __LINE__);
+        return 0UL;
+    }
+    return va;
+}
+
+/* T145：默认档（ARKRTOS_USE_PAGING_SHM != 1）的 SysV 共享内存软件后端。
+ * 判据分十组：建段/查段、挑址与共享、旗标与固定地址、失败面与屏障、
+ * 卸载、shmctl 全套、SHM_REMAP、任务退出与 reset、边界同步失败面、
+ * 多空间过滤（仅 FORK 档）。 */
+static void t_t145(t_ctx *c)
+{
+    unsigned long base = U_BASE + ((unsigned long)U_SIZE / 2UL);
+    unsigned long limit = (unsigned long)U_EXEC_TOP;
+    unsigned long va;
+    unsigned long va1;
+    unsigned long va2;
+    unsigned long vc;
+    uint32 saved_ms = g_ms;
+    uint32 saved_step = g_ms_step;
+    int32 id;
+    int32 id2;
+    int32 idc;
+    uint32 i;
+
+    /* 让 lx_heap_base() 认定当前镜像不是 ELF：堆窗口从半程起算，固定地址
+     * 与挑址断言才能写成确定值。 */
+    u_put32(0u, 0u);
+    g_ms = 5000u;
+    g_ms_step = 0u;
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    g_sim_cur_space = 0u;
+#endif
+    fresh(c);
+    arkrtos_current_task_id = 7;
+
+    /* ===== S1：shmget 建段/查段/权限/上限/序号 ===== */
+    (void)call(c, T145_NR_SHMGET, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S1: shmget 长度 0 回 -EINVAL");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 8193UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S1: 默认档单段上限 8 KB，8193 回 -EINVAL");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 0xFFFFFFFFUL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S1: 向上取整溢出回 -EINVAL");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T145 S1: 没有 CREAT 查不到 key 回 -ENOENT");
+    id = t145_shmget_ok(c, 0x1234u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S1: 建段回正 id");
+    ck(((uint32)id >> 15) == 1u, "T145 S1: 首段槽号 0 编码为 1<<15");
+    ck(((uint32)id & 0x7FFFu) != 0u, "T145 S1: id 低 15 位序号非 0");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 64UL, 0UL, 0UL);
+    ck_ret(c, id, "T145 S1: 同 key 再查回同一个 id");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 32UL, 0UL, 0UL);
+    ck_ret(c, id, "T145 S1: 请求更小长度仍回同一个 id");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 128UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S1: 请求比已有段大回 -EINVAL");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 64UL,
+               (unsigned long)(T_IPC_CREAT | T_IPC_EXCL | 0600u), 0UL);
+    ck_ret(c, -T_EEXIST, "T145 S1: CREAT|EXCL 撞已有 key 回 -EEXIST");
+    (void)call(c, T145_NR_SHMGET, 0x1234UL, 64UL, 0666UL, 0UL);
+    ck_ret(c, id, "T145 S1: 带权限位查已有 key 回同一个 id");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S1: IPC_STAT 回 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 20u), 0666UL,
+         "T145 S1: 权限位更新为 0666");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 24u),
+         (unsigned long)((uint32)id & 0x7FFFu), "T145 S1: ds.seq 与 id 序号一致");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 32u), 8192u,
+         "T145 S1: ds.segsz 报向上取整到 8 KB 的长度");
+    {
+        uint32 bad = ((uint32)id & ~0x7FFFu) |
+                     ((((uint32)id & 0x7FFFu) == 1u) ? 2u : 1u);
+
+        (void)call(c, T145_NR_SHMCTL, (unsigned long)bad,
+                   (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+        ck_ret(c, -T_EINVAL, "T145 S1: 序号对不上的老 id 回 -EINVAL");
+    }
+    /* IPC_PRIVATE（key=0）：不查已有、直接占空槽；4 槽占满后 -ENOSPC */
+    id2 = t145_shmget_ok(c, 0u, 64UL, 0600u, "T145 S1: IPC_PRIVATE 建第 2 段");
+    ck(((uint32)id2 >> 15) == 2u, "T145 S1: IPC_PRIVATE 占槽 1");
+    for(i = 0u; i < 2u; i++)
+    {
+        int32 idp = t145_shmget_ok(c, 0u, 64UL, 0600u,
+                                   "T145 S1: IPC_PRIVATE 继续占空槽");
+        ck(((uint32)idp >> 15) == (3u + i), "T145 S1: 槽号按顺序递增");
+    }
+    (void)call(c, T145_NR_SHMGET, 0UL, 64UL, 0600UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "T145 S1: 4 槽占满再建回 -ENOSPC");
+
+    /* fresh 之后槽位都空，但序号不复位（换镜像也不复位）：新段 id 与老 id 不同 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id2 = t145_shmget_ok(c, 0u, 64UL, 0600u, "T145 S1: 重置后 IPC_PRIVATE 重建");
+    ck(((uint32)id2 >> 15) == 1u, "T145 S1: 重置后重新占槽 0");
+    ck(id2 != id, "T145 S1: 重置后同槽的新段换了新 id");
+    (void)t145_shmget_ok(c, 0x1235u, 8192UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S1: 8 KB 整段可建");
+    (void)call(c, T145_NR_SHMGET, 0x1236UL, 8193UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S1: 超过 8 KB 的新 key 回 -EINVAL");
+
+    /* ===== S2：内核挑址 + 同段两处挂载共享内容 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x2222u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S2: 建段");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S2: 首次挂载");
+    ck_u(va1, base, "T145 S2: 首次挑址落在堆窗口半程");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S2: 同段第二处挂载");
+    ck_u(va2, base + 0x2000UL, "T145 S2: 第二处挑址接在 8 KB 之后");
+    ck_u((unsigned long)u_get8((uint32)(va1 - U_BASE)), 0u,
+         "T145 S2: 新段内容全 0");
+    g_user[va1 - U_BASE + 5UL] = 0x5Au;
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 5u), 0u,
+         "T145 S2: 没进内核前第二处挂载看不到写入");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S2: 系统调用边界触发同步，getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va1 - U_BASE) + 5u), 0x5Au,
+         "T145 S2: 写入者自己的字节保留");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 5u), 0x5Au,
+         "T145 S2: 第二处挂载同步到同一份段内容");
+    g_user[va2 - U_BASE + 7UL] = 0x77u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S2: 第二处写入后 getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va1 - U_BASE) + 7u), 0x77u,
+         "T145 S2: 第一处挂载也看到第二处写入");
+    g_user[va1 - U_BASE + 0x10UL] = 0xABu;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S2: 再写后 getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 0x10u), 0xABu,
+         "T145 S2: 第二处挂载看到新字节");
+    ck_u((unsigned long)u_get8((uint32)(va1 - U_BASE) + 0x11u), 0u,
+         "T145 S2: 没写的相邻字节保持 0");
+
+    /* 固定地址挂载：地址原样使用，之后的挑址接在其后 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x2223u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S2: 建段（固定地址）");
+    va = t145_shmat_ok(c, id, base + 0x10000UL, 0u, "T145 S2: 固定地址挂载");
+    ck_u(va, base + 0x10000UL, "T145 S2: 固定地址原样返回");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S2: 固定挂载后挑址");
+    ck_u(va2, base + 0x12000UL, "T145 S2: 挑址从固定段之后继续");
+
+    /* ===== S3：旗标拒绝面 + 固定地址校验 + 4 处挂载上限 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x3333u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S3: 建段");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, 0UL,
+               (unsigned long)T145_SHM_RDONLY, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: SHM_RDONLY 做不到真只读回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, 0UL,
+               (unsigned long)T145_SHM_EXEC, 0UL);
+    ck_ret(c, -T_EACCES, "T145 S3: SHM_EXEC 非 root 回 -EACCES");
+    (void)call(c, T145_NR_SHMAT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: id 0 回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, 5UL << 15, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: 槽号越界回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, base + 0x100UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: 未对齐的固定地址回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, base - 0x2000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: 窗口之下的固定地址回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, limit, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: 尾部放不下整段回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, limit + 0x2000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: 窗口之上的固定地址回 -EINVAL");
+    va = t145_shmat_ok(c, id, base + 0x1234UL, T145_SHM_RND,
+                       "T145 S3: SHM_RND 向下取整挂载");
+    ck_u(va, base, "T145 S3: SHM_RND 按 8 KB 下取整");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, base, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S3: 高水位之下不带 REMAP 回 -EINVAL");
+    va = t145_shmat_ok(c, id, base + 0x2000UL, 0u, "T145 S3: 第二处固定地址");
+    ck_u(va, base + 0x2000UL, "T145 S3: 高水位之上固定地址可用");
+    (void)t145_shmat_ok(c, id, base + 0x4000UL, 0u, "T145 S3: 第三处固定地址");
+    (void)t145_shmat_ok(c, id, base + 0x6000UL, 0u, "T145 S3: 第四处固定地址");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "T145 S3: 每段 4 处挂载占满回 -ENOMEM");
+
+    /* ===== S4：失败面（挑址越界 / 拷入失败）与屏障 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x4444u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S4: 建段");
+    (void)call(c, T_NR_BRK, limit - 0x1000UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0, "T145 S4: brk 到窗口尾部成功");
+    ck_u(c->ret, limit - 0x1000UL, "T145 S4: brk 返回请求地址");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "T145 S4: 堆高水位顶到窗口尾部后挑址回 -ENOMEM");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x4445u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S4: 建段（拷入预算）");
+    g_to_budget = 0;
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "T145 S4: 挑址挂载拷入失败回 -ENOMEM");
+    g_to_budget = -1;
+    va = t145_shmat_ok(c, id, 0UL, 0u, "T145 S4: 预算恢复后挑址成功");
+    ck_u(va, base, "T145 S4: 失败的挑址没推走游标");
+    g_to_budget = 0;
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, base + 0x4000UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T145 S4: 固定地址挂载拷入失败回 -EFAULT");
+    g_to_budget = -1;
+    va2 = t145_shmat_ok(c, id, base + 0x4000UL, 0u,
+                        "T145 S4: 预算恢复后固定地址成功");
+    ck_u(va2, base + 0x4000UL, "T145 S4: 固定地址原样返回");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x4446u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S4: 建段（屏障）");
+    (void)call(c, T_NR_BRK, base + 0x8000UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0 && c->ret == base + 0x8000UL,
+       "T145 S4: brk 抬到 0x8000 成功");
+    va = t145_shmat_ok(c, id, base + 0x8000UL, 0u,
+                       "T145 S4: 固定地址挂载正好落在 brk 处");
+    ck_u(va, base + 0x8000UL, "T145 S4: 固定地址原样返回");
+    (void)call(c, T_NR_BRK, base + 0x9000UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0 && c->ret == base + 0x8000UL,
+       "T145 S4: 共享段之上的 brk 被屏障挡住");
+    (void)call(c, T_NR_BRK, base + 0x7000UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0 && c->ret == base + 0x7000UL,
+       "T145 S4: 屏障之下的 brk 照常生效");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S4: 屏障后挑址");
+    ck_u(va2, base + 0xa000UL, "T145 S4: 挑址接在固定共享段之后");
+
+    /* ===== S5：shmdt 卸载 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x5550u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S5: 建段");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S5: 首次挂载");
+    ck_u(va1, base, "T145 S5: 首次挑址落在半程");
+    (void)call(c, T145_NR_SHMDT, va1, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S5: shmdt 已挂载地址回 0");
+    (void)call(c, T145_NR_SHMDT, va1, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S5: 重复 shmdt 回 -EINVAL");
+    (void)call(c, T145_NR_SHMDT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S5: 地址 0 没有挂载记录回 -EINVAL");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S5: 卸载后再挂载");
+    ck_u(va2, base + 0x2000UL, "T145 S5: 挑址不回收已用段");
+    arkrtos_current_task_id = 5;
+    (void)call(c, T145_NR_SHMDT, va2, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S5: 别的任务卸不掉本任务的挂载");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T145_NR_SHMDT, va2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S5: 本任务 shmdt 回 0");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S5: 全卸载后 IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 0u,
+         "T145 S5: nattch 归 0");
+
+    /* ===== S6：shmctl（IPC_STAT/SET、SHM_STAT、IPC_INFO、SHM_INFO、RMID） ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T145_INFO_OFF], 0, 72u);
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_INFO,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: 没有段时 SHM_INFO 回 0");
+    ck_u((unsigned long)u_get32(T145_INFO_OFF + 0u), 0u,
+         "T145 S6: 没有段时 used_ids 为 0");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 8u), 0u,
+         "T145 S6: 没有段时 shm_tot 为 0");
+
+    id = t145_shmget_ok(c, 0x6660u, 100UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S6: 建段");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: IPC_STAT 回 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 0u), 0x6660UL, "T145 S6: ds.key");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 4u), 0u, "T145 S6: ds.uid 为 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 8u), 0u, "T145 S6: ds.gid 为 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 12u), 0u, "T145 S6: ds.cuid 为 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 16u), 0u, "T145 S6: ds.cgid 为 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 20u), 0600UL, "T145 S6: ds.mode");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 24u),
+         (unsigned long)((uint32)id & 0x7FFFu), "T145 S6: ds.seq");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 32u), 8192u,
+         "T145 S6: ds.segsz 报 8 KB");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 40u), 0u,
+         "T145 S6: 刚建段 ds.atime 为 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 48u), 0u,
+         "T145 S6: 刚建段 ds.dtime 为 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 56u), 5000u,
+         "T145 S6: ds.ctime 是建段时刻");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 64u), 7u,
+         "T145 S6: ds.cpid 是建段任务");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 68u), 0u, "T145 S6: ds.lpid 为 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 0u,
+         "T145 S6: 没挂载 ds.nattch 为 0");
+    g_to_budget = 0;
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T145 S6: IPC_STAT 拷出失败回 -EFAULT");
+    g_to_budget = -1;
+
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    u_put32(T145_DS_OFF + 20u, 0640u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_SET, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: IPC_SET 回 0");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: IPC_SET 后 IPC_STAT 回 0");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 20u), 0640UL,
+         "T145 S6: IPC_SET 改掉权限位");
+    g_from_budget = 0;
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_SET, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T145 S6: IPC_SET 读入失败回 -EFAULT");
+    g_from_budget = -1;
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_STAT,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, id, "T145 S6: SHM_STAT 按槽号 0 回该槽 id");
+    ck_u((unsigned long)u_get32(T145_DS_OFF + 0u), 0x6660UL,
+         "T145 S6: SHM_STAT 填的 ds.key");
+    (void)call(c, T145_NR_SHMCTL, 1UL, (unsigned long)T145_SHM_STAT,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S6: SHM_STAT 空槽回 -EINVAL");
+    (void)call(c, T145_NR_SHMCTL, 4UL, (unsigned long)T145_SHM_STAT,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S6: SHM_STAT 槽号越界回 -EINVAL");
+    g_to_budget = 0;
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_STAT,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T145 S6: SHM_STAT 拷出失败回 -EFAULT");
+    g_to_budget = -1;
+
+    memset(&g_user[T145_INFO_OFF], 0, 72u);
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_IPC_INFO,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: IPC_INFO 回 0");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 0u), 8192u,
+         "T145 S6: IPC_INFO shmmax 报 8 KB");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 8u), 1u,
+         "T145 S6: IPC_INFO shmmin 报 1");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 16u), 4u,
+         "T145 S6: IPC_INFO shmmni 报 4 槽");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 24u), 4u,
+         "T145 S6: IPC_INFO shmseg 报每段 4 挂载");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 32u), 8u,
+         "T145 S6: IPC_INFO shmall 报 4 槽 × 2 页");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 40u), 0u,
+         "T145 S6: IPC_INFO 尾部为 0");
+    g_to_budget = 0;
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_IPC_INFO,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T145 S6: IPC_INFO 拷出失败回 -EFAULT");
+    g_to_budget = -1;
+
+    memset(&g_user[T145_INFO_OFF], 0, 48u);
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_INFO,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: 一段时 SHM_INFO 回 0");
+    ck_u((unsigned long)u_get32(T145_INFO_OFF + 0u), 1u,
+         "T145 S6: used_ids 报 1");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 8u), 2u,
+         "T145 S6: shm_tot 报 2 页（8 KB）");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 16u), 2u,
+         "T145 S6: shm_rss 同 shm_tot");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 24u), 0u,
+         "T145 S6: shm_swp 为 0");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 32u), 0u,
+         "T145 S6: swap_attempts 为 0");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 40u), 0u,
+         "T145 S6: swap_successes 为 0");
+    id2 = t145_shmget_ok(c, 0x6661u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S6: 建第 2 段");
+    ck(((uint32)id2 >> 15) == 2u, "T145 S6: 第 2 段占槽 1");
+    memset(&g_user[T145_INFO_OFF], 0, 48u);
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_INFO,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: 两段时 SHM_INFO 回 0");
+    ck_u((unsigned long)u_get32(T145_INFO_OFF + 0u), 2u,
+         "T145 S6: used_ids 报 2");
+    ck_u((unsigned long)u_get64(T145_INFO_OFF + 8u), 4u,
+         "T145 S6: shm_tot 报 4 页");
+    g_to_budget = 0;
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_INFO,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T145 S6: SHM_INFO 拷出失败回 -EFAULT");
+    g_to_budget = -1;
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id, 11UL,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: SHM_LOCK 恒成立回 0");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id, 12UL,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: SHM_UNLOCK 恒成立回 0");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id, 99UL,
+               u_ptr(T145_INFO_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S6: 未知 cmd 回 -EINVAL");
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T_IPC_STAT,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S6: id 0 的 IPC_STAT 回 -EINVAL");
+
+    /* RMID：没人挂着立即回收；有人挂着标 removed 等最后一人撤走 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x6662u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S6: 建段（无挂载 RMID）");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S6: 无挂载 RMID 回 0");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S6: 无挂载 RMID 后老 id 立即失效");
+    (void)call(c, T145_NR_SHMGET, 0x6662UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T145 S6: RMID 后同 key 查不到");
+    id2 = t145_shmget_ok(c, 0x6662u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S6: RMID 后同 key 可重建");
+    ck(((uint32)id2 >> 15) == 1u, "T145 S6: 重建复用槽 0");
+    ck(id2 != id, "T145 S6: 重建的新段换了新 id");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x6663u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S6: 建段（有挂载 RMID）");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S6: 挂载");
+    ck_u(va1, base, "T145 S6: 首次挑址落在半程");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S6: 有挂载 RMID 回 0（只打标记）");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S6: removed 段 IPC_STAT 仍可读");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 1u,
+         "T145 S6: removed 段 nattch 仍为 1");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_SET, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S6: removed 段 IPC_SET 回 -EIDRM");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S6: removed 段再 RMID 回 -EIDRM");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id, 11UL,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S6: removed 段 SHM_LOCK 回 -EIDRM");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id, 0UL, 0UL, 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S6: removed 段 shmat 回 -EIDRM");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, 0UL, (unsigned long)T145_SHM_STAT,
+               u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, id, "T145 S6: removed 段 SHM_STAT 仍能按槽取到 id");
+    id2 = t145_shmget_ok(c, 0x6663u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S6: removed 段占着的槽不复用");
+    ck(((uint32)id2 >> 15) == 2u, "T145 S6: 同 key 重建落到槽 1");
+    (void)call(c, T145_NR_SHMDT, va1, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S6: 最后一个挂载 shmdt 回 0");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S6: 最后一人撤走后 removed 段被回收");
+
+    /* ===== S7：SHM_REMAP 原地换段 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0xA1u, 8192UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S7: 建段 A");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S7: 挂 A");
+    ck_u(va1, base, "T145 S7: A 落在半程");
+    id2 = t145_shmget_ok(c, 0xA2u, 8192UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S7: 建段 B");
+    va2 = t145_shmat_ok(c, id2, 0UL, 0u, "T145 S7: 挂 B");
+    ck_u(va2, base + 0x2000UL, "T145 S7: B 接在 A 之后");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, 0UL,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 不给地址回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, va1 + 1UL,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 目标未对齐回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, base - 0x2000UL,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 目标在窗口之下回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, limit,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 目标在窗口尾部放不下回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, limit + 0x2000UL,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 目标在窗口之上回 -EINVAL");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, base + 0x10000UL,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 目标没有本任务挂载回 -EINVAL");
+    arkrtos_current_task_id = 5;
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, va1,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: REMAP 目标不是本任务的挂载回 -EINVAL");
+    arkrtos_current_task_id = 7;
+
+    /* 段间不共享：写 A 的字节不会跑到 B 里 */
+    g_user[va1 - U_BASE + 3UL] = 0x11u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S7: getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 3u), 0u,
+         "T145 S7: A 的字节不会出现在 B 里");
+
+    /* B 原地换到自己的地址：先卸后挂，nattch 回到 1 */
+    va = t145_shmat_ok(c, id2, va2, T145_SHM_REMAP,
+                       "T145 S7: B 原地 REMAP 到自己的地址");
+    ck_u(va, va2, "T145 S7: REMAP 返回目标地址");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id2,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S7: REMAP 后 B IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 1u,
+         "T145 S7: 原地 REMAP 后 B 的 nattch 为 1");
+    g_user[va2 - U_BASE + 4UL] = 0x22u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S7: getpid 回 7（B 写后）");
+    ck_u((unsigned long)u_get8((uint32)(va1 - U_BASE) + 4u), 0u,
+         "T145 S7: B 的字节不会出现在 A 里");
+
+    /* C 段：RMID 后挂载还在；REMAP 目标被本段自己的挂载铺满时不能再挂 */
+    idc = t145_shmget_ok(c, 0xA3u, 8192UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S7: 建段 C");
+    vc = t145_shmat_ok(c, idc, 0UL, 0u, "T145 S7: 挂 C");
+    ck_u(vc, base + 0x4000UL, "T145 S7: C 接在 B 之后");
+    g_user[vc - U_BASE + 9UL] = 0x77u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S7: getpid 回 7（C 写后）");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)idc,
+               (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S7: C RMID 回 0（仍有挂载）");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)idc, vc,
+               (unsigned long)T145_SHM_REMAP, 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S7: removed 段 REMAP 回 -EIDRM");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)idc,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S7: removed 的 C IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 1u,
+         "T145 S7: removed 的 C nattch 为 1");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)idc, 0UL, 0UL, 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S7: removed 段普通 shmat 回 -EIDRM");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)idc,
+               (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, -T145_EIDRM, "T145 S7: removed 段再 RMID 回 -EIDRM");
+
+    /* B 换到 C 的地址：第二遍卸载把已 RMID 的 C 清掉（wipe），B 照常挂上 */
+    va = t145_shmat_ok(c, id2, vc, T145_SHM_REMAP,
+                       "T145 S7: B REMAP 到 C 的地址");
+    ck_u(va, vc, "T145 S7: REMAP 返回 C 的地址");
+    ck_u((unsigned long)u_get8((uint32)(vc - U_BASE) + 9u), 0u,
+         "T145 S7: 新挂载铺的是 B 的段内容（C 的 0x77 被覆盖）");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)idc,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S7: 最后一个挂载被换走后 C 被回收");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id2,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S7: B IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 2u,
+         "T145 S7: B 的 nattch 为 2（va2 与 vc 两处）");
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S7: A IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 1u,
+         "T145 S7: A 的 nattch 仍为 1");
+    g_user[vc - U_BASE + 2UL] = 0x5Cu;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S7: getpid 回 7（B 两处挂载写后）");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 2u), 0x5Cu,
+         "T145 S7: B 的另一处挂载同步到 0x5C");
+    ck_u((unsigned long)u_get8((uint32)(vc - U_BASE) + 2u), 0x5Cu,
+         "T145 S7: 写入的那一处挂载字节保留");
+    (void)call(c, T145_NR_SHMDT, vc, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S7: 卸掉 B 在 vc 的挂载回 0");
+    (void)call(c, T145_NR_SHMDT, va2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S7: 卸掉 B 在 va2 的挂载回 0");
+
+    /* ===== S8：任务退出收段 + reset 作废 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x7770u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S8: 建段");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S8: 第一处挂载");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S8: 第二处挂载");
+    ck_u(va1, base, "T145 S8: 第一处落在半程");
+    ck_u(va2, base + 0x2000UL, "T145 S8: 第二处接在其后");
+    g_user[va1 - U_BASE + 4UL] = 0x44u;
+    arkrtos_linux_abi_on_task_exit(5);
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S8: 别的任务退出后 IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 2u,
+         "T145 S8: 别的任务退出不撤本任务的挂载");
+    arkrtos_linux_abi_on_task_exit(7);
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S8: 本任务退出后 IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 0u,
+         "T145 S8: 本任务退出撤掉全部挂载");
+    g_user[va1 - U_BASE + 4UL] = 0u;
+    va = t145_shmat_ok(c, id, 0UL, 0u, "T145 S8: 退出后重新挂载");
+    ck_u((unsigned long)u_get8((uint32)(va - U_BASE) + 4u), 0x44u,
+         "T145 S8: 退出前写进段的字节在重新挂载后还在");
+    g_from_budget = 0;
+    arkrtos_linux_abi_on_task_exit(7);
+    g_from_budget = -1;
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S8: 退出收段拷不回窗口后 IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 0u,
+         "T145 S8: 退出收段失败也照样撤挂载");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id2 = t145_shmget_ok(c, 0x7772u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S8: 建段（RMID 后退出）");
+    va = t145_shmat_ok(c, id2, 0UL, 0u, "T145 S8: 挂载");
+    ck_u(va, base, "T145 S8: 挂载落在半程");
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id2,
+               (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, 0, "T145 S8: RMID 回 0");
+    arkrtos_linux_abi_on_task_exit(7);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id2,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S8: 退出撤掉最后一个挂载后 removed 段被回收");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id2 = t145_shmget_ok(c, 0x7771u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S8: 建段（reset 作废）");
+    va = t145_shmat_ok(c, id2, 0UL, 0u, "T145 S8: 挂载");
+    ck_u(va, base, "T145 S8: 挂载落在半程");
+    arkrtos_linux_abi_reset();
+    ctx_init(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id2,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S8: reset 后老段作废");
+
+    /* ===== S9：边界同步的失败面 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    id = t145_shmget_ok(c, 0x8880u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S9: 建段");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S9: 第一处挂载");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S9: 第二处挂载");
+    ck_u(va1, base, "T145 S9: 第一处落在半程");
+    ck_u(va2, base + 0x2000UL, "T145 S9: 第二处接在其后");
+    g_user[va1 - U_BASE + 6UL] = 0x66u;
+    g_from_budget = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, 7, "T145 S9: 收段读不回窗口时 getpid 仍回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 6u), 0u,
+         "T145 S9: 收段失败时本次不同步");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S9: 预算恢复后 getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 6u), 0x66u,
+         "T145 S9: 预算恢复后补上同步");
+    g_user[va1 - U_BASE + 8UL] = 0x88u;
+    g_to_budget = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, 7, "T145 S9: 铺回窗口失败时 getpid 仍回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 8u), 0u,
+         "T145 S9: 铺回失败时第二处挂载保持旧值");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S9: 再次 getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 8u), 0x88u,
+         "T145 S9: 下次边界把没铺成功的字节补上");
+    ck_u((unsigned long)u_get8((uint32)(va1 - U_BASE) + 8u), 0x88u,
+         "T145 S9: 写入者自己的字节保持 0x88");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 8u), 0x88u,
+         "T145 S9: 铺回成功后不再反复覆盖");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    /* ===== S10：地址空间过滤（FORK 档多空间） ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_sim_cur_space = 0u;
+    id = t145_shmget_ok(c, 0x9990u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S10: 建段");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S10: 第一处挂载");
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S10: 第二处挂载");
+    ck_u(va1, base, "T145 S10: 第一处落在半程");
+    ck_u(va2, base + 0x2000UL, "T145 S10: 第二处接在其后");
+    g_user[va1 - U_BASE + 5UL] = 0x99u;
+    g_sim_cur_space = 1u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S10: 另一空间里 getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 5u), 0u,
+         "T145 S10: 另一空间不碰本空间的挂载");
+    g_sim_cur_space = 0u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T145 S10: 回到本空间 getpid 回 7");
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 5u), 0x99u,
+         "T145 S10: 回到本空间后同步到 0x99");
+    g_sim_cur_space = 1u;
+    arkrtos_linux_abi_on_task_exit(7);
+    g_sim_cur_space = 0u;
+    memset(&g_user[T145_DS_OFF], 0, 80u);
+    (void)call(c, T145_NR_SHMCTL, (unsigned long)id,
+               (unsigned long)T_IPC_STAT, u_ptr(T145_DS_OFF), 0UL);
+    ck_ret(c, 0, "T145 S10: 退出后 IPC_STAT 回 0");
+    ck_u((unsigned long)u_get64(T145_DS_OFF + 72u), 0u,
+         "T145 S10: 退出撤挂载不看空间（只看任务号）");
+#endif
+
+    /* ===== S11：退出收段把用户最后改的字节收进段 ===== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    g_sim_cur_space = 0u;
+#endif
+    id = t145_shmget_ok(c, 0x9991u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S11: 建段");
+    va1 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S11: 挂载");
+    ck_u(va1, base, "T145 S11: 首处挂载落在半程");
+    g_user[va1 - U_BASE + 10UL] = 0x6Au;
+    /* 中间不经过任何系统调用：退出收段自己要把这处改动收进段 */
+    arkrtos_linux_abi_on_task_exit(7);
+    va2 = t145_shmat_ok(c, id, 0UL, 0u, "T145 S11: 退出后重新挂载");
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    ck_u(va2, base, "T145 S11: 退出清槽后重新挂载回到半程");
+#else
+    ck_u(va2, base + 0x2000UL, "T145 S11: 重新挂载接在上一处之后");
+#endif
+    ck_u((unsigned long)u_get8((uint32)(va2 - U_BASE) + 10u), 0x6Au,
+         "T145 S11: 退出收段把最后改的字节收进段");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    /* ===== S12：同空间重叠拒绝与内核挑址跳过已占的对（FORK 档两个任务槽） ===== */
+    fresh(c);
+    g_sim_cur_space = 0u;
+    arkrtos_current_task_id = 5;
+    id = t145_shmget_ok(c, 0x9A10u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                        "T145 S12: 任务 5 建段 A");
+    va1 = t145_shmat_ok(c, id, base, 0u, "T145 S12: 任务 5 固定挂到半程");
+    ck_u(va1, base, "T145 S12: 任务 5 固定地址生效");
+    arkrtos_current_task_id = 7;
+    id2 = t145_shmget_ok(c, 0x9A11u, 64UL, (uint32)(T_IPC_CREAT | 0600u),
+                         "T145 S12: 任务 7 建段 B");
+    (void)call(c, T145_NR_SHMAT, (unsigned long)id2, base, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T145 S12: 固定地址撞上同空间别人的挂载回 -EINVAL");
+    va2 = t145_shmat_ok(c, id2, 0UL, 0u, "T145 S12: 任务 7 内核挑址跳过已占的对");
+    ck_u(va2, base + 0x2000UL, "T145 S12: 挑址从半程起跳过任务 5 占的那对");
+#endif
+
+    /* ===== S13：15 位序号回绕到 1（0 保留） ===== */
+    fresh(c);
+    {
+        uint32 tries;
+        uint32 prev = 0u;
+        uint32 wrapped = 0u;
+
+        for(tries = 0u; tries < 40000u; tries++)
+        {
+            int32 sid;
+            uint32 sq;
+
+            (void)call(c, T145_NR_SHMGET, 0UL, 64UL,
+                       (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+            sid = (int32)c->ret;
+            if(sid <= 0)
+            {
+                break;
+            }
+            sq = (uint32)sid & 0x7FFFu;
+            if((sq == 1u) && (prev == 0x7FFFu))
+            {
+                wrapped = 1u;
+                (void)call(c, T145_NR_SHMCTL, (unsigned long)sid,
+                           (unsigned long)T_IPC_RMID, 0UL, 0UL);
+                break;
+            }
+            prev = sq;
+            (void)call(c, T145_NR_SHMCTL, (unsigned long)sid,
+                       (unsigned long)T_IPC_RMID, 0UL, 0UL);
+            if((int32)c->ret != 0)
+            {
+                break;
+            }
+        }
+        ck(wrapped != 0u, "T145 S13: 序号从 0x7FFF 回绕到 1（0 保留）");
+    }
+
+    /* 收尾：恢复共享桩的默认状态 */
+    fresh(c);
+    g_from_budget = -1;
+    g_to_budget = -1;
+    arkrtos_current_task_id = 7;
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    g_sim_cur_space = 0u;
+#endif
+    g_ms = saved_ms;
+    g_ms_step = saved_step;
+}
+#endif /* ARKRTOS_USE_PAGING_SHM != 1 */
+
 int main(void)
 {
     t_ctx c;
@@ -89813,6 +90677,9 @@ int main(void)
     t_filemap(&c);
     t_filemap_edge(&c);
     t_t144(&c);
+#endif
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    t_t145(&c);
 #endif
 
     if(g_fails != 0)

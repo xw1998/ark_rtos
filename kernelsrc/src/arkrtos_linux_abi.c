@@ -6122,7 +6122,6 @@ static unsigned long lx_heap_hi(void)
  * 共享映射会叠进第一对的另一半，被端口按「这一段已经有内容」拒绝，形式上
  * 是 -ENOMEM，读起来像内存不够。私有映射不这样要求：按需缺页的一对里可
  * 以住两个不同进程的不同页。 */
-#if (ARKRTOS_USE_PAGING_SHM == 1)
 static unsigned long lx_pair_up(unsigned long v)
 {
     unsigned long mask = 0x1FFFul;
@@ -6133,7 +6132,6 @@ static unsigned long lx_pair_up(unsigned long v)
     }
     return (v + mask) & ~mask;
 }
-#endif
 
 static int32 lx_fd_find(int32 fd)
 {
@@ -47464,12 +47462,6 @@ static const lx_unsup_t s_lx_unsup[] =
 #if (ARKRTOS_USE_LINUX_FORK != 1)
     {  117u, -LX_ENOSYS },   /* ptrace（仅非 FORK 档：FORK 档走 T77 控制面） */
 #endif
-#if (ARKRTOS_USE_PAGING_SHM != 1)
-    {  194u, -LX_ENOSYS },   /* shmget */
-    {  195u, -LX_ENOSYS },   /* shmctl */
-    {  196u, -LX_ENOSYS },   /* shmat */
-    {  197u, -LX_ENOSYS },   /* shmdt */
-#endif
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
@@ -53199,9 +53191,9 @@ static int32 lx_mq_getsetattr(void *p_ctx)
  *   - SysV 消息队列 msgget(186) msgsnd(189) msgrcv(188) msgctl(187)
  *   - SysV 信号量   semget(190) semop(193) semtimedop(192/420) semctl(191)
  *   - kcmp(272)
- * SysV 共享内存 shmget/shmctl/shmat/shmdt(194-197) **仍回 -ENOSYS**：本档没有
- * 「把内核物理帧映射进用户地址空间」的 ABI 通路（ARKRTOS_USE_PAGING_SHM 只在
- * fork 门禁的显式档里编），硬做出来的所谓共享内存只是各进程自己的一份拷贝。
+ * SysV 共享内存 shmget/shmctl/shmat/shmdt(194-197)：T21 起在帧池档
+ * （ARKRTOS_USE_PAGING_SHM == 1）真实现；T145 起默认档也有软件后端（单段
+ * ≤ 8 KB、4 槽，系统调用边界同步），口径见本文件 T21 块头注释。
  *
  * 共同边界（都写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
  *   - 对象是内核常驻表（LX_MSQ_MAX / LX_SEM_MAX 条），换镜像（reset）即作废、
@@ -55295,19 +55287,32 @@ static int32 lx_file_handle_ns(void *p_ctx)
     return -LX_EOPNOTSUPP;
 }
 
-#if (ARKRTOS_USE_PAGING_SHM == 1)
 /* ---------------- SysV 共享内存 shmget/shmctl/shmat/shmdt（T21） ----------------
  *
- * 这一层把 T20 的四个端口原语（pair_acquire/pair_release +
- * map_foreign/unmap_foreign）接成 Linux 的 SysV 段语义：
- *   - 段是内核常驻对象，帧的所有权在段上（pair_acquire），不在任何地址空间；
- *   - shmat 只把段帧「挂载」进调用者的窗口（map_foreign），shmdt 只「卸载」
- *     （unmap_foreign）—— 谁都不还帧，只有最后一个引用撤掉、且段已被
- *     IPC_RMID 标记时才真正还池（pair_release 归零 → frame_free）；
- *   - 退出/换镜像按挂载记录把引用减回去，避免帧被永久钉在池子里。
+ * 两种后端共用同一套段表/挂载表/统计与 shmctl 语义，差别只在「段内容住在
+ * 哪、挂载怎么进用户窗口」：
+ *   - ARKRTOS_USE_PAGING_SHM == 1（帧池后端）：这一层把 T20 的四个端口原语
+ *     （pair_acquire/pair_release + map_foreign/unmap_foreign）接成 Linux 的
+ *     SysV 段语义：段是内核常驻对象，帧的所有权在段上（pair_acquire），不在
+ *     任何地址空间；shmat 只把段帧「挂载」进调用者的窗口（map_foreign），
+ *     shmdt 只「卸载」（unmap_foreign）—— 谁都不还帧，只有最后一个引用撤掉、
+ *     且段已被 IPC_RMID 标记时才真正还池（pair_release 归零 → frame_free）；
+ *     退出/换镜像按挂载记录把引用减回去，避免帧被永久钉在池子里。
+ *   - 默认档（ARKRTOS_USE_PAGING_SHM != 1，软件后端）：没有帧池原语可借，
+ *     段内容住在内核的 sw[] 缓冲里（单段上限 LX_SHM_SW_BYTES = 8 KB），每次
+ *     shmat 把 sw[] 拷进调用者的窗口，并在挂载记录里留一份「上次同步时的
+ *     VA 内容」影子 base[]。用户态与内核态之间没有缺页/写陷阱，所以同步放
+ *     在系统调用边界（lx_shm_sw_sync）：入口先按影子把用户改过的字节收进
+ *     sw[]，再把 sw[] 里变了的字节铺回每个挂载（用户没动过的字节才覆盖）；
+ *     出口再同步一次（把本次调用里内核改动的段内容铺回所有挂载）。shmdt 与
+ *     任务退出前也先收一遍。语义是「系统调用边界可见的共享内存」：两个挂载
+ *     之间写一个字节，中间不经过系统调用的话互相看不到 —— 这是如实写在
+ *     docs/Linux二进制100%兼容-口径与路线图.md §3.2 里的边界，不假装成真
+ *     共享页。
  *
  * 粒度是 8 KB 对：shmget 的 size 向上取整到 8 KB，shmat 的 VA 起点也落在
- * 8 KB 边界（lx_pair_up）。4 KB 的段会独占一整对。
+ * 8 KB 边界（lx_pair_up）。4 KB 的段会独占一整对。默认档单段上限 8 KB
+ * （一对），超过的请求如实 -EINVAL（要更大的段请开 ARKRTOS_USE_PAGING_SHM 档）。
  *
  * 诚实边界（同时写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
  *   - shmat 支持内核挑地址与指定地址（SHM_RND）；SHM_RDONLY 仍 -EINVAL
@@ -55315,18 +55320,32 @@ static int32 lx_file_handle_ns(void *p_ctx)
  *     CAP_SYS_ADMIN）；T88 起 SHM_REMAP 做子集实现：仅替换本任务自己的、
  *     恰好连续铺满目标段的 shm 挂载，覆盖不齐 / 有别的东西 -EINVAL；
  *   - nattch 统计的是 shmat 次数，fork 继承来的映射不另记（Linux 里
- *     nattch 也不随 fork 增加）；子进程继承来的段映射仍是共享的（fork 的
- *     space_clone 保留 MAP_SHARED 标记，不触发写时复制）；
+ *     nattch 也不随 fork 增加）；SHM 档子进程继承来的段映射仍是共享的
+ *     （fork 的 space_clone 保留 MAP_SHARED 标记，不触发写时复制）；默认档
+ *     的软件同步按「挂载所在空间」做，fork 出的子进程对继承映射的读写不参与
+ *     自动同步，子进程重新 shmat 同一段后才与别的挂载共享；
+ *   - 默认档固定地址挂载要求地址在堆高水位之上（低于高水位视为已被 brk/
+ *     mmap/shm 占用，-EINVAL），成功挂载后同样把 mmap 游标推到段尾；
  *   - IPC_STAT/IPC_SET 只填/读本层真有的字段（key/mode/segsz/atime/dtime/
  *     ctime/cpid/nattch），uid/gid 恒 0（单用户）；
  *   - SHM_LOCK/UNLOCK(11/12) 恒成功（本内核无 swap，段本就常驻）；
- *   - IPC_INFO/SHM_INFO 不认，-EINVAL。
+ *   - IPC_INFO/SHM_INFO 在 SHM 档按帧池口径报（shmmax = 帧池总字节），默认档
+ *     按软件池口径报（shmmax = 8 KB 单段上限、shmall = 4 段 × 2 页）。
  */
 
-#define LX_SHM_MAX                  (4u)
+#define LX_SYSV_SHM_MAX             (4u)
 #define LX_SHM_ATT_MAX              (4u)        /* 每段最多几处挂载 */
 #define LX_SHM_ID_SHIFT             (15u)
 #define LX_SHM_SEQ_MASK             (0x7FFFu)
+
+/* 「当前地址空间号」：FORK 档按任务切空间，用分页层的 current；
+ * 非 FORK 档全系统只有一个 Linux ABI 空间（没有第二个进程可切），
+ * 固定 0 即一致口径 —— 也避免在没有分页空间桩的档里拉不存在的符号。 */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+#define LX_SHM_SPACE_CUR()          arkrtos_paging_space_current()
+#else
+#define LX_SHM_SPACE_CUR()          (0u)
+#endif
 
 /* shmctl 的 cmd（Linux ipc.h）：IPC_INFO=3 / SHM_STAT=13 / SHM_INFO=14。
  * 前三个 IPC_* 已经有了，这里只补缺的三个。 */
@@ -55361,6 +55380,8 @@ static int32 lx_file_handle_ns(void *p_ctx)
 #define LX_SHM_DS_LPID_OFF          (68u)
 #define LX_SHM_DS_NATTCH_OFF        (72u)
 #define LX_SHM_DS_BYTES             (80u)
+/* 默认档（软件后端）单段容量上限：与「一对共享页」同口径（8 KB）。 */
+#define LX_SHM_SW_BYTES             (8192u)
 
 typedef struct
 {
@@ -55372,8 +55393,12 @@ typedef struct
     uint32 mode;
     uint32 size;                        /* 用户请求的字节数 */
     uint32 len;                         /* 向上取整到 8 KB 的实际映射长度 */
+#if (ARKRTOS_USE_PAGING_SHM == 1)
     uint32 pa;                          /* 段首帧 PA（4 KB 对齐） */
     uint32 npairs;                      /* len / 8 KB */
+#else
+    uint8  sw[LX_SHM_SW_BYTES];         /* 默认档：段内容（单段 ≤ 8 KB） */
+#endif
     int32  cpid;
     uint32 ctime;
     uint32 atime;
@@ -55389,10 +55414,18 @@ typedef struct
     unsigned long va;
     unsigned long len;
     int32  task;
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    uint8  base[LX_SHM_SW_BYTES];       /* 默认档：上次同步时该挂载 VA 的内容影子 */
+#endif
 } lx_shm_att_t;
 
-static lx_shm_t     s_shm[LX_SHM_MAX];
-static lx_shm_att_t s_shm_att[LX_SHM_MAX][LX_SHM_ATT_MAX];
+static lx_shm_t     s_shm[LX_SYSV_SHM_MAX];
+static lx_shm_att_t s_shm_att[LX_SYSV_SHM_MAX][LX_SHM_ATT_MAX];
+
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+/* 默认档同步用的整段临时缓冲（flush/reload 各拷一遍，不占栈）。 */
+static uint8 s_shm_sw_tmp[LX_SHM_SW_BYTES];
+#endif
 
 static void lx_shm_wr32(uint8 *p, uint32 off, uint32 v)
 {
@@ -55430,7 +55463,7 @@ static int32 lx_shm_lookup(uint32 id)
         return -1;
     }
     qi--;
-    if(qi >= LX_SHM_MAX)
+    if(qi >= LX_SYSV_SHM_MAX)
     {
         return -1;
     }
@@ -55446,6 +55479,7 @@ static int32 lx_shm_lookup(uint32 id)
     return (int32)qi;
 }
 
+#if (ARKRTOS_USE_PAGING_SHM == 1)
 /* 把段帧连同它们的挂载引用一起还给池子（只在「没人挂着」时调用）。 */
 static void lx_shm_drop_frames(uint32 qi)
 {
@@ -55458,14 +55492,25 @@ static void lx_shm_drop_frames(uint32 qi)
     s_shm[qi].pa     = 0u;
     s_shm[qi].npairs = 0u;
 }
+#endif
 
 /* 清一个段槽；seq 特意不清（下一次在这格上建的对象要换新序号，老 id 才
  * 不会被当成新对象）。 */
 static void lx_shm_wipe(uint32 qi)
 {
     uint32 a;
-
+#if (ARKRTOS_USE_PAGING_SHM == 1)
     lx_shm_drop_frames(qi);
+#else
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)LX_SHM_SW_BYTES; k++)
+        {
+            s_shm[qi].sw[k] = 0u;
+        }
+    }
+#endif
     s_shm[qi].used    = 0u;
     s_shm[qi].removed = 0u;
     s_shm[qi].nattch  = 0u;
@@ -55501,6 +55546,144 @@ static void lx_shm_ds_fill(uint32 qi, uint8 *ds)
     lx_shm_wr64(ds, LX_SHM_DS_NATTCH_OFF, (unsigned long long)s_shm[qi].nattch);
 }
 
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+/* 目标区间 [va, va+len) 是否与同空间的任一活挂载重叠（默认档挑址/占用判定用）。 */
+static uint32 lx_shm_sw_overlap(uint32 space, unsigned long va, unsigned long len)
+{
+    uint32 qi;
+    uint32 a;
+    unsigned long end = va + len;
+
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
+    {
+        if(s_shm[qi].used == 0u)
+        {
+            continue;
+        }
+        for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+        {
+            lx_shm_att_t *at = &s_shm_att[qi][a];
+            unsigned long aend;
+
+            if((at->used == 0u) || (at->space != space))
+            {
+                continue;
+            }
+            aend = at->va + at->len;
+            if((va < aend) && (at->va < end))
+            {
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
+
+/* 默认档的系统调用边界同步：flush（用户态 → 段）+ reload（段 → 用户态）。
+ * 只动「当前空间」的挂载：拷贝走的是当前任务的用户窗口，别的空间的挂载等
+ * 那个空间自己进内核时再同步。没有任何段存活时一眼返回（O(4) 扫描），
+ * 不碰窗口 —— 没建过 SysV 段的程序在每次系统调用上零额外开销。 */
+static void lx_shm_sw_sync(void)
+{
+    uint32 qi;
+    uint32 a;
+    uint32 k;
+    uint32 space = LX_SHM_SPACE_CUR();
+
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
+    {
+        if(s_shm[qi].used != 0u)
+        {
+            break;
+        }
+    }
+    if(qi >= LX_SYSV_SHM_MAX)
+    {
+        return;
+    }
+    /* 第一遍：用户态改过的字节收进段。影子 base[] 记着上次同步时的内容，
+     * 逐字节比较 —— 没改的字节不动段，改了的同时更新段与影子。 */
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
+    {
+        uint32 len;
+
+        if(s_shm[qi].used == 0u)
+        {
+            continue;
+        }
+        len = s_shm[qi].len;
+        for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+        {
+            lx_shm_att_t *at = &s_shm_att[qi][a];
+
+            if((at->used == 0u) || (at->space != space))
+            {
+                continue;
+            }
+            if(arkrtos_copy_from_user(s_shm_sw_tmp, (const void *)at->va, len) != 0)
+            {
+                continue;
+            }
+            for(k = 0u; k < len; k++)
+            {
+                if(s_shm_sw_tmp[k] != at->base[k])
+                {
+                    s_shm[qi].sw[k] = s_shm_sw_tmp[k];
+                    at->base[k]    = s_shm_sw_tmp[k];
+                }
+            }
+        }
+    }
+    /* 第二遍：把段里的最新内容铺回每个挂载。只覆盖「用户没动过」的字节
+     * （与影子相同）；用户刚写过的字节以用户为准（第一遍已收进段）。 */
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
+    {
+        uint32 len;
+
+        if(s_shm[qi].used == 0u)
+        {
+            continue;
+        }
+        len = s_shm[qi].len;
+        for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+        {
+            lx_shm_att_t *at = &s_shm_att[qi][a];
+            uint8 changed = 0u;
+
+            if((at->used == 0u) || (at->space != space))
+            {
+                continue;
+            }
+            if(arkrtos_copy_from_user(s_shm_sw_tmp, (const void *)at->va, len) != 0)
+            {
+                continue;
+            }
+            for(k = 0u; k < len; k++)
+            {
+                if(s_shm_sw_tmp[k] == at->base[k])
+                {
+                    if(s_shm_sw_tmp[k] != s_shm[qi].sw[k])
+                    {
+                        s_shm_sw_tmp[k] = s_shm[qi].sw[k];
+                        changed = 1u;
+                    }
+                }
+            }
+            if(changed != 0u)
+            {
+                if(arkrtos_copy_to_user((void *)at->va, s_shm_sw_tmp, len) == 0)
+                {
+                    for(k = 0u; k < len; k++)
+                    {
+                        at->base[k] = s_shm[qi].sw[k];
+                    }
+                }
+            }
+        }
+    }
+}
+#endif /* ARKRTOS_USE_PAGING_SHM != 1 */
+
 /* shmget(key, size, shmflg) */
 static int32 lx_shmget(void *p_ctx)
 {
@@ -55515,7 +55698,7 @@ static int32 lx_shmget(void *p_ctx)
     }
     if(key != 0u)
     {
-        for(i = 0u; i < LX_SHM_MAX; i++)
+        for(i = 0u; i < LX_SYSV_SHM_MAX; i++)
         {
             if((s_shm[i].used != 0u) && (s_shm[i].key == key) &&
                (s_shm[i].removed == 0u))
@@ -55541,19 +55724,20 @@ static int32 lx_shmget(void *p_ctx)
             return -LX_ENOENT;
         }
     }
-    for(i = 0u; i < LX_SHM_MAX; i++)
+    for(i = 0u; i < LX_SYSV_SHM_MAX; i++)
     {
         if(s_shm[i].used == 0u)
         {
             break;
         }
     }
-    if(i >= LX_SHM_MAX)
+    if(i >= LX_SYSV_SHM_MAX)
     {
         return -LX_ENOSPC;
     }
     {
         unsigned long len = lx_pair_up((unsigned long)sz);
+#if (ARKRTOS_USE_PAGING_SHM == 1)
         uint32 pa;
         uint32 pairs;
         uint32 k;
@@ -55582,6 +55766,15 @@ static int32 lx_shmget(void *p_ctx)
                 return -LX_ENOMEM;
             }
         }
+#else
+        uint32 k;
+
+        if((len == 0ul) || ((uint32)len < sz) ||
+           (len > (unsigned long)LX_SHM_SW_BYTES))
+        {
+            return -LX_EINVAL;      /* 默认档单段上限 8 KB（一对共享页） */
+        }
+#endif
         lx_shm_wipe(i);
         s_shm[i].seq = (s_shm[i].seq + 1u) & (uint32)LX_SHM_SEQ_MASK;
         if(s_shm[i].seq == 0u)
@@ -55593,14 +55786,21 @@ static int32 lx_shmget(void *p_ctx)
         s_shm[i].mode   = flg & 0777u;
         s_shm[i].size   = sz;
         s_shm[i].len    = (uint32)len;
+#if (ARKRTOS_USE_PAGING_SHM == 1)
         s_shm[i].pa     = pa;
         s_shm[i].npairs = pairs;
+#else
+        for(k = 0u; k < (uint32)len; k++)
+        {
+            s_shm[i].sw[k] = 0u;
+        }
+#endif
         s_shm[i].cpid   = (int32)arkrtos_current_task_id;
         s_shm[i].ctime  = (uint32)arkrtos_kernel_get_time();
     }
     return (int32)lx_shm_id(i);
 }
-
+#if (ARKRTOS_USE_PAGING_SHM == 1)
 /* shmat(shmid, shmaddr, shmflg)
  * 两种地址来源：shmaddr==0 由内核在堆窗口里挑（整对边界）；shmaddr!=0 是
  * 调用方指定（跨进程约定同一地址时用），本层要求 8 KB 对齐，带 SHM_RND 时
@@ -55679,7 +55879,7 @@ static int32 lx_shmat(void *p_ctx)
         while(cur < need_end)
         {
             hit = 0;
-            for(q = 0u; q < LX_SHM_MAX; q++)
+            for(q = 0u; q < LX_SYSV_SHM_MAX; q++)
             {
                 if(s_shm[q].used == 0u)
                 {
@@ -55713,7 +55913,7 @@ static int32 lx_shmat(void *p_ctx)
             }
         }
         /* 第二遍才动：逐段卸载旧挂载（与 shmdt 同口径）。 */
-        for(q = 0u; q < LX_SHM_MAX; q++)
+        for(q = 0u; q < LX_SYSV_SHM_MAX; q++)
         {
             if(s_shm[q].used == 0u)
             {
@@ -55820,7 +56020,253 @@ static int32 lx_shmat(void *p_ctx)
     return LX_RET_PTR_DONE;
 }
 
-/* shmdt(shmaddr)：按「当前任务 + 地址」找到自己的挂载记录再卸载。 */
+#else /* ARKRTOS_USE_PAGING_SHM != 1：软件后端的 shmat */
+/* 默认档的 shmat：没有帧池与 map_foreign，一次「挂载」就是在调用者窗口里
+ * 挑一段 8 KB 对齐的地址、把 sw[] 拷进去，再留一份影子 base[] 供系统调用
+ * 边界同步。地址合法性按 bump 模型判：整个段要落在堆窗口内；固定地址还
+ * 要求不低于堆高水位（高水位之下视为已被 brk/mmap/shm 占用），且不与同
+ * 空间的任何活挂载重叠 —— 不满足回 -EINVAL，与 SHM 档「map_foreign 拒绝」
+ * 同口径。成功挂载同样把 mmap 游标推到段尾（固定地址也推，bump 不回收），
+ * 免得之后的 mmap/brk 从同一条对里长出来。 */
+static int32 lx_shmat(void *p_ctx)
+{
+    uint32 id           = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uaddr = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flg          = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  qi           = lx_shm_lookup(id);
+    int32  me           = (int32)arkrtos_current_task_id;
+    unsigned long base;
+    unsigned long limit;
+    unsigned long va;
+    uint32 space;
+    uint32 len;
+    uint32 a;
+    uint32 k;
+
+    if(qi < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(s_shm[qi].removed != 0u)
+    {
+        return -LX_EIDRM;
+    }
+    /* T88 口径同 SHM 档：SHM_RDONLY 做不到真只读 → -EINVAL；SHM_EXEC 非 root
+     * → -EACCES；SHM_REMAP 只替换本任务自己首尾相接铺满目标段的挂载。 */
+    if((flg & (uint32)LX_SHM_RDONLY) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((flg & (uint32)LX_SHM_EXEC) != 0u)
+    {
+        return -LX_EACCES;
+    }
+    base  = lx_heap_base();
+    limit = lx_heap_end();
+    len   = s_shm[qi].len;
+    space = LX_SHM_SPACE_CUR();
+    if((flg & (uint32)LX_SHM_REMAP) != 0u)
+    {
+        unsigned long cur;
+        unsigned long need_end;
+        uint32 q;
+        uint32 aa;
+        int32  hit;
+
+        if(uaddr == 0ul)
+        {
+            return -LX_EINVAL;          /* REMAP 必须给目标地址 */
+        }
+        va = uaddr;
+        if((va & (LX_SHM_LBA - 1ul)) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if((va < base) || (va > limit) ||
+           ((unsigned long)len > (limit - va)))
+        {
+            return -LX_EINVAL;
+        }
+        /* 第一遍只校验：目标段必须由本任务自己的挂载首尾相接铺满。 */
+        cur = va;
+        need_end = va + (unsigned long)len;
+        while(cur < need_end)
+        {
+            hit = 0;
+            for(q = 0u; q < LX_SYSV_SHM_MAX; q++)
+            {
+                if(s_shm[q].used == 0u)
+                {
+                    continue;
+                }
+                for(aa = 0u; aa < LX_SHM_ATT_MAX; aa++)
+                {
+                    lx_shm_att_t *at = &s_shm_att[q][aa];
+
+                    if((at->used == 0u) || (at->task != me) ||
+                       (at->space != space) || (at->va != cur))
+                    {
+                        continue;
+                    }
+                    if((at->len == 0ul) || (at->len > (need_end - cur)))
+                    {
+                        return -LX_EINVAL;  /* 对不齐：不切半条挂载 */
+                    }
+                    cur += at->len;
+                    hit = 1;
+                    break;
+                }
+                if(hit != 0)
+                {
+                    break;
+                }
+            }
+            if(hit == 0)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        /* 第二遍才动：逐段卸载旧挂载（与 shmdt 同口径；默认档没有
+         * unmap_foreign，挂载记录就是全部状态）。 */
+        for(q = 0u; q < LX_SYSV_SHM_MAX; q++)
+        {
+            if(s_shm[q].used == 0u)
+            {
+                continue;
+            }
+            for(aa = 0u; aa < LX_SHM_ATT_MAX; aa++)
+            {
+                lx_shm_att_t *at = &s_shm_att[q][aa];
+
+                if((at->used == 0u) || (at->task != me) ||
+                   (at->space != space) || (at->va < va) ||
+                   (at->va >= need_end))
+                {
+                    continue;
+                }
+                at->used = 0u;
+                if(s_shm[q].nattch != 0u)
+                {
+                    s_shm[q].nattch--;
+                }
+                s_shm[q].dtime = (uint32)arkrtos_kernel_get_time();
+                if((s_shm[q].removed != 0u) && (s_shm[q].nattch == 0u))
+                {
+                    lx_shm_wipe(q);
+                }
+            }
+        }
+        /* 覆盖把本段自己清掉了（目标段里正有它自己的挂载且段已 RMID）→
+         * 段已经不在了，不能接着挂空段。 */
+        if(s_shm[qi].used == 0u)
+        {
+            return -LX_EIDRM;
+        }
+    }
+    if(s_shm[qi].nattch >= (uint8)LX_SHM_ATT_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+    {
+        if(s_shm_att[qi][a].used == 0u)
+        {
+            break;
+        }
+    }
+    if(a >= LX_SHM_ATT_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    if(uaddr != 0ul)
+    {
+        if((flg & (uint32)LX_SHM_RND) != 0u)
+        {
+            va = uaddr & ~(LX_SHM_LBA - 1ul);
+        }
+        else
+        {
+            va = uaddr;
+            if((va & (LX_SHM_LBA - 1ul)) != 0ul)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        if((va < base) || (va > limit) ||
+           ((unsigned long)len > (limit - va)))
+        {
+            return -LX_EINVAL;
+        }
+        /* REMAP 的目标段刚由本任务自己的旧挂载铺满并已卸载，地址本来就在
+         * 高水位之下 —— 原地换段不算新占地址，跳过占用检查（与 SHM 档
+         * map_foreign 只认「目标页归本空间自己」同口径）。 */
+        if(((flg & (uint32)LX_SHM_REMAP) == 0u) && (va < lx_heap_hi()))
+        {
+            return -LX_EINVAL;          /* 高水位之下视为已占用（bump 模型） */
+        }
+        if(lx_shm_sw_overlap(space, va, (unsigned long)len) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(arkrtos_copy_to_user((void *)va, s_shm[qi].sw, len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if((va + (unsigned long)len) > s_heap_cur)
+        {
+            s_heap_cur = va + (unsigned long)len;
+        }
+        lx_mmap_note(va);
+    }
+    else
+    {
+        va = lx_pair_up(lx_mmap_start(base));
+        if(va == 0ul)
+        {
+            return -LX_ENOMEM;
+        }
+        for(;;)
+        {
+            if((va > limit) || ((unsigned long)len > (limit - va)) ||
+               ((va + (unsigned long)len) < va))
+            {
+                return -LX_ENOMEM;
+            }
+            if(lx_shm_sw_overlap(space, va, (unsigned long)len) == 0u)
+            {
+                break;
+            }
+            va = lx_pair_up(va + (unsigned long)len);
+            if(va == 0ul)
+            {
+                return -LX_ENOMEM;
+            }
+        }
+        if(arkrtos_copy_to_user((void *)va, s_shm[qi].sw, len) != 0)
+        {
+            return -LX_ENOMEM;
+        }
+        s_heap_cur = va + (unsigned long)len;
+        lx_mmap_note(va);
+    }
+    s_shm_att[qi][a].used  = 1u;
+    s_shm_att[qi][a].space = space;
+    s_shm_att[qi][a].va    = va;
+    s_shm_att[qi][a].len   = (unsigned long)len;
+    s_shm_att[qi][a].task  = me;
+    for(k = 0u; k < len; k++)
+    {
+        s_shm_att[qi][a].base[k] = s_shm[qi].sw[k];
+    }
+    s_shm[qi].nattch++;
+    s_shm[qi].atime = (uint32)arkrtos_kernel_get_time();
+    lx_ret_ptr(p_ctx, va);
+    return LX_RET_PTR_DONE;
+}
+#endif /* ARKRTOS_USE_PAGING_SHM == 1 */
+/* shmdt(shmaddr)：按「当前任务 + 地址」找到自己的挂载记录再卸载。默认档
+ * 的入口同步已经把用户改过的字节收进段，这里只清挂载记录（没有帧可还、
+ * 没有映射可拆）；SHM 档还要 unmap_foreign 把这一对从窗口里摘出去。 */
 static int32 lx_shmdt(void *p_ctx)
 {
     unsigned long va = ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -55828,7 +56274,7 @@ static int32 lx_shmdt(void *p_ctx)
     uint32 qi;
     uint32 a;
 
-    for(qi = 0u; qi < LX_SHM_MAX; qi++)
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
     {
         if(s_shm[qi].used == 0u)
         {
@@ -55842,9 +56288,11 @@ static int32 lx_shmdt(void *p_ctx)
             {
                 continue;
             }
+#if (ARKRTOS_USE_PAGING_SHM == 1)
             (void)arkrtos_port_paging_unmap_foreign(s_shm_att[qi][a].space,
                                                     s_shm_att[qi][a].va,
                                                     s_shm_att[qi][a].len);
+#endif
             s_shm_att[qi][a].used = 0u;
             if(s_shm[qi].nattch != 0u)
             {
@@ -55863,8 +56311,10 @@ static int32 lx_shmdt(void *p_ctx)
 
 /* struct shminfo（LP64，72 字节）：shmmax/shmmin/shmmni/shmseg/shmall 五个
  * unsigned long，外加 __unused[4]。这里填的全是本层真正执行的约束：
- * 单段上限是帧池总量（一页 4 KB）、最少 1 字节、槽数 LX_SHM_MAX、每段挂载
- * 上限 LX_SHM_ATT_MAX、共享页总量是帧池页数。不填「>= 实际」的吹牛数字。 */
+ * SHM 档单段上限是帧池总量（一页 4 KB）、共享页总量是帧池页数；默认档单段
+ * 上限是软件缓冲 LX_SHM_SW_BYTES、共享页总量是槽数 × 每槽页数。最少 1
+ * 字节、槽数 LX_SYSV_SHM_MAX、每段挂载上限 LX_SHM_ATT_MAX 两档共用。不填
+ * 「>= 实际」的吹牛数字。 */
 #define LX_SHM_INFO_SHMINFO_BYTES   (72u)
 #define LX_SHM_INFO_SHM_INFO_BYTES  (48u)
 #define LX_SHM_INFO_PAGE            (4096ull)
@@ -55883,16 +56333,25 @@ static int32 lx_shmctl(void *p_ctx)
     if(cmd == (uint32)LX_IPC_INFO)
     {
         uint8 info[LX_SHM_INFO_SHMINFO_BYTES];
+#if (ARKRTOS_USE_PAGING_SHM == 1)
         unsigned long long pages =
             (unsigned long long)arkrtos_port_paging_frame_total();
+        unsigned long long shmmax = pages * LX_SHM_INFO_PAGE;
+#else
+        /* 默认档：单段上限是软件缓冲 8 KB（不是帧池总量），shmall 按
+         * 「4 槽 × 每槽 2 页」报。 */
+        unsigned long long pages =
+            (unsigned long long)(LX_SYSV_SHM_MAX * (LX_SHM_SW_BYTES / 4096u));
+        unsigned long long shmmax = (unsigned long long)LX_SHM_SW_BYTES;
+#endif
 
         for(i = 0u; i < (uint32)LX_SHM_INFO_SHMINFO_BYTES; i++)
         {
             info[i] = 0u;
         }
-        lx_shm_wr64(info, 0u, pages * LX_SHM_INFO_PAGE);   /* shmmax */
+        lx_shm_wr64(info, 0u, shmmax);                     /* shmmax */
         lx_shm_wr64(info, 8u, 1ull);                       /* shmmin */
-        lx_shm_wr64(info, 16u, (unsigned long long)LX_SHM_MAX);    /* shmmni */
+        lx_shm_wr64(info, 16u, (unsigned long long)LX_SYSV_SHM_MAX);    /* shmmni */
         lx_shm_wr64(info, 24u, (unsigned long long)LX_SHM_ATT_MAX); /* shmseg */
         lx_shm_wr64(info, 32u, pages);                     /* shmall */
         if(arkrtos_copy_to_user((void *)ubuf, info,
@@ -55913,7 +56372,7 @@ static int32 lx_shmctl(void *p_ctx)
         {
             info[i] = 0u;
         }
-        for(q = 0u; q < LX_SHM_MAX; q++)
+        for(q = 0u; q < LX_SYSV_SHM_MAX; q++)
         {
             if(s_shm[q].used == 0u)
             {
@@ -55941,7 +56400,7 @@ static int32 lx_shmctl(void *p_ctx)
     {
         uint8 ds[LX_SHM_DS_BYTES];
 
-        if((id >= (uint32)LX_SHM_MAX) || (s_shm[id].used == 0u))
+        if((id >= (uint32)LX_SYSV_SHM_MAX) || (s_shm[id].used == 0u))
         {
             return -LX_EINVAL;
         }
@@ -56007,8 +56466,10 @@ static int32 lx_shmctl(void *p_ctx)
     return -LX_EINVAL;
 }
 
-/* 任务退出：把这个任务挂着的段全部卸下来（帧不在这里还，段可能被别人挂
- * 着，或者根本没人挂了但还没 RMID）。最后一个人撤走且已 RMID 才还帧。 */
+/* 任务退出：先把这个任务挂在「当前空间」的段内容收进段（默认档没有写陷阱，
+ * 退出路径不会再经过系统调用边界），再把它挂着的段全部卸下来。帧不在这里
+ * 还：段可能被别人挂着，或者根本没人挂了但还没 RMID；最后一个人撤走且已
+ * RMID 才还帧（默认档是清 sw[]）。 */
 static void lx_shm_task_exit(int32 task_id)
 {
     uint32 qi;
@@ -56018,7 +56479,47 @@ static void lx_shm_task_exit(int32 task_id)
     {
         return;
     }
-    for(qi = 0u; qi < LX_SHM_MAX; qi++)
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    {
+        uint32 space = LX_SHM_SPACE_CUR();
+        uint32 k;
+
+        for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
+        {
+            uint32 len;
+
+            if(s_shm[qi].used == 0u)
+            {
+                continue;
+            }
+            len = s_shm[qi].len;
+            for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+            {
+                lx_shm_att_t *at = &s_shm_att[qi][a];
+
+                if((at->used == 0u) || (at->task != task_id) ||
+                   (at->space != space))
+                {
+                    continue;
+                }
+                if(arkrtos_copy_from_user(s_shm_sw_tmp, (const void *)at->va,
+                                          len) != 0)
+                {
+                    continue;
+                }
+                for(k = 0u; k < len; k++)
+                {
+                    if(s_shm_sw_tmp[k] != at->base[k])
+                    {
+                        s_shm[qi].sw[k] = s_shm_sw_tmp[k];
+                        at->base[k]    = s_shm_sw_tmp[k];
+                    }
+                }
+            }
+        }
+    }
+#endif
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
     {
         if(s_shm[qi].used == 0u)
         {
@@ -56031,9 +56532,11 @@ static void lx_shm_task_exit(int32 task_id)
             {
                 continue;
             }
+#if (ARKRTOS_USE_PAGING_SHM == 1)
             (void)arkrtos_port_paging_unmap_foreign(s_shm_att[qi][a].space,
                                                     s_shm_att[qi][a].va,
                                                     s_shm_att[qi][a].len);
+#endif
             s_shm_att[qi][a].used = 0u;
             if(s_shm[qi].nattch != 0u)
             {
@@ -56051,14 +56554,17 @@ static void lx_shm_task_exit(int32 task_id)
 static void lx_shm_reset_all(void)
 {
     uint32 qi;
+#if (ARKRTOS_USE_PAGING_SHM == 1)
     uint32 a;
+#endif
 
-    for(qi = 0u; qi < LX_SHM_MAX; qi++)
+    for(qi = 0u; qi < LX_SYSV_SHM_MAX; qi++)
     {
         if(s_shm[qi].used == 0u)
         {
             continue;
         }
+#if (ARKRTOS_USE_PAGING_SHM == 1)
         for(a = 0u; a < LX_SHM_ATT_MAX; a++)
         {
             if(s_shm_att[qi][a].used != 0u)
@@ -56068,11 +56574,12 @@ static void lx_shm_reset_all(void)
                                                         s_shm_att[qi][a].len);
             }
         }
+#endif
         lx_shm_wipe(qi);
     }
 }
 
-#endif /* ARKRTOS_USE_PAGING_SHM == 1 */
+
 
 /* 任务退出：把欠下的 SEM_UNDO 还回去，并撤掉两套等待登记（任务号会被复用）。 */
 static void lx_sysv_task_exit(int32 task_id)
@@ -56102,9 +56609,7 @@ static void lx_sysv_task_exit(int32 task_id)
         s_sem_undo[i].used = 0u;
         s_sem_undo[i].adj  = 0;
     }
-#if (ARKRTOS_USE_PAGING_SHM == 1)
     lx_shm_task_exit(task_id);
-#endif
 }
 
 /* ------------------------------------------------------------------
@@ -58219,7 +58724,6 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_SYSLOG:
         rc = lx_syslog(p_svc_ctx);
         break;
-#if (ARKRTOS_USE_PAGING_SHM == 1)
     case LX_SYS_SHMGET:
         rc = lx_shmget(p_svc_ctx);
         break;
@@ -58232,7 +58736,6 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_SHMDT:
         rc = lx_shmdt(p_svc_ctx);
         break;
-#endif
     case LX_SYS_MSGGET:
         rc = lx_msgget(p_svc_ctx);
         break;
@@ -59495,11 +59998,21 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
      * 返回路径上就能把信号铺进用户态。 */
     lx_timers_tick();
 
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    /* 默认档 SysV 共享内存：入口同步 —— 按影子把用户态改过的字节收进段，
+     * 再把段里变了的字节铺回各挂载。没有段存活时一眼返回，普通程序零开销。 */
+    lx_shm_sw_sync();
+#endif
+
     if(lx_dispatch(p_svc_ctx, num, &rc) != 0)
     {
         return 1;
     }
 
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    /* 出口同步：把本次调用里内核改动的段内容铺回各挂载。 */
+    lx_shm_sw_sync();
+#endif
     lx_finish(p_svc_ctx, num, rc);
     return 1;
 }
@@ -60305,9 +60818,7 @@ void arkrtos_linux_abi_reset(void)
         s_key[i].seq = 0u;
     }
 
-#if (ARKRTOS_USE_PAGING_SHM == 1)
     lx_shm_reset_all();
-#endif
 
     /* T137（S4）：堆 / mmap 游标在 lx_proc_t 里，上面逐槽 lx_proc_zero 已经
      * 清过；这里不再写全局（也不在此处调 lx_proc_curp，避免 reset 时给当前
