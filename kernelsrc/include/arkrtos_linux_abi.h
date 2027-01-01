@@ -174,6 +174,17 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id);
 uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 
 /**
+* @brief 抢占式信号投递：port/调度器在「即将把控制权交回用户态、且打断的是
+*        用户态」的切换点调用（LA64 是 la_trap_c 出口、对称调度是
+*        sms_sym_switch），直接在被打断点的 trap 帧上铺信号帧
+* @param p_frame 被打断上下文的 trap 帧
+* @return 恒 0（调用方只关心帧有没有被改）
+* @details 只投给当前占用本 ABI 进程状态的任务；不跑 job_stop（停止类默认
+*          动作按忽略计数）；默认档（ARKRTOS_USE_LINUX_ABI=0）编译成 0。
+*/
+uint32 arkrtos_linux_abi_sig_preempt(void *p_frame);
+
+/**
 * @brief 把当前核号写回指定任务的 rseq.cpu_id / cpu_id_start（Linux 语义）
 * @param task_id 即将在本核开始运行的任务号；<=0 或不合法时什么都不做
 * @details 调用点在"本核开始跑某任务"处（对称调度 switch_in），那时页表窗口
@@ -195,6 +206,7 @@ void arkrtos_linux_abi_rseq_cpu_update(int32 task_id);
 #define arkrtos_linux_abi_reset()        ((void)0)
 #define arkrtos_linux_abi_on_task_exit(id) ((void)0)
 #define arkrtos_linux_abi_rseq_preempt(f)  (0u)
+#define arkrtos_linux_abi_sig_preempt(f)  (0u)
 #define arkrtos_linux_abi_rseq_cpu_update(t) ((void)0)
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 #define arkrtos_linux_abi_job_state(id)  (0u)

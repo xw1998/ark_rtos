@@ -1642,8 +1642,9 @@ static uint8 lx_is_pipe_any(uint8 kind)
 
 /* ---------------------------------------------------------------- 信号 */
 
-/* 支持 1..31 号（bit n-1 对应信号 n）。Linux 的实时信号 32..64 不做。 */
-#define LX_NSIG                     (32u)
+/* 支持 1..64 号（bit n-1 对应信号 n）。实时信号 32..64 入队（每进程最多
+ * LX_RTQ_MAX 条），标准信号 1..31 仍是「有没有」一位、最后一次来源覆盖。 */
+#define LX_NSIG                     (65u)
 #define LX_SIGKILL                  (9u)
 #define LX_SIGSTOP                  (19u)
 #define LX_SIGTRAP                  (5u)
@@ -1654,11 +1655,13 @@ static uint8 lx_is_pipe_any(uint8 kind)
 #define LX_SIG_UNBLOCK              (1u)
 #define LX_SIG_SETMASK              (2u)
 #define LX_SIGSET_BYTES             (8u)
+typedef unsigned long long lx_sigset_t;
 
-/* 信号帧铺在用户栈上：4 个 8 字节字的头 + **整份 trap 帧**的快照，16 字节
+/* 信号帧铺在用户栈上：5 个机器字的头 + **整份 trap 帧**的快照，16 字节
  * 对齐。magic 是第一道校验：rt_sigreturn 只认自己铺的帧，栈被改坏就回
- * -EFAULT。头里第三个字是帧长，第四个是快照字节数——帧长随 port 变
- * （带 FPU 528、LSX 1040、LASX 2080），所以不能在两头各写一个常量。
+ * -EFAULT。第 2 字是信号号，第 3/5 字是屏蔽字的低/高 32 位，第 4 字是
+ * 快照字节数——帧长随 port 变（带 FPU 528、LSX 1040、LASX 2080），
+ * 所以不能在两头各写一个常量。
  *
  * 为什么快照是整帧而不只是 era/sp/ra/tp：处理函数是普通 C 函数，会把
  * $t0 一类的临时寄存器改成自己的东西；只恢复四个寄存器的话，被打断的
@@ -1669,8 +1672,9 @@ static uint8 lx_is_pipe_any(uint8 kind)
  * 主 32 位 gcc 实测：整个比较被折成恒真，magic 校验与后面的 import 一起
  * 被删掉）。magic 只在铺帧与收回之间自证，截断与否两侧一致，值本身不是
  * ABI（帧长与字段语义才是）；写在这里，不留给编译器猜。 */
-#define LX_SIGFRAME_HDR_WORDS       (4u)
-#define LX_SIGFRAME_HDR_BYTES       ((uint32)LX_SIGFRAME_HDR_WORDS * 8u)
+#define LX_SIGFRAME_HDR_WORDS       (5u)
+#define LX_SIGFRAME_HDR_BYTES       ((uint32)LX_SIGFRAME_HDR_WORDS * \
+                                     (uint32)sizeof(unsigned long))
 /* 快照缓冲的上限（字）：LASX 档 260 字 = 2080 字节是当前最大的一档
  * （LSX 130 字 = 1040 字节次之；T107 把 LASX 帧加进来后这里必须跟着涨，
  * 否则所有信号投递都会因为超过上限而被拒，pending 位一直留着）。
@@ -1740,6 +1744,11 @@ static uint8 lx_is_pipe_any(uint8 kind)
 #define LX_SI_OFF_STATUS            (20u)   /* si_status 紧跟 si_uid */
 #else
 #define LX_SI_OFF_STATUS            (24u)
+#endif
+#if (LX_ABI_ILP32 == 1)
+#define LX_SI_OFF_VALUE             (20u)   /* si_value（sigval，4 字节） */
+#else
+#define LX_SI_OFF_VALUE             (24u)   /* si_value（sigval，8 字节） */
 #endif
 #define LX_SI_USER                  (0)     /* SI_USER */
 #define LX_SI_MESGQ                 (-3)    /* SI_MESGQ：mq_notify 到达通知的来源 */
@@ -1830,14 +1839,16 @@ static uint8 lx_is_pipe_any(uint8 kind)
 #define LX_STK_OFF_SIZE             (16u)
 #endif
 
-/* 每个信号最近一次的来源。Linux 会排队同一信号的多个 siginfo；本层 pending
- * 只有一位，所以只留最后一次的来源 —— 与「pending 位只表达有没有」是同一个
- * 取舍（写进已知限制）。8 字节一格，32 个信号 256 字节。 */
+/* 每个信号最近一次的来源。标准信号 1..31 仍是「有没有」一位、只留最后一次
+ * 的来源（与 Linux 对标准信号的合并语义一致）；实时信号 32..64 另有队列
+ * （见 lx_rtq_t），这里的 si 始终镜像队头。16 字节一格，65 个信号 1040
+ * 字节。 */
 typedef struct
 {
     int16 code;     /* si_code */
     int16 fd;       /* _sigpoll 的 si_fd；其它情形 -1 */
     int32 pid;      /* _kill 的 si_pid；其它情形 0 */
+    unsigned long long value;   /* sigqueue 的 si_value */
 } lx_sigdetail_t;
 
 /* port 原语里语义编号：0 = era、1 = sp、2 = ra、3 = tp、4 = a1、5 = a2。
@@ -2481,9 +2492,11 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
 static lx_pipe_wait_t s_pipe_wait[ARKRTOS_TASK_MAX_NUM];
 
 /* 定义在信号段，管道写端无人读时要置 SIGPIPE 待投递位（见 lx_sig_raise）。 */
-static uint32 lx_sig_bit(uint32 sig);
+static lx_sigset_t lx_sig_bit(uint32 sig);
 static uint32 lx_sig_default_ignored(uint32 sig);
 static void   lx_sig_raise(uint32 sig);
+static void   lx_sig_wr32(uint8 *p, uint32 off, uint32 v);
+static void   lx_sig_consume(uint32 slot, uint32 sig);
 static uint32  s_stat[LX_STAT_MAX];
 
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
@@ -2613,12 +2626,24 @@ static lx_sockctx_t s_sockctx[ARKRTOS_TASK_MAX_NUM];
 
 /* ------------------------------------------------------------- 信号状态 */
 
+/* 实时信号队列：每进程最多 LX_RTQ_MAX 条（Linux 的 RLIMIT_SIGPENDING 是
+ * 上千条，本层按静态内存折中，满了回 -EAGAIN）。标准信号不入队。 */
+#define LX_RTQ_MAX                  (16u)
+typedef struct
+{
+    uint8  sig;
+    int16  code;
+    int16  fd;
+    int32  pid;
+    unsigned long long value;
+} lx_rtq_t;
+
 typedef struct
 {
     unsigned long handler;      /* SIG_DFL(0) / SIG_IGN(1) / 用户函数地址 */
     unsigned long flags;        /* 原样保存，本实现只做「处理期间屏蔽」 */
     unsigned long restorer;     /* 必须非 0：没有 restorer 就没有返回路径 */
-    unsigned long mask;         /* 处理期间附加的屏蔽位 */
+    lx_sigset_t mask;           /* 处理期间附加的屏蔽位（64 位） */
 } lx_sigaction_t;
 
 /* ---------------------------- 进程级状态（fd 表 / 信号动作 / 屏蔽 / pending）
@@ -2844,8 +2869,10 @@ typedef struct
     char           cwd[LX_PATH_MAX];
     lx_sigaction_t sig[LX_NSIG];
     lx_sigdetail_t si[LX_NSIG];     /* U-31：每个信号最近一次的来源 */
-    uint32         sig_pending;
-    uint32         sig_blocked;
+    lx_sigset_t    sig_pending;
+    lx_sigset_t    sig_blocked;
+    lx_rtq_t       rtq[LX_RTQ_MAX]; /* 实时信号 FIFO 队列（按到达顺序） */
+    uint8          rtq_n;
     /* T3：sigaltstack 的备用栈。ss_flags & SS_DISABLE 表示没装；ss_on 在帧
      * 铺上备用栈时置上、rt_sigreturn 装回现场时清掉（Linux 的 SS_ONSTACK
      * 就是这个意思）。fork 继承、exec 清掉（lx_proc_zero 里复位）。 */
@@ -2898,6 +2925,11 @@ typedef struct
 } lx_proc_t;
 
 static lx_proc_t s_proc[LX_PROC_MAX];
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+/* 单进程档没有进程槽表：记下「当前是谁占着 s_proc[0]」，抢占式投递
+ * （tick 出口）只有它能投，别把信号塞进一个已经退出的任务。 */
+static int32 s_abi_owner;
+#endif
 
 /* T24：seccomp 指令池（内核常驻静态表，清 reset 即作废）。 */
 static lx_bpf_insn_t s_sec_pool[LX_SEC_POOL_INSNS];
@@ -4277,8 +4309,8 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
     }
 }
 
-#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
 static uint32 lx_proc_cur(void);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
 /* T144：普通文件共享映射的一致性助手（本体定义在 lx_filemap_sync 之后）。 */
 static int32 lx_filemap_maps_flush(const char *path);
 static int32 lx_filemap_maps_reload(const char *path);
@@ -4823,27 +4855,53 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
  * signalfd_siginfo（signo 一个 u32、errno、code 三个前缀，其余清零）。
  * 与 Linux 的差别写进文档：本层不区分「线程组/线程待投递」，也不看屏蔽字
  * —— pending 里有的就交付。 */
+/* signalfd_siginfo 的公共填法：signo/errno/code 前缀 + si_pid/si_uid/
+ * si_value（_kill / _sigqueue），_sigpoll 填 si_band/si_fd。偏移按 Linux
+ * 的 signalfd_siginfo：ssi_signo@0、ssi_errno@4、ssi_code@8、ssi_pid@12、
+ * ssi_uid@16、ssi_fd@20、ssi_band@28、ssi_value@44（两个 32 位字）。 */
+static void lx_sfd_fill_info(uint8 *info, uint32 sig,
+                             const lx_sigdetail_t *d)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_SFD_SIGINFO_BYTES; i++)
+    {
+        info[i] = 0u;
+    }
+    lx_sig_wr32(info, 0u, sig);
+    lx_sig_wr32(info, 8u, (uint32)(int32)d->code);
+    if((int32)d->code == LX_SI_POLL_IN)
+    {
+        lx_sig_wr32(info, 20u, (uint32)d->fd);
+        lx_sig_wr32(info, 28u, (uint32)LX_SI_BAND_IN);
+    }
+    else
+    {
+        lx_sig_wr32(info, 12u, (uint32)d->pid);
+        lx_sig_wr32(info, 16u, 0u);
+        lx_sig_wr32(info, 44u, (uint32)(d->value & 0xFFFFFFFFull));
+        lx_sig_wr32(info, 48u, (uint32)(d->value & 0xFFFFFFFFull));
+        lx_sig_wr32(info, 52u, (uint32)(d->value >> 32));
+    }
+}
+
 /* T48：共享取走原语 —— 在 pending ∩ mask 中取最小号信号，清 pending 位并
- * 铺 128 字节 siginfo（info[0]=signo，其余 0）；有信号返回信号号，否则 0。
+ * 铺 128 字节 siginfo（signo/code/来源）；有信号返回信号号，否则 0。
  * 先出队再拷贝：Linux 实测拷贝失败（EFAULT）时信号已消费，不回滚。 */
 static int32 lx_sfd_take_f(const lx_fd_t *f, uint8 *info)
 {
-    uint8  oi = f->pipe;
-    uint32 ready;
-    uint32 sig;
-    uint32 i;
+    uint8       oi = f->pipe;
+    lx_sigset_t ready;
+    uint32      sig;
 
-    ready = s_sig_pending & (uint32)s_sfd[oi].mask;
+    ready = s_sig_pending & s_sfd[oi].mask;
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
-        if((ready & lx_sig_bit(sig)) != 0u)
+        if((ready & lx_sig_bit(sig)) != 0ull)
         {
-            for(i = 0u; i < LX_SFD_SIGINFO_BYTES; i++)
-            {
-                info[i] = 0u;
-            }
-            info[0] = (uint8)(sig & 0xFFu);
+            lx_sfd_fill_info(info, sig, &lx_proc_curp()->si[sig]);
             s_sig_pending &= ~lx_sig_bit(sig);
+            lx_sig_consume(lx_proc_cur(), sig);
             return (int32)sig;
         }
     }
@@ -5041,11 +5099,11 @@ static uint8 lx_ep_any_ready(int32 idx)
 static uint8 lx_sig_pending_unblocked(void)
 {
     uint32 sig;
-    uint32 ready = s_sig_pending & ~s_sig_blocked;
+    lx_sigset_t ready = s_sig_pending & ~s_sig_blocked;
 
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
-        if((ready & lx_sig_bit(sig)) == 0u)
+        if((ready & lx_sig_bit(sig)) == 0ull)
         {
             continue;
         }
@@ -5072,13 +5130,13 @@ static uint8 lx_sig_pending_unblocked(void)
  * 装回旧掩码必须发生在**返回 -EINTR 之前**：信号要在返回路径上可投递，否则
  * 调用者永远等不到那个把它叫醒的信号。 */
 static uint8  s_ss_armed[ARKRTOS_TASK_MAX_NUM];
-static uint32 s_ss_old[ARKRTOS_TASK_MAX_NUM];
+static lx_sigset_t s_ss_old[ARKRTOS_TASK_MAX_NUM];
 /* rt_sigtimedwait 的截止时刻（内核毫秒坐标的绝对值）。armed 与 deadline 分开：
  * 0 是一个合法时刻，不能拿它当「没等」。 */
 static uint8  s_tw_armed[ARKRTOS_TASK_MAX_NUM];
 static uint32 s_tw_deadline[ARKRTOS_TASK_MAX_NUM];
 
-static void lx_ss_arm(int32 me, uint32 mask)
+static void lx_ss_arm(int32 me, lx_sigset_t mask)
 {
     if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
     {
@@ -5149,7 +5207,7 @@ static int32 lx_sig_temp_arm(unsigned long umask, unsigned long setsz, int32 me)
     {
         return -LX_EFAULT;
     }
-    lx_ss_arm(me, (uint32)mask);
+    lx_ss_arm(me, (lx_sigset_t)mask);
     return 0;
 }
 
@@ -5317,14 +5375,19 @@ static void lx_proc_zero(uint32 slot)
         s_proc[slot].sig[i].handler  = LX_SIG_DFL;
         s_proc[slot].sig[i].flags    = 0UL;
         s_proc[slot].sig[i].restorer = 0UL;
-        s_proc[slot].sig[i].mask     = 0UL;
+        s_proc[slot].sig[i].mask     = 0ull;
+        s_proc[slot].si[i].code      = 0;
+        s_proc[slot].si[i].fd        = -1;
+        s_proc[slot].si[i].pid       = 0;
+        s_proc[slot].si[i].value     = 0ull;
     }
     for(i = 0u; i < 3u; i++)
     {
         s_proc[slot].std_slot[i] = 0u;
     }
-    s_proc[slot].sig_pending = 0u;
-    s_proc[slot].sig_blocked = 0u;
+    s_proc[slot].sig_pending = 0ull;
+    s_proc[slot].sig_blocked = 0ull;
+    s_proc[slot].rtq_n = 0u;
     /* T3：备用栈不跨 exec（execve 之后是同一任务的另一支程序）。 */
     s_proc[slot].ss_sp    = 0ul;
     s_proc[slot].ss_size  = 0ul;
@@ -5543,6 +5606,9 @@ static uint32 s_sig_ignored;        /* SIG_IGN 或默认忽略 */
 static uint32 s_sig_refused;        /* kill 的目标不是自己 */
 static uint32 s_sig_no_restorer;    /* 装处理函数时没给 restorer */
 static uint32 s_sig_stop_ignored;   /* 默认动作是「挂起」但本内核没有作业控制 */
+/* 抢占式投递（tick 出口）期间置 1：那一路没有可重放的 SVC 上下文，默认
+ * 动作是「挂起」的信号不能在那条路上停任务，只能按忽略计数。 */
+static uint8 s_sig_no_jobstop;
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 static uint32 s_sigio_sent;         /* 管道变可读时真投出去的 SIGIO 次数 */
 static uint32 s_sigio_pgrp_refused; /* F_SETOWN 给负参数（进程组）因目标不存在被拒的次数 */
@@ -6170,9 +6236,12 @@ static int32 lx_fd_free_idx(void)
 
 /* 定义在管道那一节后面（dup 要先用它把一个槽还回去）。 */
 static uint32 lx_fd_release(uint32 slot, uint32 idx);
-static int32 lx_sig_send(int32 pid, uint32 sig, int32 code);
+static int32 lx_sig_send(int32 pid, uint32 sig, int32 code,
+                         unsigned long long value);
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
 static void lx_sig_detail(uint32 slot, uint32 sig, int32 code, int32 pid,
                           int32 fd);
+#endif /* ARKRTOS_USE_LINUX_SIGIO */
 /* T27：pidfd 的共用判定，定义在 pidfd 那一节（约 21950 行）。前置声明是因为
  * lx_sel_rd_ready（约 19430）与 lx_waitid（约 17400）都在它之前就要用。 */
 static uint8 lx_pidfd_gone(int32 oi);
@@ -6485,7 +6554,7 @@ static void lx_async_notify_pipe(int32 pi)
                     if((lx_pid_is_living(t) != 0) &&
                        (lx_proc_eff_pgid(t) == grp))
                     {
-                        int32 src = lx_sig_send(t, signo, LX_SI_USER);
+                        int32 src = lx_sig_send(t, signo, LX_SI_USER, 0ull);
 
                         s_sigio_sent++;
                         if(src == 0)
@@ -6512,7 +6581,8 @@ static void lx_async_notify_pipe(int32 pi)
                 return;
             }
             s_sigio_sent++;
-            (void)lx_sig_send((int32)lx_ofd_f(&s_proc[slot].fd[i])->owner, signo, LX_SI_USER);
+            (void)lx_sig_send((int32)lx_ofd_f(&s_proc[slot].fd[i])->owner, signo,
+                              LX_SI_USER, 0ull);
             /* SIGIO 的内核来源在 Linux 里是 _sigpoll：si_code 是 band，
              * si_band = POLLIN|POLLRDNORM，si_fd 是那个 fd 号。 */
             lx_sig_detail(slot, signo, LX_SI_POLL_IN, 0, (int32)(i + 3u));
@@ -11504,8 +11574,8 @@ static int32 lx_fd_owner_ex_cmd(int32 idx, uint32 cmd, unsigned long arg)
     return 0;
 }
 
-/* T40：F_SETSIG / F_GETSIG。信号号 0 = 默认 SIGIO(29)，本层信号子系统只到
- * 31（LX_NSIG=32，明确不做实时信号 32..64），故只收 0..31，其余 -EINVAL；
+/* T40：F_SETSIG / F_GETSIG。信号号 0 = 默认 SIGIO(29)，本层信号子系统支持
+ * 1..64（LX_NSIG=65），故收 0..64，其余 -EINVAL；
  * 同一 OFD 上 dup/fork 的副本共享这一格。控制台本体无槽：SET -EINVAL、
  * GET 回 0（与 F_SETOWN/F_GETOWN 同口径）。 */
 static int32 lx_fd_setsig_cmd(int32 idx, uint32 cmd, unsigned long arg)
@@ -11808,7 +11878,7 @@ static void lx_lease_break_path(const char *path, uint32 wr)
 
             s_lease[i].used = 0u;
             s_lease[i].path[0] = 0;
-            (void)lx_sig_send(owner, 29u, LX_SI_KERNEL);
+            (void)lx_sig_send(owner, 29u, LX_SI_KERNEL, 0ull);
         }
     }
 }
@@ -12188,28 +12258,31 @@ static int32 lx_fcntl(void *p_ctx)
 
 /* ---------------------------------------------------------------- 信号 */
 
-/* 这一档只做**同一任务自我投递**：kill / tkill / tgkill 指向别人一律
- * -ESRCH（没有第二个进程可投），投递点只在系统调用返回用户态之前——所以
- * 「被打断的代码」必然停在一条 syscall 之后，寄存器里活着的就是 trap 帧
- * 保存的那一份，不需要在任意时刻抢占用户态。
+/* 信号号 1..64：标准信号 1..31 仍是「有没有」一位、最后一次来源覆盖；
+ * 实时信号 32..64 每进程 FIFO 排队（上限 LX_RTQ_MAX 条，满了 -EAGAIN），
+ * si_value 随队带入 siginfo。投递点有两处：
+ *   - 系统调用返回用户态之前（主路径，与历史行为一致）；
+ *   - 任务切换点（arkrtos_linux_abi_sig_preempt，由 port / 调度器在真正
+ *     切换任务之前、被打断的是用户态时调用）——这样被别的任务或节拍
+ *     打断的纯用户态循环也能收到信号，而不必等到下一次 syscall。
  *
  * 信号帧铺在用户栈上，返回地址指向返回蹦床（ARM EABI 用用户给的
  * restorer；loongarch64 没有 sa_restorer 字段，用写在帧尾的蹦床），蹦床发
  * rt_sigreturn，内核把帧里的 era/sp/ra/tp/a0 与屏蔽字原样装回去。
  *
- * 明确不做：实时信号（32..64）、跨任务投递、SA_RESTART 等其余旗标语义、
- * 作业控制（SIGSTOP 一类默认动作是挂起，这里按忽略处理并单独计数）、
- * SIGPIPE 的默认动作（管道写已经直接回 -EPIPE，不发信号）。
+ * 明确不做：SA_RESTART 等其余旗标语义、作业控制（SIGSTOP 一类默认动作是
+ * 挂起，这里按忽略处理并单独计数）、SIGPIPE 的默认动作（管道写已经直接
+ * 回 -EPIPE，不发信号）。
  */
 
-static uint32 lx_sig_bit(uint32 sig)
+static lx_sigset_t lx_sig_bit(uint32 sig)
 {
-    return (uint32)1u << (sig - 1u);
+    return ((lx_sigset_t)1ull) << (sig - 1u);
 }
 
 /* T92：作业控制停止信号（SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU = 19..22）的位掩码。
  * SIGCONT 到达时要丢弃这些尚未投递的停止位（WSL 6.18 实测）。 */
-static uint32 lx_sig_stop_mask(void)
+static lx_sigset_t lx_sig_stop_mask(void)
 {
     return lx_sig_bit((uint32)LX_SIGSTOP) | lx_sig_bit(20u) |
            lx_sig_bit(21u) | lx_sig_bit(22u);
@@ -12219,15 +12292,52 @@ static uint32 lx_sig_stop_mask(void)
  * 只登记：默认动作结束任务（退出码 128 + signo）、装了处理器就进处理函数、
  * 忽略则只记一次。管道写端无人读时的 SIGPIPE（13）走的就是这一条 ——
  * 写回去的 -EPIPE 与 Linux 一致，先置位再返回，没有处理函数时任务就结束。 */
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
 /* 记下「这个信号这次是谁发的」（siginfo 的 si_code / si_pid / si_fd）。
- * code 用 int16 存：SI_TKILL 是 -6，POLL_IN 是 1。 */
+ * code 用 int16 存：POLL_IN 是 1。实时信号若已在队列里，改的是该信号最后
+ * 一条（与 Linux 对已排队信号的来源更新口径一致），只有队头那一条才同时写
+ * si 镜像；kill / tkill / sigqueue 的来源由 lx_sig_post 直接写进新条目。 */
 static void lx_sig_detail(uint32 slot, uint32 sig, int32 code, int32 pid,
                           int32 fd)
 {
-    s_proc[slot].si[sig].code = (int16)code;
-    s_proc[slot].si[sig].pid  = pid;
-    s_proc[slot].si[sig].fd   = (int16)fd;
+    lx_proc_t *pr = &s_proc[slot];
+    uint32 i;
+    uint32 first = 0u;
+    uint32 last = 0u;
+    uint32 found = 0u;
+
+    if((sig >= 32u) && (sig < (uint32)LX_NSIG))
+    {
+        for(i = 0u; i < (uint32)pr->rtq_n; i++)
+        {
+            if(pr->rtq[i].sig == (uint8)sig)
+            {
+                if(found == 0u) { first = i; found = 1u; }
+                last = i;
+            }
+        }
+        if(found != 0u)
+        {
+            pr->rtq[last].code  = (int16)code;
+            pr->rtq[last].fd    = (int16)fd;
+            pr->rtq[last].pid   = pid;
+            pr->rtq[last].value = 0ull;
+            if(first == last)
+            {
+                pr->si[sig].code  = (int16)code;
+                pr->si[sig].fd    = (int16)fd;
+                pr->si[sig].pid   = pid;
+                pr->si[sig].value = 0ull;
+            }
+            return;
+        }
+    }
+    pr->si[sig].code  = (int16)code;
+    pr->si[sig].pid   = pid;
+    pr->si[sig].fd    = (int16)fd;
+    pr->si[sig].value = 0ull;
 }
+#endif /* ARKRTOS_USE_LINUX_SIGIO */
 
 /* 本任务的「对外进程号」：线程档开时是组长号（Linux 的 si_pid 记的是
  * task_tgid_vnr），单进程档就是自己。 */
@@ -12245,6 +12355,51 @@ static int32 lx_sig_self_pid(void)
     return (int32)arkrtos_current_task_id;
 }
 
+/* 把一条信号放进指定进程槽：标准信号（1..31）置 pending 位并覆盖来源；
+ * 实时信号（32..64）追加到 FIFO 队列（满 LX_RTQ_MAX 条回 -EAGAIN），
+ * 队列非空时 pending 位保持置位、si 镜像队头。SIGCONT 到达时清掉尚未
+ * 投递的停止信号位（T92 口径）。返回 0 或 -EAGAIN。 */
+static int32 lx_sig_post(uint32 slot, uint32 sig, int32 code, int32 pid,
+                         int32 fd, unsigned long long value)
+{
+    lx_proc_t *pr = &s_proc[slot];
+
+    if(sig >= 32u)
+    {
+        if(pr->rtq_n >= (uint8)LX_RTQ_MAX)
+        {
+            return -LX_EAGAIN;
+        }
+        pr->rtq[pr->rtq_n].sig   = (uint8)sig;
+        pr->rtq[pr->rtq_n].code  = (int16)code;
+        pr->rtq[pr->rtq_n].fd    = (int16)fd;
+        pr->rtq[pr->rtq_n].pid   = pid;
+        pr->rtq[pr->rtq_n].value = value;
+        pr->rtq_n++;
+        if((pr->sig_pending & lx_sig_bit(sig)) == 0ull)
+        {
+            pr->si[sig].code  = (int16)code;
+            pr->si[sig].pid   = pid;
+            pr->si[sig].fd    = (int16)fd;
+            pr->si[sig].value = value;
+            pr->sig_pending |= lx_sig_bit(sig);
+        }
+    }
+    else
+    {
+        pr->si[sig].code  = (int16)code;
+        pr->si[sig].pid   = pid;
+        pr->si[sig].fd    = (int16)fd;
+        pr->si[sig].value = value;
+        pr->sig_pending |= lx_sig_bit(sig);
+    }
+    if(sig == (uint32)LX_SIGCONT)
+    {
+        pr->sig_pending &= ~lx_sig_stop_mask();
+    }
+    return 0;
+}
+
 static void lx_sig_raise(uint32 sig)
 {
     uint32 slot;
@@ -12253,8 +12408,7 @@ static void lx_sig_raise(uint32 sig)
     /* 内核自己发的信号：Linux 的 send_sig(SIGPIPE, current, 0) 走
      * SEND_SIG_NOINFO，于是 si_code = SI_USER、si_pid 是自己的进程号、
      * si_uid = 自己的 uid（本层没有 uid，恒 0）。 */
-    lx_sig_detail(slot, sig, LX_SI_USER, lx_sig_self_pid(), -1);
-    s_sig_pending |= lx_sig_bit(sig);
+    (void)lx_sig_post(slot, sig, LX_SI_USER, lx_sig_self_pid(), -1, 0ull);
 }
 
 /* Linux 里默认动作是「忽略」的几个。 */
@@ -12288,9 +12442,13 @@ static uint32 lx_sig_default_stops(uint32 sig)
  *     共 20 字节 —— **掩码排在 flags 前面**，照 loongarch 的顺序读会把
  *     掩码当 flags、把 restorer 读成掩码高半。这就是「ARM 档 rt_sigaction
  *     只能回 -ENOSYS」那条欠账的真身（帧布局是另一半，已在 U-31 补上）。
- * 本层只建模 32 个信号：ARM 掩码是高 8 字节，这里只读低 4 字节、写回时高
- * 4 字节写 0，并在 docs/已知限制.md 写明。两套布局都在宿主用例里断言：
- * ARM 那套由 linuxabiarm 档、LP64 那套由 linuxabi 档与 linuxabi64 档。 */
+ * 掩码宽度按布局定：ARM EABI 的 sa_mask 固定 8 字节；非 ARM 布局里 mask
+ * 槽宽度 = LX_ACT_BYTES - 2*sizeof(unsigned long)，32 位宿主（与
+ * ARKRTOS_LX_ABI_FORCE64 的测试布局）只有 4 字节，真实 LA64（sizeof(long)
+ * == 8）是 8 字节。64 位信号集在能写下 8 字节的布局里全读全写；4 字节槽
+ * 只能装低 32 位（写回时高 32 位不落盘），这是测试布局的硬约束，不是
+ * 目标 ABI 的。两套布局都在宿主用例里断言：ARM 那套由 linuxabiarm 档、
+ * LP64 那套由 linuxabi 档与 linuxabi64 档。 */
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 #define LX_ACT_WORD                 (4u)
 #define LX_ACT_BYTES                (20u)
@@ -12304,6 +12462,14 @@ static uint32 lx_sig_default_stops(uint32 sig)
 #define LX_ACT_OFF_HANDLER          (0u)
 #define LX_ACT_OFF_FLAGS            (1u * (uint32)sizeof(unsigned long))
 #define LX_ACT_OFF_MASK             (2u * (uint32)sizeof(unsigned long))
+#endif
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define LX_ACT_MASK_BYTES           (8u)
+#elif defined(__SIZEOF_LONG__) && (__SIZEOF_LONG__ == 8)
+#define LX_ACT_MASK_BYTES           (8u)
+#else
+#define LX_ACT_MASK_BYTES           (4u)
 #endif
 
 /* 按小端从字节流里取/放一个 LX_ACT_WORD 宽的字。不用 memcpy 强转是因为
@@ -12327,6 +12493,29 @@ static void lx_act_st(uint8 *p, unsigned long v)
     for(i = 0u; i < LX_ACT_WORD; i++)
     {
         p[i] = (uint8)((v >> (8u * i)) & 0xFFUL);
+    }
+}
+
+/* sa_mask 是 64 位信号集，按 LX_ACT_MASK_BYTES 字节小端读写。 */
+static lx_sigset_t lx_act_ld_mask(const uint8 *p)
+{
+    lx_sigset_t v = 0ull;
+    uint32 i;
+
+    for(i = 0u; i < LX_ACT_MASK_BYTES; i++)
+    {
+        v |= ((lx_sigset_t)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+static void lx_act_st_mask(uint8 *p, lx_sigset_t v)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_ACT_MASK_BYTES; i++)
+    {
+        p[i] = (uint8)((v >> (8u * i)) & 0xFFull);
     }
 }
 
@@ -12382,8 +12571,7 @@ static int32 lx_rt_sigaction(void *p_ctx)
     {
         uint32 i;
 
-        /* 先把整块清零：ARM 的 sa_mask 是 8 字节，本层只建模前 32 个信号，
-         * 高 4 字节如实写 0，而不是把栈上的残留交给用户。 */
+        /* 先把整块清零：没写到的字节如实是 0，而不是把栈上的残留交给用户。 */
         for(i = 0u; i < LX_ACT_BYTES; i++)
         {
             old[i] = 0u;
@@ -12393,7 +12581,7 @@ static int32 lx_rt_sigaction(void *p_ctx)
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
         lx_act_st(&old[LX_ACT_OFF_RESTORER], s_sig[sig].restorer);
 #endif
-        lx_act_st(&old[LX_ACT_OFF_MASK],     s_sig[sig].mask);
+        lx_act_st_mask(&old[LX_ACT_OFF_MASK], s_sig[sig].mask);
         if(arkrtos_copy_to_user((void *)(unsigned long)u_old, old,
                                 LX_ACT_BYTES) != 0)
         {
@@ -12405,7 +12593,7 @@ static int32 lx_rt_sigaction(void *p_ctx)
     {
         s_sig[sig].handler  = lx_act_ld(&act[LX_ACT_OFF_HANDLER]);
         s_sig[sig].flags    = lx_act_ld(&act[LX_ACT_OFF_FLAGS]);
-        s_sig[sig].mask     = lx_act_ld(&act[LX_ACT_OFF_MASK]);
+        s_sig[sig].mask     = lx_act_ld_mask(&act[LX_ACT_OFF_MASK]);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
         s_sig[sig].restorer = lx_act_ld(&act[LX_ACT_OFF_RESTORER]);
 #else
@@ -12422,9 +12610,9 @@ static int32 lx_rt_sigprocmask(void *p_ctx)
     unsigned long u_set = ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long u_old = ARKRTOS_SVC_ARG(p_ctx, 2u);
     uint32 setsz     = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    uint32 old = s_sig_blocked;
-    unsigned long v;
-    uint32 m;
+    lx_sigset_t old = s_sig_blocked;
+    unsigned long long v;
+    lx_sigset_t m;
 
     if(setsz != (uint32)LX_SIGSET_BYTES)
     {
@@ -12437,7 +12625,7 @@ static int32 lx_rt_sigprocmask(void *p_ctx)
 
     if(u_old != 0UL)
     {
-        v = (unsigned long)old;
+        v = (unsigned long long)old;
         if(arkrtos_copy_to_user((void *)(unsigned long)u_old, &v,
                                 (uint32)sizeof(v)) != 0)
         {
@@ -12452,7 +12640,7 @@ static int32 lx_rt_sigprocmask(void *p_ctx)
         {
             return -LX_EFAULT;
         }
-        m = (uint32)(v) & 0x7FFFFFFFu;
+        m = (lx_sigset_t)v;
         if(how == (uint32)LX_SIG_BLOCK)
         {
             s_sig_blocked |= m;
@@ -12506,7 +12694,7 @@ static int32 lx_rt_sigsuspend(void *p_ctx)
         return -LX_EFAULT;
     }
     /* 换掩码（重放时 armed 已置，不会把旧掩码覆盖掉）。 */
-    lx_ss_arm(me, (uint32)mask);
+    lx_ss_arm(me, (lx_sigset_t)mask);
     if(lx_sig_pending_unblocked() != 0u)
     {
         lx_ss_restore(me);          /* 返回前复原，信号才能在返回路径投递 */
@@ -12521,9 +12709,11 @@ static int32 lx_rt_sigsuspend(void *p_ctx)
     return LX_RET_RETRY;
 }
 
-/* kill / tkill / tgkill 共用一个实体。code 是 siginfo 的 si_code：
- * kill 是 SI_USER，tkill / tgkill 是 SI_TKILL（与 Linux 一致）。 */
-static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
+/* kill / tkill / tgkill / sigqueue 共用一个实体。code 是 siginfo 的 si_code：
+ * kill 是 SI_USER，tkill / tgkill 是 SI_TKILL（与 Linux 一致）；value 是
+ * sigqueue 的 si_value（kill 一路传 0）。 */
+static int32 lx_sig_send(int32 pid, uint32 sig, int32 code,
+                         unsigned long long value)
 {
     if(pid != (int32)arkrtos_current_task_id)
     {
@@ -12543,6 +12733,7 @@ static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
                (arkrtos_task_table[pid - 1].status != ARKRTOS_TASK_INVALID))
             {
                 uint32 crit;
+                int32  prc;
 
                 if(sig == 0u)
                 {
@@ -12553,12 +12744,12 @@ static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
                     return -LX_EINVAL;
                 }
                 crit = ARKRTOS_ENTER_CRITICAL();
-                lx_sig_detail((uint32)slot, sig, code,
-                              (int32)arkrtos_current_task_id, -1);
-                s_proc[(uint32)slot].sig_pending |= lx_sig_bit(sig);
-                if(sig == (uint32)LX_SIGCONT)
+                prc = lx_sig_post((uint32)slot, sig, code,
+                                  (int32)arkrtos_current_task_id, -1, value);
+                if(prc != 0)
                 {
-                    s_proc[(uint32)slot].sig_pending &= ~lx_sig_stop_mask();
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    return prc;     /* 实时队列满：-EAGAIN，不惊动目标 */
                 }
                 if(s_job[pid - 1].stopped != 0u)
                 {
@@ -12603,14 +12794,8 @@ static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
     {
         return -LX_EINVAL;
     }
-    lx_sig_detail(lx_proc_cur(), sig, code,
-                  (int32)arkrtos_current_task_id, -1);
-    s_sig_pending |= lx_sig_bit(sig);
-    if(sig == (uint32)LX_SIGCONT)
-    {
-        s_sig_pending &= ~lx_sig_stop_mask();
-    }
-    return 0;
+    return lx_sig_post(lx_proc_cur(), sig, code,
+                       (int32)arkrtos_current_task_id, -1, value);
 }
 
 /* T89/T92：kill(2) 语义。pid>0 单发；pid==0 发给自己的有效进程组；pid<-1
@@ -12632,7 +12817,7 @@ static int32 lx_kill(void *p_ctx)
     }
     if(pid >= 1)
     {
-        return lx_sig_send(pid, sig, LX_SI_USER);
+        return lx_sig_send(pid, sig, LX_SI_USER, 0ull);
     }
     if(pid == -1)
     {
@@ -12652,7 +12837,7 @@ static int32 lx_kill(void *p_ctx)
             {
                 continue;
             }
-            if(lx_sig_send(t, sig, LX_SI_USER) == 0)
+            if(lx_sig_send(t, sig, LX_SI_USER, 0ull) == 0)
             {
                 ok = 1;
             }
@@ -12678,7 +12863,7 @@ static int32 lx_kill(void *p_ctx)
             {
                 return 0;
             }
-            if(lx_sig_send(t, sig, LX_SI_USER) == 0)
+            if(lx_sig_send(t, sig, LX_SI_USER, 0ull) == 0)
             {
                 ok = 1;
             }
@@ -12695,7 +12880,7 @@ static int32 lx_kill(void *p_ctx)
 static int32 lx_tkill(void *p_ctx)
 {
     return lx_sig_send((int32)ARKRTOS_SVC_ARG(p_ctx, 0u),
-                       (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u), LX_SI_TKILL);
+                       (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u), LX_SI_TKILL, 0ull);
 }
 
 /* tgkill(tgid, tid, sig)：两个号都必须是自己；只有一个任务，两者相等。 */
@@ -12710,7 +12895,7 @@ static int32 lx_tgkill(void *p_ctx)
         s_sig_refused++;
         return -LX_ESRCH;
     }
-    return lx_sig_send(tid, sig, LX_SI_TKILL);
+    return lx_sig_send(tid, sig, LX_SI_TKILL, 0ull);
 }
 
 /* ------------------------------------------------ sigaltstack(132)
@@ -12818,14 +13003,23 @@ static int32 lx_sigaltstack(void *p_ctx)
  *
  * 与 kill 的差别只在「带载荷」：用户交一份 siginfo_t，si_code 是它给的
  * （glibc 的 sigqueue 填 SI_QUEUE = -1），si_pid/si_uid 由内核按真实发送者
- * 重写。本层 pending 只有一位、si 只留最近一次来源，所以队列语义的取舍
- * 已在已知限制里：多次排队合成「最后一次」，si_value 不带。
+ * 重写，si_value 原样带进队列。实时信号（32..64）每进程最多排 LX_RTQ_MAX
+ * 条（满了 -EAGAIN）；标准信号（1..31）仍是「有没有」一位、最后一次覆盖。
  *
  * 校验照 Linux 的 do_rt_sigqueueinfo：si_signo 必须等于本次 sig（-EINVAL）；
  * si_code > 0 是内核专用码，用户造它就是 -EPERM。 */
-static int32 lx_sigqueue_check(uint32 sig, unsigned long uinfo, int32 *p_code)
+static uint32 lx_sig_ld32(const uint8 *p)
 {
-    uint32 w[3];
+    return (uint32)p[0] | ((uint32)p[1] << 8) |
+           ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
+}
+
+static int32 lx_sigqueue_check(uint32 sig, unsigned long uinfo, int32 *p_code,
+                               unsigned long long *p_value)
+{
+    uint8  sb[32];
+    uint32 i;
+    uint32 n;
     int32  code;
 
     if((sig == 0u) || (sig >= (uint32)LX_NSIG))
@@ -12836,15 +13030,20 @@ static int32 lx_sigqueue_check(uint32 sig, unsigned long uinfo, int32 *p_code)
     {
         return -LX_EFAULT;
     }
-    if(arkrtos_copy_from_user(w, (const void *)uinfo, 12u) != 0)
+    n = (LX_ABI_ILP32 == 1) ? 24u : 32u;
+    for(i = 0u; i < (uint32)sizeof(sb); i++)
+    {
+        sb[i] = 0u;
+    }
+    if(arkrtos_copy_from_user(sb, (const void *)uinfo, n) != 0)
     {
         return -LX_EFAULT;
     }
-    if(w[0] != sig)
+    if(lx_sig_ld32(&sb[0]) != sig)
     {
         return -LX_EINVAL;      /* si_signo 与 sig 不一致 */
     }
-    code = (int32)w[2];
+    code = (int32)lx_sig_ld32(&sb[8]);
     if(code > 0)
     {
         return -LX_EPERM;       /* 内核专用 si_code */
@@ -12852,6 +13051,12 @@ static int32 lx_sigqueue_check(uint32 sig, unsigned long uinfo, int32 *p_code)
     /* si_code <= 0 是合法载荷（SI_QUEUE=-1 / SI_USER=0 / SI_TKILL=-6）。
      * 不能拿 code 本身当返回值——那样 -1 会被调用方当成错误码。 */
     *p_code = code;
+#if (LX_ABI_ILP32 == 1)
+    *p_value = (unsigned long long)lx_sig_ld32(&sb[20]);
+#else
+    *p_value = (unsigned long long)lx_sig_ld32(&sb[24]) |
+               ((unsigned long long)lx_sig_ld32(&sb[28]) << 32);
+#endif
     return 0;
 }
 
@@ -12861,13 +13066,14 @@ static int32 lx_rt_sigqueueinfo(void *p_ctx)
     uint32 sig  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long uinfo = ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  code = 0;
-    int32  rc   = lx_sigqueue_check(sig, uinfo, &code);
+    unsigned long long value = 0ull;
+    int32  rc   = lx_sigqueue_check(sig, uinfo, &code, &value);
 
     if(rc != 0)
     {
         return rc;
     }
-    return lx_sig_send(pid, sig, code);
+    return lx_sig_send(pid, sig, code, value);
 }
 
 static int32 lx_rt_tgsigqueueinfo(void *p_ctx)
@@ -12877,6 +13083,7 @@ static int32 lx_rt_tgsigqueueinfo(void *p_ctx)
     uint32 sig  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     unsigned long uinfo = ARKRTOS_SVC_ARG(p_ctx, 3u);
     int32  code = 0;
+    unsigned long long value = 0ull;
     int32  rc;
 
     /* 只有一个任务、组里只有它自己：两个号不相等就没有这个目标。 */
@@ -12885,12 +13092,12 @@ static int32 lx_rt_tgsigqueueinfo(void *p_ctx)
         s_sig_refused++;
         return -LX_ESRCH;
     }
-    rc = lx_sigqueue_check(sig, uinfo, &code);
+    rc = lx_sigqueue_check(sig, uinfo, &code, &value);
     if(rc != 0)
     {
         return rc;
     }
-    return lx_sig_send(tid, sig, code);
+    return lx_sig_send(tid, sig, code, value);
 }
 
 
@@ -12929,23 +13136,66 @@ static uint8 lx_job_stop(void *p_ctx, uint32 sig, int32 rc)
 }
 #endif
 
+/* 消费掉一个已投递的信号：实时信号弹出该信号的队头，若还有同号条目则
+ * 把 si 镜像换成新队头并重新置 pending 位；标准信号只是清 pending 位。 */
+static void lx_sig_consume(uint32 slot, uint32 sig)
+{
+    lx_proc_t *pr = &s_proc[slot];
+
+    if(sig >= 32u)
+    {
+        uint32 i;
+        uint32 j;
+
+        for(i = 0u; i < (uint32)pr->rtq_n; i++)
+        {
+            if(pr->rtq[i].sig == (uint8)sig) { break; }
+        }
+        if(i < (uint32)pr->rtq_n)
+        {
+            for(j = i + 1u; j < (uint32)pr->rtq_n; j++)
+            {
+                pr->rtq[j - 1u] = pr->rtq[j];
+            }
+            pr->rtq_n--;
+        }
+        for(i = 0u; i < (uint32)pr->rtq_n; i++)
+        {
+            if(pr->rtq[i].sig == (uint8)sig)
+            {
+                pr->si[sig].code  = pr->rtq[i].code;
+                pr->si[sig].pid   = pr->rtq[i].pid;
+                pr->si[sig].fd    = pr->rtq[i].fd;
+                pr->si[sig].value = pr->rtq[i].value;
+                pr->sig_pending |= lx_sig_bit(sig);
+                return;
+            }
+        }
+        pr->sig_pending &= ~lx_sig_bit(sig);
+    }
+    else
+    {
+        pr->sig_pending &= ~lx_sig_bit(sig);
+    }
+}
+
 static uint32 lx_sig_pick(lx_sigaction_t **p_sa, void *p_ctx, int32 rc)
 {
     uint32 sig;
-    uint32 ready;
+    lx_sigset_t ready;
     lx_sigaction_t *sa;
 
     (void)p_ctx;
     (void)rc;
 
     ready = s_sig_pending & ~s_sig_blocked;
-    if(ready == 0u)
+    if(ready == 0ull)
     {
         return 0u;
     }
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
-        if((ready & lx_sig_bit(sig)) != 0u)
+        if((ready & lx_sig_bit(sig)) != 0ull)
         {
             break;
         }
@@ -12955,6 +13205,7 @@ static uint32 lx_sig_pick(lx_sigaction_t **p_sa, void *p_ctx, int32 rc)
 
     if(sa->handler == LX_SIG_IGN)
     {
+        lx_sig_consume(lx_proc_cur(), sig);
         s_sig_ignored++;
         return 0u;
     }
@@ -12962,11 +13213,18 @@ static uint32 lx_sig_pick(lx_sigaction_t **p_sa, void *p_ctx, int32 rc)
     {
         if(lx_sig_default_ignored(sig) != 0u)
         {
+            lx_sig_consume(lx_proc_cur(), sig);
             s_sig_ignored++;
             return 0u;
         }
         if(lx_sig_default_stops(sig) != 0u)
         {
+            if(s_sig_no_jobstop != 0u)
+            {
+                lx_sig_consume(lx_proc_cur(), sig);
+                s_sig_stop_ignored++;
+                return 0u;
+            }
 #if (ARKRTOS_USE_LINUX_FORK == 1)
             /* T90：SIGSTOP 停住当前 syscall 并在 wait4/waitid 上报；端口不给
              * 重放能力时退回「忽略并计数」。 */
@@ -13025,14 +13283,14 @@ static void lx_sig_wr64(uint8 *p, uint32 off, unsigned long v)
  * 嵌套，一次只有一条系统调用在返回）。 */
 static uint8 s_fill_on_alt;
 
-/* 铺 siginfo_t（128 字节）：只填本层真知道的字段，其余保持 0。
- * 三种来源：_kill（si_pid/si_uid）、_sigpoll（si_band/si_fd）、
- * 其余（内核信号但无载荷，si_code 仍如实写）。 */
-static void lx_sig_fill_info(uint32 sig)
+/* 铺 siginfo_t 本体（128 字节）：只填本层真知道的字段，其余由调用方清零。
+ * 三种来源：_kill / _sigqueue（si_pid/si_uid/si_value）、_sigpoll
+ * （si_band/si_fd）、其余（内核信号但无载荷，si_code 仍如实写）。
+ * 四处共用（帧里的 siginfo、rt_sigtimedwait 的 uinfo、ptrace 的
+ * PEEKSIGINFO / GETSIGINFO）：同一份来源不能在两处铺出两个样子。 */
+static void lx_sig_fill_info_buf(uint8 *base, uint32 sig,
+                                 const lx_sigdetail_t *d)
 {
-    uint8 *base = (uint8 *)s_sigframe + LX_SHDR_SI;
-    const lx_sigdetail_t *d = &lx_proc_curp()->si[sig];
-
     lx_sig_wr32(base, LX_SI_OFF_SIGNO, sig);
     lx_sig_wr32(base, LX_SI_OFF_ERRNO, 0u);
     lx_sig_wr32(base, LX_SI_OFF_CODE, (uint32)(int32)d->code);
@@ -13050,7 +13308,22 @@ static void lx_sig_fill_info(uint32 sig)
     {
         lx_sig_wr32(base, LX_SI_OFF_PID, (uint32)d->pid);
         lx_sig_wr32(base, LX_SI_OFF_UID, 0u);
+#if (LX_ABI_ILP32 == 1)
+        lx_sig_wr32(base, LX_SI_OFF_VALUE,
+                    (uint32)(d->value & 0xFFFFFFFFull));
+#else
+        lx_sig_wr32(base, LX_SI_OFF_VALUE,
+                    (uint32)(d->value & 0xFFFFFFFFull));
+        lx_sig_wr32(base, LX_SI_OFF_VALUE + 4u, (uint32)(d->value >> 32));
+#endif
     }
+}
+
+/* 帧里的 siginfo 视图（handler 的第二个参数指向它）。 */
+static void lx_sig_fill_info(uint32 sig)
+{
+    lx_sig_fill_info_buf((uint8 *)s_sigframe + LX_SHDR_SI, sig,
+                         &lx_proc_curp()->si[sig]);
 }
 
 /* 铺 ucontext_t（ILP32 232 字节 / LP64 432 字节）：uc_sigmask 是 handler
@@ -13061,7 +13334,7 @@ static void lx_sig_fill_info(uint32 sig)
 static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
 {
     uint8 *base = (uint8 *)s_sigframe + LX_SHDR_UC;
-    uint32 mask = s_sig_blocked | (uint32)(sa->mask & 0x7FFFFFFFUL);
+    lx_sigset_t mask = s_sig_blocked | sa->mask;
 
     if((sa->flags & LX_SA_NODEFER) == 0UL)
     {
@@ -13091,7 +13364,8 @@ static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
     lx_sig_wr32(base, LX_UC_OFF_STACK_SP, (uint32)stk_sp);
     lx_sig_wr32(base, LX_UC_OFF_STACK_FLAGS, stk_fl);
     lx_sig_wr32(base, LX_UC_OFF_STACK_SIZE, (uint32)stk_sz);
-    lx_sig_wr32(base, LX_UC_OFF_SIGMASK, mask);
+    lx_sig_wr32(base, LX_UC_OFF_SIGMASK, (uint32)(mask & 0xFFFFFFFFull));
+    lx_sig_wr32(base, LX_UC_OFF_SIGMASK + 4u, (uint32)(mask >> 32));
     lx_sig_wr32(base, LX_UC_OFF_MC_PC,
                 (uint32)(unsigned long)arkrtos_port_svc_user_reg(p_ctx,
                                                                  LX_UREG_ERA));
@@ -13108,7 +13382,8 @@ static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
     lx_sig_wr64(base, LX_UC_OFF_STACK_SP, stk_sp);
     lx_sig_wr32(base, LX_UC_OFF_STACK_FLAGS, stk_fl);
     lx_sig_wr64(base, LX_UC_OFF_STACK_SIZE, stk_sz);
-    lx_sig_wr64(base, LX_UC_OFF_SIGMASK, (unsigned long)mask);
+    lx_sig_wr32(base, LX_UC_OFF_SIGMASK, (uint32)(mask & 0xFFFFFFFFull));
+    lx_sig_wr32(base, LX_UC_OFF_SIGMASK + 4u, (uint32)(mask >> 32));
     lx_sig_wr64(base, LX_UC_OFF_MC_PC,
                 arkrtos_port_svc_user_reg(p_ctx, LX_UREG_ERA));
     lx_sig_wr64(base, LX_UC_OFF_MC_REGS + 8u,          /* r1 = ra */
@@ -13128,7 +13403,7 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp,
     uint8  on_alt = 0u;
     uint32 fbytes;
     uint32 total;
-    uint32 saved_blocked;
+    lx_sigset_t saved_blocked;
     unsigned long fsp;
     unsigned long insn;
     lx_sigaction_t *sa = &s_sig[sig];
@@ -13197,8 +13472,9 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp,
      * 现场而不是被打断点的现场。 */
     s_sigframe[0] = LX_SIGFRAME_MAGIC;
     s_sigframe[1] = (unsigned long)sig;
-    s_sigframe[2] = (unsigned long)saved_blocked;
+    s_sigframe[2] = (unsigned long)(saved_blocked & 0xFFFFFFFFull);
     s_sigframe[3] = (unsigned long)fbytes;
+    s_sigframe[4] = (unsigned long)(saved_blocked >> 32);
     /* 固定区先清零，再逐字段写：没填的字段是「不知道」，不是别人的残留。 */
     {
         uint8 *pz = (uint8 *)s_sigframe;
@@ -13263,7 +13539,7 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp,
 static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
                              unsigned long fsp, unsigned long tramp)
 {
-    uint32 saved_blocked = s_sig_blocked;
+    lx_sigset_t saved_blocked = s_sig_blocked;
     unsigned long ra;
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
@@ -13277,7 +13553,7 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
     {
         s_sig_blocked |= lx_sig_bit(sig);   /* T46：SA_NODEFER 不自动屏蔽本信号 */
     }
-    s_sig_blocked |= (uint32)(sa->mask & 0x7FFFFFFFUL);
+    s_sig_blocked |= sa->mask;
     s_sig_blocked &= ~(lx_sig_bit((uint32)LX_SIGKILL) |
                        lx_sig_bit((uint32)LX_SIGSTOP));
 
@@ -13675,7 +13951,53 @@ static uint32 lx_signal_deliver(void *p_ctx, int32 rc)
         {
             lx_proc_curp()->ss_on = 1u;
         }
+        /* 投递成功才消费：实时信号弹出该号队头（还有同号条目就换上新队头
+         * 并重新置位），标准信号只是把 pick 已清的那一位落定。 */
+        lx_sig_consume(lx_proc_cur(), sig);
     }
+    return 0u;
+}
+
+/* 抢占式信号投递：port 在「即将把控制权交回用户态、但打断了用户执行」的
+ * 切换点（LA64 是 la_trap_c 出口、对称调度是 sms_sym_switch）调用。此时
+ * 没有系统调用返回值可写，p_frame 就是被打断点的 trap 帧——直接在上面铺
+ * 信号帧，返回用户态就进 handler。Linux 的 get_signal() 也在同样的位置做。
+ *
+ * 只投给「当前占用本 ABI 进程状态」的任务：fork 关档只有槽 0（s_abi_owner
+ * 记下谁在用），fork 开档按任务号找进程槽，找不到（已退出）就不投。
+ * 不跑 job_stop：切换点没有可重放的 syscall 现场，停住会把控制权交不回去，
+ * 默认停止动作在 lx_sig_pick 里按忽略计数（s_sig_no_jobstop）。
+ * 返回值恒 0（调用方只关心帧有没有被改，不需要结果）。 */
+uint32 arkrtos_linux_abi_sig_preempt(void *p_frame)
+{
+    uint32 slot;
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 fs = lx_proc_find((int32)arkrtos_current_task_id);
+
+    if(fs < 0)
+    {
+        return 0u;
+    }
+    slot = (uint32)fs;
+#else
+    if(s_abi_owner != (int32)arkrtos_current_task_id)
+    {
+        return 0u;
+    }
+    slot = 0u;
+#endif
+    if(p_frame == 0)
+    {
+        return 0u;
+    }
+    if((s_proc[slot].sig_pending & ~s_proc[slot].sig_blocked) == 0ull)
+    {
+        return 0u;
+    }
+    s_sig_no_jobstop = 1u;
+    (void)lx_signal_deliver(p_frame, 0);
+    s_sig_no_jobstop = 0u;
     return 0u;
 }
 
@@ -13753,7 +14075,8 @@ static int32 lx_rt_sigreturn(void *p_ctx)
     {
         return -LX_ENOSYS;
     }
-    s_sig_blocked = (uint32)s_sigframe[2];
+    s_sig_blocked = (lx_sigset_t)(s_sigframe[2] & 0xFFFFFFFFUL) |
+                    (((lx_sigset_t)(s_sigframe[4] & 0xFFFFFFFFUL)) << 32);
     /* 装回的 sp 已经不在备用栈区间里了 → 这次 handler 的「在栈上」状态结束。
      * 嵌套投递（备用栈上又进了 handler）时这条判据会保持 ss_on，与 Linux 的
      * on_sig_stack() 同义。 */
@@ -16761,7 +17084,8 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
             s_proc[slot].sig[i] = s_proc[(uint32)pslot].sig[i];
         }
         s_proc[slot].sig_blocked = s_proc[(uint32)pslot].sig_blocked;
-        s_proc[slot].sig_pending = 0u;
+        s_proc[slot].sig_pending = 0ull;
+        s_proc[slot].rtq_n = 0u;
         /* T3：备用栈**跨 fork 继承**（Linux 同义），但子进程不在栈上跑。 */
         s_proc[slot].ss_sp    = s_proc[(uint32)pslot].ss_sp;
         s_proc[slot].ss_size  = s_proc[(uint32)pslot].ss_size;
@@ -26923,7 +27247,7 @@ static int32 lx_rt_sigpending(void *p_ctx)
 {
     unsigned long u_set = ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32 setsz = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    unsigned long v;
+    unsigned long long v;
 
     if(setsz != (uint32)LX_SIGSET_BYTES)
     {
@@ -26933,7 +27257,7 @@ static int32 lx_rt_sigpending(void *p_ctx)
     {
         return -LX_EFAULT;
     }
-    v = (unsigned long)(s_sig_pending & s_sig_blocked & 0x7FFFFFFFu);
+    v = (unsigned long long)(s_sig_pending & s_sig_blocked);
     if(arkrtos_copy_to_user((void *)(unsigned long)u_set, &v,
                             (uint32)sizeof(v)) != 0)
     {
@@ -26965,7 +27289,7 @@ static int32 lx_rt_sigtimedwait(void *p_ctx, uint8 layout)
     uint32 setsz = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
     int32  me = (int32)arkrtos_current_task_id;
     unsigned long long mask;
-    uint32 ready;
+    lx_sigset_t ready;
     uint32 sig;
 
     if(setsz != (uint32)LX_SIGSET_BYTES)
@@ -26986,11 +27310,11 @@ static int32 lx_rt_sigtimedwait(void *p_ctx, uint8 layout)
         return -LX_EFAULT;
     }
 
-    lx_ss_arm(me, (uint32)mask);
-    ready = s_sig_pending & ~s_sig_blocked & 0x7FFFFFFFu;
+    lx_ss_arm(me, (lx_sigset_t)mask);
+    ready = s_sig_pending & ~s_sig_blocked;
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
-        if((ready & lx_sig_bit(sig)) != 0u)
+        if((ready & lx_sig_bit(sig)) != 0ull)
         {
             break;
         }
@@ -26999,7 +27323,6 @@ static int32 lx_rt_sigtimedwait(void *p_ctx, uint8 layout)
     {
         const lx_sigdetail_t *d = &lx_proc_curp()->si[sig];
 
-        s_sig_pending &= ~lx_sig_bit(sig);
         if(uinfo != 0UL)
         {
             uint8 *si = (uint8 *)s_sigframe;
@@ -27009,32 +27332,16 @@ static int32 lx_rt_sigtimedwait(void *p_ctx, uint8 layout)
             {
                 si[i2] = 0u;
             }
-            lx_sig_wr32(si, LX_SI_OFF_SIGNO, sig);
-            lx_sig_wr32(si, LX_SI_OFF_ERRNO, 0u);
-            lx_sig_wr32(si, LX_SI_OFF_CODE, (uint32)(int32)d->code);
-            if((int32)d->code == LX_SI_POLL_IN)
-            {
-#if (LX_ABI_ILP32 == 1)
-                lx_sig_wr32(si, LX_SI_OFF_BAND, (uint32)LX_SI_BAND_IN);
-#else
-                lx_sig_wr64(si, LX_SI_OFF_BAND, LX_SI_BAND_IN);
-#endif
-                lx_sig_wr32(si, LX_SI_OFF_FD, (uint32)d->fd);
-            }
-            else
-            {
-                lx_sig_wr32(si, LX_SI_OFF_PID, (uint32)d->pid);
-                lx_sig_wr32(si, LX_SI_OFF_UID, 0u);
-            }
+            lx_sig_fill_info_buf(si, sig, d);
             if(arkrtos_copy_to_user((void *)uinfo, si,
                                     (uint32)LX_SIGINFO_BYTES) != 0)
             {
-                /* siginfo 写不回去：信号还给调用者，别让它凭空消失。 */
-                s_sig_pending |= lx_sig_bit(sig);
                 lx_ss_restore(me);
                 return -LX_EFAULT;
             }
         }
+        s_sig_pending &= ~lx_sig_bit(sig);
+        lx_sig_consume(lx_proc_cur(), sig);
         lx_ss_restore(me);
         lx_ss_forget(me);
         return (int32)sig;
@@ -29914,11 +30221,11 @@ static void lx_pt_wake(int32 tid)
 static uint32 lx_pt_pick_sig(void)
 {
     uint32 sig;
-    uint32 ready = s_sig_pending & ~s_sig_blocked;
+    lx_sigset_t ready = s_sig_pending & ~s_sig_blocked;
 
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
-        if((ready & lx_sig_bit(sig)) == 0u)
+        if((ready & lx_sig_bit(sig)) == 0ull)
         {
             continue;
         }
@@ -30213,7 +30520,7 @@ static int32 lx_ptrace(void *p_ctx)
         }
         if(data != 0ul)
         {
-            (void)lx_sig_send(pid, (uint32)data, LX_SI_USER);
+            (void)lx_sig_send(pid, (uint32)data, LX_SI_USER, 0ull);
         }
         lx_pt_wake(pid);
         return 0;
@@ -30231,7 +30538,7 @@ static int32 lx_ptrace(void *p_ctx)
         ARKRTOS_EXIT_CRITICAL(crit);
         if(data != 0ul)
         {
-            (void)lx_sig_send(pid, (uint32)data, LX_SI_USER);
+            (void)lx_sig_send(pid, (uint32)data, LX_SI_USER, 0ull);
         }
         lx_pt_wake(pid);
         return 0;
@@ -30250,7 +30557,7 @@ static int32 lx_ptrace(void *p_ctx)
         p->sys_iserr = 0u;
         p->sys_rval  = 0ull;
         ARKRTOS_EXIT_CRITICAL(crit);
-        (void)lx_sig_send(pid, (uint32)LX_SIGKILL, LX_SI_USER);
+        (void)lx_sig_send(pid, (uint32)LX_SIGKILL, LX_SI_USER, 0ull);
         lx_pt_wake(pid);
         return 0;
     case LX_PTRACE_SETOPTIONS:
@@ -30436,7 +30743,7 @@ static int32 lx_ptrace(void *p_ctx)
             tslot = lx_proc_find(pid);
             for(sig = 1u; (sig < (uint32)LX_NSIG) && (n < nr); sig++)
             {
-                if((s_proc[tslot].sig_pending & lx_sig_bit(sig)) == 0u)
+                if((s_proc[tslot].sig_pending & lx_sig_bit(sig)) == 0ull)
                 {
                     continue;
                 }
@@ -30449,28 +30756,7 @@ static int32 lx_ptrace(void *p_ctx)
                 {
                     info[bi] = 0u;
                 }
-                lx_sig_wr32(info, LX_SI_OFF_SIGNO, sig);
-                lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
-                {
-                    const lx_sigdetail_t *d = &s_proc[tslot].si[sig];
-
-                    lx_sig_wr32(info, LX_SI_OFF_CODE, (uint32)(int32)d->code);
-                    if((int32)d->code == LX_SI_POLL_IN)
-                    {
-#if (LX_ABI_ILP32 == 1)
-                        lx_sig_wr32(info, LX_SI_OFF_BAND,
-                                    (uint32)LX_SI_BAND_IN);
-#else
-                        lx_sig_wr64(info, LX_SI_OFF_BAND, LX_SI_BAND_IN);
-#endif
-                        lx_sig_wr32(info, LX_SI_OFF_FD, (uint32)d->fd);
-                    }
-                    else
-                    {
-                        lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)d->pid);
-                        lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
-                    }
-                }
+                lx_sig_fill_info_buf(info, sig, &s_proc[tslot].si[sig]);
                 if(arkrtos_copy_to_user(
                        (void *)(data + (unsigned long)n *
                                 (unsigned long)LX_SIGINFO_BYTES),
@@ -30513,8 +30799,9 @@ static int32 lx_ptrace(void *p_ctx)
             return -LX_EFAULT;
         }
         tslot = lx_proc_find(pid);
-        lx_sig_wr32(mbuf, 0u, s_proc[tslot].sig_blocked);
-        lx_sig_wr32(mbuf, 4u, 0u);
+        lx_sig_wr32(mbuf, 0u,
+                    (uint32)(s_proc[tslot].sig_blocked & 0xFFFFFFFFull));
+        lx_sig_wr32(mbuf, 4u, (uint32)(s_proc[tslot].sig_blocked >> 32));
         if(arkrtos_copy_to_user((void *)data, mbuf, 8u) != 0)
         {
             return -LX_EFAULT;
@@ -30539,9 +30826,13 @@ static int32 lx_ptrace(void *p_ctx)
         }
         tslot = lx_proc_find(pid);
         {
-            uint32 m = (uint32)mbuf[0] | ((uint32)mbuf[1] << 8) |
-                       ((uint32)mbuf[2] << 16) | ((uint32)mbuf[3] << 24);
+            lx_sigset_t m = 0ull;
+            uint32 k;
 
+            for(k = 0u; k < 8u; k++)
+            {
+                m |= ((lx_sigset_t)mbuf[k]) << (8u * k);
+            }
             m &= ~(lx_sig_bit((uint32)LX_SIGKILL) |
                    lx_sig_bit((uint32)LX_SIGSTOP));
             crit = ARKRTOS_ENTER_CRITICAL();
@@ -30577,23 +30868,8 @@ static int32 lx_ptrace(void *p_ctx)
             if((tslot >= 0) && (p->stop_sig > 0u) &&
                (p->stop_sig < (uint32)LX_NSIG))
             {
-                const lx_sigdetail_t *d = &s_proc[tslot].si[p->stop_sig];
-
-                lx_sig_wr32(info, LX_SI_OFF_CODE, (uint32)(int32)d->code);
-                if((int32)d->code == LX_SI_POLL_IN)
-                {
-#if (LX_ABI_ILP32 == 1)
-                    lx_sig_wr32(info, LX_SI_OFF_BAND, (uint32)LX_SI_BAND_IN);
-#else
-                    lx_sig_wr64(info, LX_SI_OFF_BAND, LX_SI_BAND_IN);
-#endif
-                    lx_sig_wr32(info, LX_SI_OFF_FD, (uint32)d->fd);
-                }
-                else
-                {
-                    lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)d->pid);
-                    lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
-                }
+                lx_sig_fill_info_buf(info, p->stop_sig,
+                                     &s_proc[tslot].si[p->stop_sig]);
             }
         }
         if(arkrtos_copy_to_user((void *)data, info, LX_SIGINFO_BYTES) != 0)
@@ -30868,6 +31144,7 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
         ARKRTOS_EXIT_CRITICAL(crit);
         return 0u;
     }
+    lx_sig_consume(lx_proc_cur(), sig);
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
     ARKRTOS_EXIT_CRITICAL(crit);
     return 1u;
@@ -33827,7 +34104,7 @@ static uint8 lx_sel_rd_ready(int32 fd)
             uint8 oi = s_fd[idx].pipe;
 
             if((oi < LX_SFD_MAX) && (s_sfd[oi].used != 0u) &&
-               ((s_sig_pending & (uint32)s_sfd[oi].mask) != 0u))
+               ((s_sig_pending & s_sfd[oi].mask) != 0ull))
             {
                 return 1u;
             }
@@ -34453,7 +34730,7 @@ static int32 lx_ppoll(void *p_ctx, uint8 layout)
         {
             return -LX_EFAULT;
         }
-        lx_ss_arm(me, (uint32)mask);
+        lx_ss_arm(me, (lx_sigset_t)mask);
     }
     if(nfds > (uint32)LX_PPOLL_MAX)
     {
@@ -44037,7 +44314,7 @@ static int32 lx_uring_enter(void *p_ctx)
     uint32 dl = 0u;
     uint32 nsubmit = 0u;
     uint32 wait_min = 0u;
-    uint32 smask = 0u;
+    lx_sigset_t smask = 0ull;
     lx_u64 ext_sigmask = 0ull;
     uint32 ext_sigmask_sz = 0u;
     uint32 sq_head;
@@ -44427,7 +44704,7 @@ static int32 lx_uring_enter(void *p_ctx)
                 {
                     return -LX_EFAULT;
                 }
-                smask = (uint32)lx_uring_le64(mb);
+                smask = (lx_sigset_t)lx_uring_le64(mb);
                 has_mask = 1u;
             }
         }
@@ -44444,7 +44721,7 @@ static int32 lx_uring_enter(void *p_ctx)
             {
                 return -LX_EFAULT;
             }
-            smask = (uint32)lx_uring_le64(mb);
+            smask = (lx_sigset_t)lx_uring_le64(mb);
             has_mask = 1u;
         }
         if((has_mask != 0u) && (me_ok != 0u))
@@ -45144,7 +45421,7 @@ static int32 lx_pidfd_send_signal(void *p_ctx)
     {
         return 0;               /* 存在性探测：不发信号 */
     }
-    return (lx_sig_send(s_pidfd[oi].pid, sig, code) == 0) ? 0 : -LX_ESRCH;
+    return (lx_sig_send(s_pidfd[oi].pid, sig, code, 0ull) == 0) ? 0 : -LX_ESRCH;
 }
 
 /* T27：pidfd_getfd(438)。本层每进程独立 fd 表，复制是真复制：把目标进程
@@ -46257,7 +46534,7 @@ static void lx_timers_tick(void)
     {
         while((int32)(now - p_p->itimer_next) >= 0)
         {
-            (void)lx_sig_send(me, (uint32)LX_SIGALRM, (int32)LX_SI_USER);
+            (void)lx_sig_send(me, (uint32)LX_SIGALRM, (int32)LX_SI_USER, 0ull);
             if(p_p->itimer_iv == 0u)
             {
                 p_p->itimer_armed = 0u;
@@ -46280,7 +46557,7 @@ static void lx_timers_tick(void)
         }
         if(p_t->signo != 0u)
         {
-            (void)lx_sig_send(me, (uint32)p_t->signo, (int32)LX_SI_USER);
+            (void)lx_sig_send(me, (uint32)p_t->signo, (int32)LX_SI_USER, 0ull);
         }
         if(p_t->interval_ms == 0u)
         {
@@ -51039,7 +51316,7 @@ static uint16 lx_aio_poll_revents(uint32 fd, uint16 mask)
                 uint8 oi = s_fd[idx].pipe;
 
                 if((oi < LX_SFD_MAX) && (s_sfd[oi].used != 0u) &&
-                   ((s_sig_pending & (uint32)s_sfd[oi].mask) != 0u))
+                   ((s_sig_pending & s_sfd[oi].mask) != 0ull))
                 {
                     raw |= (uint16)LX_AIO_POLLIN;
                 }
@@ -52436,7 +52713,7 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout, uint8 has_usig)
             {
                 /* 参数校验通过后才真正换掩码：错误返回路径上用户看到的
                  * 掩码与调用前一致（Linux 的 restore 净效果同此）。 */
-                lx_ss_arm(me, (uint32)v_mask);
+                lx_ss_arm(me, (lx_sigset_t)v_mask);
             }
             if(nr == 0)
             {
@@ -52998,7 +53275,7 @@ static int32 lx_mq_timedsend(void *p_ctx, uint8 layout)
         q->count++;
         if((was_empty != 0u) && (q->notify_task != 0))
         {
-            (void)lx_sig_send(q->notify_task, (uint32)q->notify_signo, LX_SI_MESGQ);
+            (void)lx_sig_send(q->notify_task, (uint32)q->notify_signo, LX_SI_MESGQ, 0ull);
             q->notify_task  = 0;
             q->notify_signo = 0;
         }
@@ -59807,11 +60084,11 @@ static uint32 lx_restart_blocked(uint32 num)
 static uint8 lx_sig_restart_want(void)
 {
     uint32 sig;
-    uint32 ready = s_sig_pending & ~s_sig_blocked;
+    lx_sigset_t ready = s_sig_pending & ~s_sig_blocked;
 
     for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
     {
-        if((ready & lx_sig_bit(sig)) == 0u)
+        if((ready & lx_sig_bit(sig)) == 0ull)
         {
             continue;
         }
@@ -59937,6 +60214,11 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
         }
         return 0;       /* 不是 Linux ABI 调用，交回 Ark 号表 */
     }
+
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    /* 单进程档：记下当前占用 s_proc[0] 的任务（抢占式信号投递只投给它）。 */
+    s_abi_owner = (int32)arkrtos_current_task_id;
+#endif
 
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     if(lx_proc_cur() >= (uint32)LX_PROC_MAX)
@@ -60365,6 +60647,10 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
         s_rseq_len[(uint32)task_id - 1u]  = 0u;
         s_rseq_sig[(uint32)task_id - 1u]  = 0u;
     }
+    if(s_abi_owner == task_id)
+    {
+        s_abi_owner = 0;
+    }
     (void)task_id;
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
     /* 顺序不能换：robust 清理要按「它还持有这个字」改写用户内存，而
@@ -60446,6 +60732,9 @@ void arkrtos_linux_abi_reset(void)
     {
         lx_proc_zero(slot);
     }
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    s_abi_owner = 0;
+#endif
     /* T143：/dev/shm 命名对象随镜像作废：fd 表与映射引用上面已逐槽归还，
      * 但「名字还在」的对象按回收规则会留下来；换镜像时名字也该消失，
      * 否则下一个程序能打开上一个程序留在 /dev/shm 里的对象。 */

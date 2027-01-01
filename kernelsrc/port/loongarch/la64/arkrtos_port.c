@@ -7970,6 +7970,12 @@ la_frame_word *la_trap_c(la_frame_word *frame)
             if((frame[LA_FR_PRMD] & 3UL) != 0UL)
             {
                 (void)arkrtos_linux_abi_rseq_preempt((void *)frame);
+
+                /* 抢占式信号投递：同样是「马上要把 CPU 交给别人、且被打断的是
+                 * 用户态」——这时在该任务自己的 trap 帧上铺信号帧，下一次
+                 * 被调度回来时先跑信号处理器（Linux 也是在返回用户态前的
+                 * 切换点上铺帧，而不是等它自己发系统调用）。 */
+                (void)arkrtos_linux_abi_sig_preempt((void *)frame);
             }
             #endif
 

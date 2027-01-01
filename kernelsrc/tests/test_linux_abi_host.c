@@ -15,11 +15,10 @@
 *               情形都能确定地造出来，但这不证明真分页后端的窗口判定。
 *
 *            2) 字宽是 32 位（MinGW ILP32，unsigned long = 4 字节）。信号
-*               帧头在 32 位上只占 16 字节，而 total 仍按
-*               LX_SIGFRAME_HDR_BYTES(32) 算 ⇒ 铺帧会多拷 16 字节槽尾；
-*               payload 从 &s_sigframe[4]（字节偏移 16）开始。la64 的
-*               64 位布局（头 32 字节、payload 偏移 32）由 QEMU 上板覆盖，
-*               这里**不**伪装覆盖。
+*               帧头按 5 个机器字算（T146 起多一个 64 位屏蔽字高半）：
+*               32 位宿主上占 20 字节，payload 从 &s_sigframe[5]（字节偏移
+*               20）开始。la64 的 64 位布局（头 40 字节、payload 偏移 40）
+*               由 QEMU 上板覆盖，这里**不**伪装覆盖。
 *
 *            3) 帧长只测 256 字节这一档。fbytes 超上限的拒绝面按现最大帧长
 *               （LASX 档 2080 字节）多 1 字节来测；1040 字节在 32 位宿主上会写爆
@@ -927,7 +926,7 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 /* 宿主上 magic 被截成 32 位：0x53494746524D4532 & 0xFFFFFFFF。 */
 #define T_SIGFRAME_MAGIC32  (0x524D4532u)
 #define T_FRAME_BYTES       (256u)
-/* U-31：帧 = 头（4 个字，32 位宿主上 16 字节）+ siginfo 128 + ucontext
+/* U-31：帧 = 头（5 个字，32 位宿主上 20 字节）+ siginfo 128 + ucontext
  * + 快照。头的字节数按字宽算，siginfo/ucontext 从它后面开始。
  *
  * ucontext 的字节数与内部偏移跟着**指针宽度**走，与
@@ -959,7 +958,7 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
  * 不能在 64 位布局档里还按宿主 32 位 long 写）。一个 timespec 占 2 个
  * long，一个 itimerspec / timeval 对占 2 个 timespec。 */
 #define T_TS_NAT            (2u * (uint32)T_LXLONG)
-#define T_HDR_BYTES         (4u * (unsigned)sizeof(unsigned long))
+#define T_HDR_BYTES         (5u * (unsigned)sizeof(unsigned long))
 #define T_SI_OFF            (T_HDR_BYTES)
 #define T_UC_OFF            (T_SI_OFF + 128u)
 #if (T_ABI_ILP32 == 1)
@@ -6980,9 +6979,9 @@ static void t_signal(t_ctx *c)
     (void)call(c, T_NR_RT_SIGACTION, 0UL, u_ptr(T_ACT_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, -T_EINVAL, "信号 0 回 -EINVAL");
-    (void)call(c, T_NR_RT_SIGACTION, 32UL, u_ptr(T_ACT_OFF), 0UL,
+    (void)call(c, T_NR_RT_SIGACTION, 65UL, u_ptr(T_ACT_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
-    ck_ret(c, -T_EINVAL, "信号 32 回 -EINVAL");
+    ck_ret(c, -T_EINVAL, "信号 65 回 -EINVAL");
     (void)call(c, T_NR_RT_SIGACTION, 9UL, u_ptr(T_ACT_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, -T_EINVAL, "SIGKILL 不可捕获");
@@ -7051,8 +7050,8 @@ static void t_signal(t_ctx *c)
     (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
                (unsigned long)T_SIGSET_BYTES);
     m = u_get32(T_OLDMSK_OFF);
-    /* 信号 1..31 占 0..30 位（bit31 无信号），SIGKILL=9 → bit8、SIGSTOP=19 → bit18 被强制清掉。 */
-    ck(m == 0x7FFBFEFFu, "屏蔽字不含 SIGKILL/SIGSTOP");
+    /* 信号 1..32 占 0..31 位（bit31 已是实时信号 32），SIGKILL=9 → bit8、SIGSTOP=19 → bit18 被强制清掉。 */
+    ck(m == 0xFFFBFEFFu, "屏蔽字不含 SIGKILL/SIGSTOP");
     (void)call(c, T_NR_RT_SIGPROCMASK, 1UL, u_ptr(T_SET_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "SIG_UNBLOCK");
@@ -7069,8 +7068,8 @@ static void t_signal(t_ctx *c)
     ck_ret(c, -T_ESRCH, "kill 不是自己回 -ESRCH");
     (void)call(c, T_NR_KILL, 7UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "kill(sig 0) 是存在性探测");
-    (void)call(c, T_NR_KILL, 7UL, 32UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "kill 实时信号号回 -EINVAL");
+    (void)call(c, T_NR_KILL, 7UL, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "kill 超出 64 的信号号回 -EINVAL");
     (void)call(c, T_NR_TKILL, 43UL, 10UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "tkill 不是自己回 -ESRCH");
     (void)call(c, T_NR_TGKILL, 1UL, 2UL, 10UL, 0UL);
@@ -12388,13 +12387,17 @@ static void t_t40(t_ctx *c)
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETSIG, 0UL);
     ck_ret(c, 31, "T40 判据2: 负信号号被拒后读数不变");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 32UL);
-    ck_ret(c, -T_EINVAL, "T40 判据2: F_SETSIG(32) -> -EINVAL");
+    ck_ret(c, 0, "T146 T40 判据2: F_SETSIG(32) 实时信号收 0");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETSIG, 0UL);
-    ck_ret(c, 31, "T40 判据2: 32 被拒后读数不变");
+    ck_ret(c, 32, "T146 T40 判据2: F_GETSIG 读回 32");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 64UL);
-    ck_ret(c, -T_EINVAL, "T40 判据2: F_SETSIG(64) -> -EINVAL");
+    ck_ret(c, 0, "T146 T40 判据2: F_SETSIG(64) 收 0");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETSIG, 0UL);
-    ck_ret(c, 31, "T40 判据2: 64 被拒后读数不变");
+    ck_ret(c, 64, "T146 T40 判据2: F_GETSIG 读回 64");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 65UL);
+    ck_ret(c, -T_EINVAL, "T146 T40 判据2: F_SETSIG(65) -> -EINVAL");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETSIG, 0UL);
+    ck_ret(c, 64, "T146 T40 判据2: 65 被拒后读数不变");
 
     /* ---------- 5. 错误路径不丢状态 + PGRP 计数（判据 2/11） ---------- */
     t88_mark(18u);
@@ -21251,8 +21254,8 @@ static void t_t5(t_ctx *c)
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 10UL,
                u_ptr(T_OBJ_OFF), 0UL);
     ck_ret(c, 0, "pidfd_send_signal siginfo si_code=0 → 0（真投递）");
-    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 32UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "pidfd_send_signal sig 32 → -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "pidfd_send_signal sig 65 → -EINVAL");
 
     /* --------------------- E. process_vm 分段与越界 ------------------ */
     fresh(c);
@@ -28830,8 +28833,8 @@ static void t_t27(t_ctx *c)
     /* ================= C8：send_signal 参数面 ========================= */
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T27: pidfd_send_signal(sig=0 探测) -> 0");
-    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 32UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T27: pidfd_send_signal(sig=32) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_send_signal(sig=65) -> -EINVAL");
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 10UL, 0UL, 1UL);
     ck_ret(c, -T_EINVAL, "T27: pidfd_send_signal(flags!=0) -> -EINVAL");
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, 99UL, 0UL, 0UL, 0UL);
@@ -51208,10 +51211,10 @@ static void t77_attach_flow(t_ctx *c)
     ck_ret(c, 0, "T77: 已报过的停点不重报");
 
     /* CONT/DETACH 非法信号 -> -EIO（停点仍在） */
-    (void)t77_call(c, T77_CONT, 2, 0UL, 32UL);
-    ck_ret(c, -T_EIO, "T77: CONT sig=32 -> -EIO");
-    (void)t77_call(c, T77_DETACH, 2, 0UL, 32UL);
-    ck_ret(c, -T_EIO, "T77: DETACH sig=32 -> -EIO");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 65UL);
+    ck_ret(c, -T_EIO, "T77: CONT sig=65 -> -EIO");
+    (void)t77_call(c, T77_DETACH, 2, 0UL, 65UL);
+    ck_ret(c, -T_EIO, "T77: DETACH sig=65 -> -EIO");
 
     /* SYSCALL：下一次入口停，TRACESYSGOOD -> 0x85 */
     (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
@@ -65560,8 +65563,8 @@ static void __attribute__((unused)) t79_kill_peer(t_ctx *c)
     ck_ret(c, 2, "\u8de8\u8fdb\u7a0b kill\uff1aclone \u5f97\u5b50\u4efb\u52a1 2");
     (void)call(c, T_NR_KILL, 2UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "kill(2, 0)\uff1a\u5b58\u5728\u7684\u5b50\u8fdb\u7a0b\u5b58\u5728\u6027\u63a2\u6d4b\u56de 0");
-    (void)call(c, T_NR_KILL, 2UL, 64UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "kill(2, 64)\uff1a\u4fe1\u53f7\u53f7\u8d8a\u754c\u56de -EINVAL");
+    (void)call(c, T_NR_KILL, 2UL, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "kill(2, 65)\uff1a\u4fe1\u53f7\u53f7\u8d8a\u754c\u56de -EINVAL");
     g_elf_fork_calls = 0;
     g_elf_fork_rc    = ARKRTOS_ELF_OK;
     g_elf_fork_child = 2;
@@ -71595,8 +71598,8 @@ static void __attribute__((unused)) t86_fork_pidfd(t_ctx *c)
     t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
     (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "T86: 目标退出后 pidfd_send_signal -> -ESRCH");
-    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 32UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T86: 目标已退出时 sig=32 参数校验仍先回 -EINVAL");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: 目标已退出时 sig=65 参数校验仍先回 -EINVAL");
     (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 9UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "T86: 目标已退出时合法信号仍判目标不存在 -ESRCH");
     (void)t86_close(c, 3, "T86: 父进程关 pidfd");
@@ -71609,8 +71612,8 @@ static void __attribute__((unused)) t86_fork_pidfd(t_ctx *c)
     ck_ret(c, 0x802, "T86: pidfd NONBLOCK 落到 fd（F_GETFL=0x802）");
     (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 0UL, 0UL, 1UL);
     ck_ret(c, -T_EINVAL, "T86: pidfd_send_signal flags!=0 -> -EINVAL");
-    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 32UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T86: pidfd_send_signal sig=32 -> -EINVAL");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: pidfd_send_signal sig=65 -> -EINVAL");
     (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 99UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "T86: pidfd_send_signal 坏 fd -> -EBADF");
     (void)call(c, T86_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
@@ -72743,8 +72746,8 @@ static void t_t89(t_ctx *c)
     ck_ret(c, 7, "T89 A 无进程槽 getsid(0)=7");
 #endif
     /* T89：tkill 走 lx_sig_send 的同进程路径，非法信号号 -EINVAL */
-    (void)call(c, T_NR_TKILL, 7UL, 32UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T89 A tkill(self,32) -EINVAL");
+    (void)call(c, T_NR_TKILL, 7UL, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A tkill(self,65) -EINVAL");
     sec_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
     sec_install(c, 1u);
     ck_ret(c, 0, "T89 A 基线 ALLOW 滤镜");
@@ -72865,8 +72868,8 @@ static void t_t89(t_ctx *c)
         ck_ret(c, 7, "T89 E2 子继承 pgid 7");
         (void)call(c, T_NR_GETSID, 2UL, 0UL, 0UL, 0UL);
         ck_ret(c, 7, "T89 E2 子继承 sid 7");
-        (void)call(c, T_NR_TKILL, 2UL, 32UL, 0UL, 0UL);
-        ck_ret(c, -T_EINVAL, "T89 E2 跨进程 tkill(子,32) -EINVAL");
+        (void)call(c, T_NR_TKILL, 2UL, 65UL, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E2 跨进程 tkill(子,65) -EINVAL");
         (void)call(c, T_NR_SETPGID, 2UL, 0UL, 0UL, 0UL);
         ck_ret(c, 0, "T89 E2 父 setpgid(child,0) -> 0");
         (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
@@ -72916,10 +72919,10 @@ static void t_t89(t_ctx *c)
         ck_ret(c, -T_ESRCH, "T89 E3 kill(-999999,0) -ESRCH");
         (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
         ck_ret(c, 0, "T89 E3 kill(-1,0) 有存活目标（T92 广播）-> 0");
-        (void)call(c, T_NR_KILL, 999UL, 32UL, 0UL, 0UL);
-        ck_ret(c, -T_EINVAL, "T89 E3 kill(999,32) -EINVAL");
-        (void)call(c, T_NR_KILL, 0UL, 32UL, 0UL, 0UL);
-        ck_ret(c, -T_EINVAL, "T89 E3 kill(0,32) -EINVAL");
+        (void)call(c, T_NR_KILL, 999UL, 65UL, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E3 kill(999,65) -EINVAL");
+        (void)call(c, T_NR_KILL, 0UL, 65UL, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E3 kill(0,65) -EINVAL");
         g_exit_calls = 0;
         g_exit_code = -1;
         g_exit_bysig = 0;
@@ -90470,12 +90473,478 @@ static void t_t145(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_PAGING_SHM != 1 */
 
+/* ---------------- T146：实时信号（32..64）+ sigqueue 排队 + 抢占式投递 ---------------- */
+#define T146_SI_CODE        (8u)
+#if (T_ABI_ILP32 == 1)
+#define T146_SI_VALUE       (20u)
+#else
+#define T146_SI_VALUE       (24u)
+#endif
+
+/* 在 T_FSP_OFF 铺一个「只有帧头」的假帧，用 rt_sigreturn 把屏蔽字装成
+ * low/high —— PTR_DONE 不写返回值也不投递信号，于是能把「pending 且
+ * 未屏蔽」这个平时到不了的状态造出来。 */
+static void t146_restore_mask(t_ctx *c, uint32 low, uint32 high)
+{
+    memset(&g_user[T_FSP_OFF], 0, (size_t)(T_FIX_OFF + T_FRAME_BYTES));
+    u_put32(T_FSP_OFF + 0u, T_SIGFRAME_MAGIC32);
+    u_put32(T_FSP_OFF + 4u, 0u);
+    u_put32(T_FSP_OFF + 8u, low);
+    u_put32(T_FSP_OFF + 12u, T_FRAME_BYTES);
+    u_put32(T_FSP_OFF + 16u, high);
+    c->reg[T_UREG_SP] = u_ptr(T_FSP_OFF);
+    c->import_calls = 0;
+    (void)call(c, T_NR_RT_SIGRETURN, 0UL, 0UL, 0UL, 0UL);
+}
+
+static void t146_mask(t_ctx *c, uint32 how, uint32 low, uint32 high,
+                      uint32 old_off, const char *what)
+{
+    u_put32(T_SET_OFF + 0u, low);
+    u_put32(T_SET_OFF + 4u, high);
+    if(old_off != 0u)
+    {
+        u_put32(old_off + 0u, 0xAAAAAAAAu);
+        u_put32(old_off + 4u, 0xAAAAAAAAu);
+    }
+    (void)call(c, T_NR_RT_SIGPROCMASK, (unsigned long)how, u_ptr(T_SET_OFF),
+               (old_off != 0u) ? u_ptr(old_off) : 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, what);
+}
+
+static void t146_siq_put(uint32 sig, int32 code, uint32 lo, uint32 hi)
+{
+    memset(&g_user[T_SIQ_OFF], 0, 32u);
+    u_put32(T_SIQ_OFF + 0u, sig);
+    u_put32(T_SIQ_OFF + 8u, (uint32)code);
+    u_put32(T_SIQ_OFF + T146_SI_VALUE, lo);
+#if (T_ABI_ILP32 == 0)
+    u_put32(T_SIQ_OFF + T146_SI_VALUE + 4u, hi);
+#else
+    (void)hi;
+#endif
+}
+
+static void t_t146(t_ctx *c)
+{
+    uint32 i;
+
+    /* ---------- E1：信号号边界 32..64 与 64 位屏蔽字 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t146_mask(c, 2UL, 0x80000000u, 0x80000000u, T_OLDMSK_OFF,
+              "T146 E1: 屏蔽 32 与 64 成功");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E1: old 低 32 位为 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0u, "T146 E1: old 高 32 位为 0");
+    (void)call(c, T_NR_KILL, 7UL, 65UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T146 E1: kill(65) -> -EINVAL");
+    (void)call(c, T_NR_KILL, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E1: kill(0) 探测 -> 0");
+    (void)call(c, T_NR_KILL, 7UL, 32UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E1: kill(32) 被屏蔽时挂起 -> 0");
+    (void)call(c, T_NR_KILL, 7UL, 64UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E1: kill(64) 被屏蔽时挂起 -> 0");
+    u_put32(T_STK_OUT_OFF + 0u, 0xAAAAAAAAu);
+    u_put32(T_STK_OUT_OFF + 4u, 0xAAAAAAAAu);
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_STK_OUT_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E1: rt_sigpending 成功");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0x80000000u, "T146 E1: pending 低 = bit32");
+    ck_u(u_get32(T_STK_OUT_OFF + 4u), 0x80000000u, "T146 E1: pending 高 = bit64");
+    ck(sig_install_act(c, 64u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E1: 安装 64 号 handler 成功");
+    ck(sig_install_act(c, 32u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E1: 安装 32 号 handler 成功");
+    ck(sig_install_act(c, 0u, T_HANDLER, T_RESTORER, 0UL) == -T_EINVAL,
+       "T146 E1: 信号 0 仍 -EINVAL");
+    ck(sig_install_act(c, 65u, T_HANDLER, T_RESTORER, 0UL) == -T_EINVAL,
+       "T146 E1: 信号 65 仍 -EINVAL");
+    ck(sig_install_act(c, 9u, T_HANDLER, T_RESTORER, 0UL) == -T_EINVAL,
+       "T146 E1: SIGKILL 不可捕获");
+    ck(sig_install_act(c, 19u, T_HANDLER, T_RESTORER, 0UL) == -T_EINVAL,
+       "T146 E1: SIGSTOP 不可捕获");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), 0UL, 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 32, "T146 E1: timedwait 取出 32");
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), 0UL, 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 64, "T146 E1: timedwait 取出 64");
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), 0UL, 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EAGAIN, "T146 E1: 队列空 -> -EAGAIN");
+
+    /* ---------- E2：默认动作 / 忽略 / 安装 64 号 handler 投递 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_KILL, 7UL, 40UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E2: kill(40) 默认动作不写别的返回码");
+    ck(g_exit_calls == 1, "T146 E2: 实时信号 40 默认动作终止任务");
+    ck(g_exit_bysig == 40, "T146 E2: exit_by_signal = 40");
+    ck(g_exit_code == 168, "T146 E2: 退出码 128+40 = 168");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 40u, 1UL, 0UL, 0UL) == 0,
+       "T146 E2: 安装 40 为 SIG_IGN");
+    (void)call(c, T_NR_KILL, 7UL, 40UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E2: SIG_IGN 的 40 投递返回 0");
+    u_put32(T_STK_OUT_OFF + 0u, 0xAAAAAAAAu);
+    u_put32(T_STK_OUT_OFF + 4u, 0xAAAAAAAAu);
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_STK_OUT_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E2: rt_sigpending 成功");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0u, "T146 E2: SIG_IGN 后 pending 低为 0");
+    ck_u(u_get32(T_STK_OUT_OFF + 4u), 0u, "T146 E2: SIG_IGN 后 pending 高为 0");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 40u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E2: 安装 40 号 handler");
+    ck(sig_install_act(c, 64u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E2: 安装 64 号 handler");
+    (void)call(c, T_NR_KILL, 7UL, 64UL, 0UL, 0UL);
+    ck_ret(c, 64, "T146 E2: 投递 64 号 handler 时返回值改为 64");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T146 E2: era 指向 handler");
+    ck_u(c->reg[T_UREG_SP], u_ptr(T_FSP_OFF), "T146 E2: sp 指向帧");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "T146 E2: ra 指向帧尾蹦床/restorer");
+    ck_u(u_get32(T_FSP_OFF + 0u), T_SIGFRAME_MAGIC32, "T146 E2: 帧头 magic");
+    ck_u(u_get32(T_FSP_OFF + 4u), 64u, "T146 E2: 帧头 sig = 64");
+    ck_u(u_get32(T_FSP_OFF + 8u), 0u, "T146 E2: 帧头 saved_blocked 低 = 0");
+    ck_u(u_get32(T_FSP_OFF + 12u), T_FRAME_BYTES, "T146 E2: 帧头 fbytes");
+    ck_u(u_get32(T_FSP_OFF + 16u), 0u, "T146 E2: 帧头 saved_blocked 高 = 0");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 64u,
+         "T146 E2: siginfo.si_signo = 64");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), 7u,
+         "T146 E2: siginfo.si_pid = 7");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK), 0u,
+         "T146 E2: uc_sigmask 低 = 0");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK + 4u), 0x80000000u,
+         "T146 E2: uc_sigmask 高 = bit64");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E2: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E2: blocked 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000000u, "T146 E2: blocked 高 = bit64");
+    (void)call(c, T_NR_KILL, 7UL, 64UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E2: handler 期间 64 被屏蔽，再 kill 只挂起");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_STK_OUT_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E2: rt_sigpending 成功");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0u, "T146 E2: pending 低 = 0");
+    ck_u(u_get32(T_STK_OUT_OFF + 4u), 0x80000000u, "T146 E2: pending 高 = bit64");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), 0UL, 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 64, "T146 E2: timedwait 取走被屏蔽的 64");
+
+    /* ---------- E3：64 位屏蔽字与高位 sa_mask ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t146_mask(c, 2UL, 0x80000000u, 0x80000000u, T_OLDMSK_OFF,
+              "T146 E3: SETMASK 32+64");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E3: 首次 old 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0u, "T146 E3: 首次 old 高 = 0");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0x80000000u, "T146 E3: blocked 低 = bit32");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000000u, "T146 E3: blocked 高 = bit64");
+    t146_mask(c, 1UL, 0x80000000u, 0u, T_OLDMSK_OFF, "T146 E3: UNBLOCK 32");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0x80000000u, "T146 E3: UNBLOCK old 低 = bit32");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000000u, "T146 E3: UNBLOCK old 高 = bit64");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E3: 32 已解屏蔽");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000000u, "T146 E3: 64 仍屏蔽");
+    t146_mask(c, 0UL, 0u, 0x80u, T_OLDMSK_OFF, "T146 E3: BLOCK 40（高位）");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E3: BLOCK old 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000000u, "T146 E3: BLOCK old 高 = bit64");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E3: blocked 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000080u, "T146 E3: blocked 高 = 64|40");
+    t146_mask(c, 2UL, 0u, 0u, T_OLDMSK_OFF, "T146 E3: SETMASK 清空");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E3: 清空 old 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80000080u, "T146 E3: 清空 old 高 = 64|40");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E3: blocked 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0u, "T146 E3: blocked 高 = 0");
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    u_put32(T_ACT_OFF + 0u, (uint32)T_HANDLER);
+    u_put32(T_ACT_OFF + 4u, 0u);
+    u_put32(T_ACT_OFF + 8u, 0x80u);       /* sa_mask 高 4 字节：信号 40 */
+    u_put32(T_ACT_OFF + 12u, 0u);
+    u_put32(T_ACT_OFF + 16u, (uint32)T_RESTORER);
+    (void)call(c, T_NR_RT_SIGACTION, 10UL, u_ptr(T_ACT_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: ARM 安装 10 号 handler（高位 sa_mask=40）");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 10, "T146 E3: 投递 10 号 handler");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK), 0x200u,
+         "T146 E3: uc_sigmask 低 = bit10");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK + 4u), 0x80u,
+         "T146 E3: uc_sigmask 高 = bit40（来自 sa_mask）");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0x200u, "T146 E3: blocked 低 = bit10");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80u, "T146 E3: blocked 高 = bit40");
+#else
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_flags(c, 10u, T_HANDLER, T_RESTORER, 0xFFFFFFFFUL, 0UL) == 0,
+       "T146 E3: 安装 10 号 handler（sa_mask 低 32 位全 1）");
+    (void)call(c, T_NR_RT_SIGACTION, 10UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E3: 读回旧 sigaction");
+    ck_u(u_get32(T_OLD_OFF + T_ACTW_M * (uint32)sizeof(unsigned long)),
+         0xFFFFFFFFu, "T146 E3: 旧 sigaction 的 mask 原样读回");
+    ck(T_ACT_BYTES == 3u * (unsigned)sizeof(unsigned long),
+       "T146 E3: 非 ARM 的 sigaction 是三个机器字");
+#endif
+
+    /* ---------- E4：sigqueue 实时信号 + si_value ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 40u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E4: 安装 40 号 handler");
+    t146_siq_put(40u, -1, 0x89ABCDEFu, 0x12345678u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 40UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, 40, "T146 E4: rt_sigqueueinfo(40) 投递成功");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 40u,
+         "T146 E4: 帧 siginfo.si_signo = 40");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T146_SI_CODE), 0xFFFFFFFFu,
+         "T146 E4: 帧 siginfo.si_code = SI_QUEUE(-1)");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), 7u,
+         "T146 E4: 帧 siginfo.si_pid = 7");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T146_SI_VALUE), 0x89ABCDEFu,
+         "T146 E4: 帧 si_value 低 32 位");
+#if (T_ABI_ILP32 == 0)
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T146_SI_VALUE + 4u), 0x12345678u,
+         "T146 E4: 帧 si_value 高 32 位");
+#endif
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 40u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E4: 重装 40 号 handler");
+    t146_siq_put(40u, -1, 0x89ABCDEFu, 0u);
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, 7UL, 7UL, 40UL, u_ptr(T_SIQ_OFF));
+    ck_ret(c, 40, "T146 E4: rt_tgsigqueueinfo(7,7,40) 投递成功");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T146_SI_VALUE), 0x89ABCDEFu,
+         "T146 E4: tgsigqueueinfo 的 si_value 低 32 位");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 64u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E4: 安装 64 号 handler");
+    t146_siq_put(64u, -1, 0x5A5A5A5Au, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 64UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, 64, "T146 E4: sigqueueinfo(64) 投递成功");
+    ck_u(u_get32(T_FSP_OFF + 4u), 64u, "T146 E4: 帧头 sig = 64");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T146_SI_VALUE), 0x5A5A5A5Au,
+         "T146 E4: 64 号的 si_value 低 32 位");
+    t146_siq_put(65u, -1, 0u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 65UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T146 E4: sigqueueinfo(65) -> -EINVAL");
+
+    /* ---------- E5：实时队列 FIFO / 上限 16 / 跨号 / 64 位 these ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t146_mask(c, 2UL, 0u, 0x380u, T_OLDMSK_OFF, "T146 E5: 屏蔽 40/41/42");
+    for(i = 1u; i <= 16u; i++)
+    {
+        t146_siq_put(40u, -1, i, 0u);
+        (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 40UL, u_ptr(T_SIQ_OFF), 0UL);
+        ck_ret(c, 0, "T146 E5: 队列前 16 条入队成功");
+    }
+    t146_siq_put(40u, -1, 17u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 40UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EAGAIN, "T146 E5: 第 17 条 -> -EAGAIN");
+    t146_siq_put(41u, -1, 0x41u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 41UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EAGAIN, "T146 E5: 队列满时换信号号仍 -EAGAIN");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 40, "T146 E5: 取第一条 40");
+    ck_u(u_get32(T_SIQ_OFF + 0u), 40u, "T146 E5: 回填 si_signo = 40");
+    ck_u(u_get32(T_SIQ_OFF + T146_SI_CODE), 0xFFFFFFFFu,
+         "T146 E5: 回填 si_code = -1");
+    ck_u(u_get32(T_SIQ_OFF + T_SI_PID), 7u, "T146 E5: 回填 si_pid = 7");
+    ck_u(u_get32(T_SIQ_OFF + T146_SI_VALUE), 1u,
+         "T146 E5: FIFO 第一条 si_value = 1");
+    t146_siq_put(41u, -1, 0x55u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 41UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, 0, "T146 E5: 腾出一格后 41 入队成功");
+    t146_siq_put(42u, -1, 0x66u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 42UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EAGAIN, "T146 E5: 满队列 42 被拒");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0x80u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 41, "T146 E5: these 挡掉 40 后取到 41");
+    ck_u(u_get32(T_SIQ_OFF + 0u), 41u, "T146 E5: 回填 si_signo = 41");
+    ck_u(u_get32(T_SIQ_OFF + T146_SI_VALUE), 0x55u,
+         "T146 E5: 41 的 si_value = 0x55");
+    t146_siq_put(42u, -1, 0x66u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 42UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, 0, "T146 E5: 41 取走后 42 入队成功");
+    t146_siq_put(43u, -1, 0x77u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 7UL, 43UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EAGAIN, "T146 E5: 满队列 43 被拒");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    for(i = 2u; i <= 16u; i++)
+    {
+        (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF),
+                   u_ptr(T_SIQ_OFF), 0UL, (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 40, "T146 E5: 按 FIFO 继续取 40");
+        ck_u(u_get32(T_SIQ_OFF + T146_SI_VALUE), (unsigned long)i,
+             "T146 E5: 40 的 si_value 依次递增");
+    }
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 42, "T146 E5: 40 取完后取到 42");
+    ck_u(u_get32(T_SIQ_OFF + T146_SI_VALUE), 0x66u,
+         "T146 E5: 42 的 si_value = 0x66");
+    t_ts_put(T_TS_OFF, 0LL, 0LL);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), 0UL,
+               u_ptr(T_TS_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EAGAIN, "T146 E5: 队列空 + 零超时 -> -EAGAIN");
+
+    /* ---------- E6：抢占式投递（sig_preempt） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 40u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T146 E6: 安装 40 号 handler");
+    t146_mask(c, 2UL, 0u, 0x80u, T_OLDMSK_OFF, "T146 E6: 屏蔽 40");
+    (void)call(c, T_NR_KILL, 7UL, 40UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E6: kill(40) 挂起");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_STK_OUT_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E6: rt_sigpending 成功");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0u, "T146 E6: pending 低 = 0");
+    ck_u(u_get32(T_STK_OUT_OFF + 4u), 0x80u, "T146 E6: pending 高 = bit40");
+    c->reg[T_UREG_ERA] = 0UL;
+    ck(arkrtos_linux_abi_sig_preempt(c) == 0u, "T146 E6: 全屏蔽时 sig_preempt 返回 0");
+    ck_u(c->reg[T_UREG_ERA], 0UL, "T146 E6: 全屏蔽时不投递（era 不变）");
+    t146_restore_mask(c, 0u, 0u);
+    ck_u((unsigned long)c->import_calls, 1UL, "T146 E6: 假帧装回屏蔽字");
+    ck(c->ret_written == 0, "T146 E6: rt_sigreturn 不写返回值");
+    ck(arkrtos_linux_abi_sig_preempt(0) == 0u, "T146 E6: 空帧指针返回 0");
+    ck_u(c->reg[T_UREG_ERA], 0UL, "T146 E6: 空帧指针不投递（era 不变）");
+    arkrtos_current_task_id = 8;
+    ck(arkrtos_linux_abi_sig_preempt(c) == 0u, "T146 E6: 非当前任务的抢占请求返回 0");
+    ck_u(c->reg[T_UREG_ERA], 0UL, "T146 E6: 非当前任务不投递（era 不变）");
+    arkrtos_current_task_id = 7;
+    c->reserve_calls = 0;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    ck(arkrtos_linux_abi_sig_preempt(c) == 0u, "T146 E6: sig_preempt 投递成功返回 0");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T146 E6: era 指向 handler");
+    ck_u(c->reg[T_UREG_SP], u_ptr(T_FSP_OFF), "T146 E6: sp 指向帧");
+    ck_u(c->reg[T_UREG_RA], T_RA_EXPECT, "T146 E6: ra 指向帧尾蹦床/restorer");
+    ck(c->reserve_calls == 1, "T146 E6: 只 reserve 一次帧");
+    ck_u((unsigned long)c->reserve_bytes, (unsigned long)T_FRAME_TOTAL,
+         "T146 E6: 帧长 = T_FRAME_TOTAL");
+    ck_ret(c, 40, "T146 E6: 返回值改为信号号 40");
+    ck_u(u_get32(T_FSP_OFF + 0u), T_SIGFRAME_MAGIC32, "T146 E6: 帧头 magic");
+    ck_u(u_get32(T_FSP_OFF + 4u), 40u, "T146 E6: 帧头 sig = 40");
+    ck_u(u_get32(T_FSP_OFF + 8u), 0u, "T146 E6: 帧头 saved_blocked 低 = 0");
+    ck_u(u_get32(T_FSP_OFF + 12u), T_FRAME_BYTES, "T146 E6: 帧头 fbytes");
+    ck_u(u_get32(T_FSP_OFF + 16u), 0u, "T146 E6: 帧头 saved_blocked 高 = 0");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 40u,
+         "T146 E6: siginfo.si_signo = 40");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), 7u,
+         "T146 E6: siginfo.si_pid = 7");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK), 0u,
+         "T146 E6: uc_sigmask 低 = 0");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK + 4u), 0x80u,
+         "T146 E6: uc_sigmask 高 = bit40");
+    ck(arkrtos_linux_abi_sig_preempt(c) == 0u, "T146 E6: 再调 sig_preempt 无信号可投");
+    ck(c->reserve_calls == 1, "T146 E6: 无信号时不 reserve");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T146 E6: era 保持 handler");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T146 E6: 读回屏蔽字");
+    ck_u(u_get32(T_OLDMSK_OFF + 0u), 0u, "T146 E6: blocked 低 = 0");
+    ck_u(u_get32(T_OLDMSK_OFF + 4u), 0x80u, "T146 E6: blocked 高 = bit40");
+    c->reg[T_UREG_SP] = u_ptr(T_FSP_OFF);
+    c->import_calls = 0;
+    (void)call(c, T_NR_RT_SIGRETURN, 0UL, 0UL, 0UL, 0UL);
+    ck_u((unsigned long)c->import_calls, 1UL, "T146 E6: 用真帧恢复屏蔽字");
+    ck(c->ret_written == 0, "T146 E6: rt_sigreturn 不写返回值");
+    c->reserve_calls = 0;
+    ck(arkrtos_linux_abi_sig_preempt(c) == 0u, "T146 E6: pending 已消费后不再投递");
+    ck(c->reserve_calls == 0, "T146 E6: pending 已消费时不 reserve");
+
+    /* ---------- E7：抢占投递遇 SIGSTOP 默认停止（不 job_stop） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t146_restore_mask(c, 0x40000u, 0u);
+    ck_u((unsigned long)c->import_calls, 1UL,
+         "T146 E7: 假帧 rt_sigreturn 装回 SIGSTOP 屏蔽位");
+    (void)call(c, T_NR_KILL, 7UL, 19UL, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E7: 被屏蔽的 SIGSTOP 挂起");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_STK_OUT_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E7: rt_sigpending 成功");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0x40000u, "T146 E7: pending 低 = bit19");
+    ck_u(u_get32(T_STK_OUT_OFF + 4u), 0u, "T146 E7: pending 高 = 0");
+    t146_restore_mask(c, 0u, 0u);
+    ck_u((unsigned long)c->import_calls, 1UL, "T146 E7: 解除屏蔽");
+    c->reg[T_UREG_ERA] = 0UL;
+    c->reserve_calls = 0;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    ck(arkrtos_linux_abi_sig_preempt(c) == 0u,
+       "T146 E7: sig_preempt 遇 SIGSTOP 默认停止返回 0");
+    ck_u(c->reg[T_UREG_ERA], 0UL, "T146 E7: 不铺帧（era 未改）");
+    ck(c->reserve_calls == 0, "T146 E7: 不 reserve 帧");
+    ck(c->ret_written == 0, "T146 E7: 不写返回值");
+    t146_restore_mask(c, 0x40000u, 0u);
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_STK_OUT_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "T146 E7: rt_sigpending 成功");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0u, "T146 E7: SIGSTOP 已被消费（低）");
+    ck_u(u_get32(T_STK_OUT_OFF + 4u), 0u, "T146 E7: SIGSTOP 已被消费（高）");
+    t146_restore_mask(c, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+}
+
+
 int main(void)
 {
     t_ctx c;
 
-    /* 帧头位置：32 位宿主上头只有 16 字节，payload 从偏移 16 起。这条断言
-     * 把「本文件的读数为什么这么写」钉在运行期，而不是只写在注释里。 */
+    /* 帧头位置：帧头 5 个字，32 位宿主上 20 字节，payload 从偏移 20 起。
+     * 这条断言把「本文件的读数为什么这么写」钉在运行期，而不是只写在注释里。 */
     ctx_init(&c);
     ck(sizeof(unsigned long) == 4u, "宿主字宽 4 字节");
 
@@ -90681,6 +91150,7 @@ int main(void)
 #if (ARKRTOS_USE_PAGING_SHM != 1)
     t_t145(&c);
 #endif
+    t_t146(&c);
 
     if(g_fails != 0)
     {

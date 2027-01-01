@@ -1134,6 +1134,10 @@ sym_activate:
     if(arkrtos_port_svc_caller_plv((void *)(unsigned long)frame) == 3u)
     {
         (void)arkrtos_linux_abi_rseq_preempt((void *)(unsigned long)frame);
+
+        /* 抢占式信号投递（与主核 la_trap_c 出口那一处同形）：次核上被打断的
+         * 也是用户态时，在这个即将交出去的 trap 帧上铺信号帧。 */
+        (void)arkrtos_linux_abi_sig_preempt((void *)(unsigned long)frame);
     }
 #endif
 
