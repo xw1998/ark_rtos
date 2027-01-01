@@ -262,12 +262,7 @@ Keil 的 `Options → C/C++ → Define` 里写死的 `ARKRTOS_USE_LWIP=1` 等，
 GCC 工程要保住 `make USE_ARKVIM=0` 这种「每次调用一个值」的用法，又不能让
 `-D` 压过 Kconfig，做法是**每次构建生成一份头，并用 `-I` 放在最前面**：
 
-```
-make
-  ├─ 生成 build/kconfig/<board>_defconfig  = config/<board>_defconfig + 本次旋钮
-  ├─ 生成 build/kconfig/arkrtos_autoconf.h （genconfig.py，--kconfig $(ROOT)/Kconfig）
-  └─ INCS 首位 -Ibuild/kconfig  ⇒  #include <arkrtos_autoconf.h> 命中它
-```
+![Kconfig 头文件生成流程](img/kconfig-make-flow-zh.png)
 
 三个配套细节，缺一个就会「看起来接上了、其实没生效」：
 

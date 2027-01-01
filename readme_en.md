@@ -36,37 +36,51 @@ read them as one - **what already runs** is a statically linked native ELF execu
 through the page-table + PLV3 window, RV32 through PMP + U mode; the loader maps `PT_LOAD` segments
 and lays out `sp -> argc/argv` per the Linux entry convention, and `exec` has been run repeatedly on
 QEMU ([docs/MMU进程模型与ELF装载.md](docs/MMU进程模型与ELF装载.md)). **What already speaks Linux
-numbers** is the syscall ABI (`ARKRTOS_USE_LINUX_ABI`, default off): the table follows asm-generic numbering and the gate checks 42 core
-numbers one-for-one against the Linux UAPI, covering `openat`/`close`/`read`/`write`/
+numbers** is the syscall ABI (`ARKRTOS_USE_LINUX_ABI`, default off): the table follows asm-generic
+numbering and the `tools/linux_abi_coverage.py` scoreboard reads 327/327 = 100.00% (every number
+has an explicit answer: a real implementation, or an honest errno answer in one of four classes),
+`lx_dispatch()` carries 158 distinct numbers, the document writes out 72 of them number by number
+(53 with measured QEMU serial-fixture readouts, 19 table-and-host-assert only; another five
+batches, 46 numbers, are table-and-host-assert only), and the gate checks 42 numbers one-for-one
+against the Linux UAPI, covering `openat`/`close`/`read`/`write`/
 `pread64`/`pipe2`/`dup`/`dup3`/`fcntl`/`getpid`/`getuid`/`geteuid`/`getcpu`/`uname`/`set_tid_address`/`clock_gettime`/`brk`/
 `mmap`/`munmap`/`mprotect`/`execve`/`exit`/`exit_group`/`kill`/`tkill`/`tgkill`/`rt_sigaction`/
-`rt_sigprocmask`/`rt_sigreturn`/the 12 scheduling numbers/`rseq`); five fixtures run end to end on
-QEMU LA64: hello 14 checks and `exit code 7`, non-blocking plus blocking pipes 30 checks and
-`exit code 55`, signals 31 checks and `exit code 138`, `dup`/`dup3`/`fcntl` 56 checks and
-`exit code 56`, `rseq` 16 checks and `exit code 57`
+`rt_sigprocmask`/`rt_sigreturn`/the 12 scheduling numbers/`rseq`. Five fixtures run end to end on
+QEMU LA64, nine readout blocks in all: hello 17 checks and `exit code 7`, non-blocking plus blocking
+pipes 30 checks and `exit code 55`, signals 36 checks and `exit code 138`, `dup`/`dup3`/`fcntl`
+56 checks and `exit code 58` (the same fixture also emits socketpair 38 checks, seccomp 16, bpf 20
+and memfd_secret 19), `rseq` 16 checks and `exit code 57`
 ([docs/Linux可执行文件兼容-系统调用ABI.md](docs/Linux可执行文件兼容-系统调用ABI.md)). **What
-already runs dynamic executables, but only in the "interpreter supplied by this repo" tier**
-(`ARKRTOS_USE_DYNLOAD`, default off, depends on `ARKRTOS_USE_ELF`; the board must set
-`ARKRTOS_ELF_INTERP_BASE/SIZE`): the kernel loads the `PT_INTERP` interpreter per the Linux
-convention, lays out `auxv` and swaps the entry point to it; the interpreter is this repo's own
-`ldso.c`, which `mmap`s the libraries, builds thread blocks from each object's `PT_TLS`, applies
-RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` relocations and jumps back to the main
-program. On QEMU LA64 that produced two `[dyn] PASS … TLS all applied` runs and two `exit code 105`;
-a bad fixture (JUMP_SLOT naming a symbol that does not exist) yields
-`[ldso] FAIL: unresolved PLT symbol` and `exit code 127`
-([docs/动态链接与PT_INTERP.md](docs/动态链接与PT_INTERP.md)). `fork`/`clone` now has ten tiers
+already runs dynamic executables** (`ARKRTOS_USE_DYNLOAD`, default off, depends on `ARKRTOS_USE_ELF`;
+the board must set `ARKRTOS_ELF_INTERP_BASE/SIZE`): the kernel loads the `PT_INTERP` interpreter
+per the Linux convention, lays out `auxv` and swaps the entry point to it. The interpreter comes
+in two tiers: this repo's own `ldso.c`, which `mmap`s the libraries, builds thread blocks from each
+object's `PT_TLS`, applies RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` relocations
+and jumps back to the main program - on QEMU LA64 that produced two `[dyn] PASS … TLS all applied`
+runs and two `exit code 105`, and a bad fixture (JUMP_SLOT naming a symbol that does not exist)
+yields `[ldso] FAIL: unresolved PLT symbol` and `exit code 127`
+([docs/动态链接与PT_INTERP.md](docs/动态链接与PT_INTERP.md)); and since 2026-12-06 `PT_INTERP` also
+accepts a real distribution `ld.so`, running stock glibc dynamic binaries (file mappings come from
+`ARKRTOS_USE_PAGING_FILEMAP`): seven batches T119-T135 ran Debian loong64 originals, 70
+applications in the seventh batch; the evidence is QEMU-only and the boundaries are logged item by
+item in [docs/已知限制.md](docs/已知限制.md). `fork`/`clone` now has ten tiers
 (`ARKRTOS_USE_LINUX_FORK`, default off): copy-on-write, `MAP_SHARED` anonymous pages, futex
 (including PI and robust), file-mapping write-back, page-level `mprotect`, `select`, sockets,
 `CLONE_THREAD` threads and a process quota are stacked tier by tier; the last tier prints 322
 `[fork]` checks, and LOCK 32 plus `[sched]` 63, `[sio]` 38 and `[rseq]` 16 (20 with threads) run in
 every tier. Cross-task signals and a per-process fd table landed with the fork tiers, and
-`MAP_FIXED` (real `mmap` semantics) exists in the demand-paging tier. **What still does not run**
-is a binary taken from a Linux distribution: glibc's `ld-linux-loongarch-lp64d.so.1` is not in this
-repo, and it needs a broad slice of futex/rseq/file-mapping syscalls; FIFO and Unix domain sockets,
-`shmget`/`shm_open` and PID namespaces are unsupported, `mmap` is only a one-shot snapshot plus
-whole-file write-back (no concurrent writes to shared file pages), and an SMP `exit_group` kill is
-unverified - those are *unsupported*, not merely untested. That gap is tracked as an acceptance item
-in [docs/欠账盘点.md](docs/欠账盘点.md); this README never claims "Linux programs are supported".
+`MAP_FIXED` (real `mmap` semantics) exists in the demand-paging tier. **What is not supported**:
+FIFO; Unix domain sockets only have a restricted real implementation (named bind / abstract names /
+`listen` / `accept4` / `connect` / DGRAM routing by name / `unlinkat` unlink); no `shm_open`
+(shared mappings are all anonymous); the `shmget` SysV shared-memory family is implemented only in
+the `ARKRTOS_USE_PAGING_SHM` profile (default off); no PID namespaces; `mmap` file mappings are
+still a one-shot snapshot plus whole-file write-back (no concurrent writes to shared file pages),
+and `MAP_SHARED` + `MAP_FIXED` answers `-ENOSYS`; `symlinkat`/`linkat`/`mknodat` and real-time
+`sigqueue` queueing are explicitly not done - those are *unsupported*, not merely untested. An SMP
+`exit_group` kill has a protocol implementation (`ARKRTOS_USE_LINUX_SMP_KILL`, default off) but no
+serial readout yet for a victim running on the secondary core. That gap is tracked as an acceptance
+item in [docs/欠账盘点.md](docs/欠账盘点.md); this README never claims "Linux programs are
+supported".
 
 **It makes exactly one promise: an MCU can install, upgrade and uninstall applications and drivers
 the way a phone does.**
@@ -374,30 +388,7 @@ ARKRTOS/
 
 ## System architecture
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                  User layer (Unprivileged)                            │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │
-│  │  App Task1   │  │  App Task2   │  │  App TaskN   │               │
-│  │  (arkrtos.h)   │  │  (arkrtos.h)   │  │  (arkrtos.h)   │               │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘               │
-│         │  SVC 0x10~0x1E  │                 │                        │
-├─────────┼─────────────────┼─────────────────┼────────────────────────┤
-│         └─────────────────┼─────────────────┘                        │
-│           Kernel kernelsrc/ (zero chip dependencies)                  │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │
-│  │  Scheduler   │  │   Events     │  │   Devices    │               │
-│  └──────────────┘  └──────────────┘  └──────────────┘               │
-│  ┌──────────────┐  ┌──────────────┐                                  │
-│  │  FIFO        │  │  Config load │                                  │
-│  └──────────────┘  └──────────────┘                                  │
-├──────────────────────────────────────────────────────────────────────┤
-│        arkrtos_port.h (hardware abstraction, declarations only)         │
-├──────────────────────────────────────────────────────────────────────┤
-│        board/<chip>/ (board port layer)                                │
-│   arkrtos_board.c / arkrtos_mpu.c / drivers / interrupt entry points      │
-└──────────────────────────────────────────────────────────────────────┘
-```
+![System architecture](docs/img/readme-architecture-en.png)
 
 ## Application API
 
@@ -570,20 +561,7 @@ as a task and schedules it; the driver runs unprivileged and registers its devic
 through SVC `0x14`. Once registered, **any app - built-in or standalone - can open it by device name**
 without knowing the implementation or the address.
 
-```
-┌─────────────────────┐   ┌─────────────────────┐   ┌─────────────────────┐
-│   Kernel firmware   │   │  Standalone driver  │   │  Standalone app     │
-│   (ROM partition 0) │   │   BLED (part. 1)    │   │   (ROM partition 2) │
-│                     │   │                     │   │                     │
-│ Scheduler/devices   │   │  DrvMain()          │   │  main()             │
-│         ▲           │   │   ├ register "BLED" │   │   ├ open("BLED")    │
-│         │ SVC 0x14  │?──┼───┘ (arkrtos_drv_     │   │   └ write(...)      │
-│         │ register  │   │      register)      │   │         │           │
-│         │           │   │                     │   │         │ SVC 0x10  │
-│         └───────────┼───┼─────────────────────┼───┼─────────┘ device IO │
-│      the kernel dispatches by function pointer; no firmware knows any address │
-└─────────────────────┘   └─────────────────────┘   └─────────────────────┘
-```
+![Three independent firmware images](docs/img/readme-three-firmware-en.png)
 
 A driver developer includes `arkrtos_driver_sdk.h`, implements the `arkrtos_dev_drv_t` interface and
 registers it in `DrvMain()`:
@@ -846,16 +824,7 @@ Integration points (details in part three of the [SDK user manual](kernelsrc/sdk
 
 ## Boot sequence
 
-```
-main()
-  ├── arkrtos_port_board_init()      // early hardware init (board)
-  ├── arkrtos_cfg_load()             // load the task configuration table
-  ├── arkrtos_port_irq_init()        // interrupt priorities (board)
-  ├── arkrtos_kernel_init()          // kernel modules (events / devices / MPU / ...)
-  ├── arkrtos_port_start_timer()     // start SysTick (board)
-  └── arkrtos_start_idle()           // switch to PSP, enter privileged mode
-        └── WFI loop               // wait for the first task to become ready
-```
+![Boot sequence](docs/img/readme-boot-flow-en.png)
 
 ## Naming conventions
 

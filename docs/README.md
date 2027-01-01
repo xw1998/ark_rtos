@@ -25,7 +25,7 @@
 | 用英文读同一份内存保护说明 | [内存保护与App越权验证.en.md](内存保护与App越权验证.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 带 MMU 的平台上想**像 Linux 那样直接执行可执行文件**（`exec /mnt/ram/hello a b` 或直接敲路径） | [MMU进程模型与ELF装载.md](MMU进程模型与ELF装载.md)（ELF64/ELF32 两遍法装载、`sp→argc` 入口约定、与 PLV3 探针抢同一页的取舍、**M1 只到「文件即程序」不是「进程」**、软定时器栈装不下陷阱帧的完整根因、RV32 无 MMU 档的 PMP 窗口装载（§9）、M2 欠账表） |
 | 用英文读同一份 MMU/ELF 装载说明 | [MMU进程模型与ELF装载.en.md](MMU进程模型与ELF装载.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
-| 想在 MMU 档上**跑 Linux 的静态可执行文件**（只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI.md](Linux可执行文件兼容-系统调用ABI.md)（asm-generic 号表逐条等于 Linux、61 个号在表里且 60 个有 QEMU 实跑读数，两个 ABI 的分界判据，fork/信号/写时复制/共享页/futex 十一档/文件映射写回/`select`/socket/线程/fd 旗标（`fcntl`）/记录锁（`fcntl` 5/6/7，U-27）/调度策略（`sched_*` 十二个号与内核 deadline 类，U-28）/异步 I/O 与 `SIGIO`（`F_SETOWN`/`F_GETOWN`/`O_ASYNC`，U-29）/socket 的 `dup`（U-30）/`siginfo` 与 `SA_SIGINFO` 三参派发（U-31）/非组长线程 `execve` 明确 `-EINVAL`（U-32）/可重启序列（`rseq`）与 `getcpu` 各有一档开关（含 U-33 的 tick 抢占中止点夹具，线程档 20 条），管道默认阻塞（U-26，另有 `O_NONBLOCK` 档），**明确不支持**（`sigqueue` 的实时排队；`siginfo` 与 `SA_SIGINFO` 已有，U-31）、fd 表与窗口堆的降级实现、QEMU 读数与门禁 14 项 + fork 门禁 71 项） |
+| 想在 MMU 档上**跑 Linux 可执行文件**（静态或动态，只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI.md](Linux可执行文件兼容-系统调用ABI.md)（asm-generic 号表 327/327 = 100.00%、`lx_dispatch()` 158 个不同的号、文档按号逐个写 72 个（53 个有 QEMU 串口夹具读数、19 个只有号表与宿主断言），两个 ABI 的分界判据，fork/信号/写时复制/共享页/futex 十一档/文件映射写回/`select`/socket/线程/fd 旗标（`fcntl`）/记录锁（`fcntl` 5/6/7，U-27）/调度策略（`sched_*` 十二个号与内核 deadline 类，U-28）/异步 I/O 与 `SIGIO`（`F_SETOWN`/`F_GETOWN`/`O_ASYNC`，U-29）/socket 的 `dup`（U-30）/`siginfo` 与 `SA_SIGINFO` 三参派发（U-31）/非组长线程 `execve` 明确 `-EINVAL`（U-32）/可重启序列（`rseq`）与 `getcpu` 各有一档开关（含 U-33 的 tick 抢占中止点夹具，线程档 20 条），管道默认阻塞（U-26，另有 `O_NONBLOCK` 档），**明确不支持**（`sigqueue` 的实时排队；`siginfo` 与 `SA_SIGINFO` 已有，U-31）、fd 表与窗口堆的降级实现、QEMU 读数（五份夹具九块 248 条）与门禁 14 项 + fork 门禁 71 项） |
 | 用英文读同一份 Linux 系统调用 ABI 说明 | [Linux可执行文件兼容-系统调用ABI.en.md](Linux可执行文件兼容-系统调用ABI.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想**把 Linux 写法的驱动源码**原样搬进 Ark 跑（`platform_driver`+`probe`+`gpio_chip`+`readl`+`of_*`） | [Linux驱动源码级移植-shim.md](Linux驱动源码级移植-shim.md)（**源码级**、不收 `.ko`；14 个自研薄头 + 静态 arena + devres + 静态 C 表设备树 + platform 总线 + gpiolib-lite + `request_irq` 接到内核中断核心；首个驱动 i.MX6UL `gpio-mxc` 5 路 160 线；i.MX6UL 无 DR_SET 的实证纠错、QEMU 不回灌 PSR 的实测边界、`heap_used=440 peak=480 devres=10` 账本；开关 `ARKRTOS_USE_LINUX_DRV` 默认 0（关档零符号）；门禁 `ldrv` 227 条宿主断言 + QEMU 逐行对账 + 自检） |
 | Read the Linux-driver-source-port page in English | [Linux驱动源码级移植-shim.en.md](Linux驱动源码级移植-shim.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
@@ -35,7 +35,7 @@
 | Read the stock-binary gap page in English | [真实Linux二进制-需求清单与差距.en.md](真实Linux二进制-需求清单与差距.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想把**真发行版 / musl 的动态二进制**跑起来（`PT_INTERP` → glibc 的 `ld.so`） | [真实Linux动态链接-范围与分期.md](真实Linux动态链接-范围与分期.md)（2026-12-06 打开 11-29 的边界；路线是内核装**真** `ld.so`、不是自研 ld.so 去配 glibc；真样本 `ld.so.1` 153 248 B、1×IRELATIVE + 8×JUMP_SLOT 的事实；P1 装进去 / P2 按实测直方图补 syscall 面 / P3 真 glibc 动态 hello 跑完 / P4 musl 待外部工具链，每期判据与假绿防护） |
 | 想知道**望获OS 是怎么宣称完全兼容 Linux 的**、我们该不该照抄 | [望获OS兼容Linux的实现路径剖析.md](望获OS兼容Linux的实现路径剖析.md)（按它公开材料拆成「内核装真 ld.so + 号表补齐 + 用户态 musl/glibc 适配」三条路径，逐条对上本仓现状：哪条已走通、哪条成本最高、哪条是它自己也没做的，结论是**照抄不了、但号表这条必须走**） |
-| 想知道「100% 兼容 Linux 程序」这一目标到底怎么量、现在到哪一步 | [Linux二进制100%兼容-口径与路线图.md](Linux二进制100%兼容-口径与路线图.md)（四条判据（号表覆盖率 / 行覆盖率 / 真二进制跑通 / 未实现号必须 -ENOSYS）、今日读数 98/327 = 29.97%、229 条欠账的 11 桶分桶与 T2–T5 排期、明确不承诺的 15 类号及理由、仪器清单） |
+| 想知道「100% 兼容 Linux 程序」这一目标到底怎么量、现在到哪一步 | [Linux二进制100%兼容-口径与路线图.md](Linux二进制100%兼容-口径与路线图.md)（四条判据（号表覆盖率 / 行覆盖率 / 真二进制跑通 / 未实现号必须 -ENOSYS）、当前读数：号表 327/327 = 100.00%、13 档宿主行覆盖并集 24525/24788 = 98.9390%（T140，未覆盖 263 行，基线 97.60 未改）、逐条语义边界与明确不承诺项、仪器清单） |
 | 想知道遗言 / 无缝衔接 / 实时性在三类硬件上各到了哪一步 | [跨架构机制矩阵.md](跨架构机制矩阵.md)（每格三档：真机/QEMU 读数、编译面、编译期拒绝；M4 真机读数、RV32/LA64 QEMU 台账、非 ARM 无缝衔接自 2026-11-20 起有 QEMU 读数（RV32 5/5、LA64 3/3 次 swap: PASS），只剩 LA32 / RV64GC 是 #error） |
 | Read the cross-architecture matrix in English | [跨架构机制矩阵.en.md](跨架构机制矩阵.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想分清**一条读数到底是编得过、跑在 QEMU 上、还是真机**（"QEMU 算上板，不是真机"） | [验证载体分级.md](验证载体分级.md)（L0/L1/L2/L3 四档定义、台账 `tools/evidence_levels.tsv` 是唯一来源、QEMU 升不成 L3 的三条实证、每档升到真机最少要做什么、门禁 `evidence-levels`） |
@@ -178,7 +178,7 @@ docs/
 ├── 真实Linux二进制-需求清单与差距.md        # 【实测清单】真实发行版 LA64 二进制要什么：探针两份真样本读数、六道门槛、四档目标、为何不自研 ld.so 配 glibc、lxstat 直方图与边界
 ├── 真实Linux二进制-需求清单与差距.en.md     # 【English】真实二进制差距页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 望获OS兼容Linux的实现路径剖析.md        # 【剖析】别人怎么宣称完全兼容 Linux：三条路径逐条对上本仓现状，结论是照抄不了但号表这条必须走
-├── Linux二进制100%兼容-口径与路线图.md     # 【口径+路线】100% 兼容的可测定义（四条判据）、号表覆盖率 98/327、229 条欠账 11 桶分桶与 T2–T5 排期、明确不承诺项
+├── Linux二进制100%兼容-口径与路线图.md     # 【口径+路线】100% 兼容的可测定义（四条判据）、号表覆盖率 327/327 = 100.00%、13 档行覆盖并集 24525/24788 = 98.9390%（T140）、逐条语义边界与明确不承诺项
 ├── Linux二进制100%兼容-T27-pidfd-选型与判据.md     # 【选型+判据】pidfd 族真语义（pidfd_open/send_signal/getfd + waitid P_PIDFD）的选型理由、C1–C12 判据、反假绿 5 条、诚实边界 10 条、交付物与门禁
 ├── Linux二进制100%兼容-T28-perf-选型与判据.md     # 【选型+判据】perf_event_open(241) 软件事件受限真实现的选型理由、C1–C13 判据、反假绿 5 条、诚实边界 5 条、交付物与门禁
 ├── Linux二进制100%兼容-T29-landlock-选型与判据.md     # 【选型+判据】landlock 三号(444/445/446) 受限真实现的选型理由（30 表态号逐类归因，唯非特权自沙箱可做）、C1–C14 判据、反假绿 6 条、诚实边界 8 条、交付物与门禁

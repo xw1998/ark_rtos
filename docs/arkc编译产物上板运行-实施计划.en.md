@@ -311,11 +311,7 @@ were handled as "shrink scope + state the limitation".
 
 ## 7. Order and dependencies
 
-```
-M0 ──→ M1 ──→ M2 ──→ M4
-        └────→ M3-a（can run in parallel with M2, since it only touches the read backend）
-                     M3-b（independent, last）
-```
+![arkc milestones and gate order](img/arkc-milestones-en.png)
 
 - M0 is the only master gate: if R2 triggers, everything is void, so it must come first and its
   conclusion must be nailed down.

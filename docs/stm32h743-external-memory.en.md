@@ -69,9 +69,7 @@ With `make` (default profile, `USE_SDRAM=0`): `gen_ld.py --ext-ram 0` zeroes bot
 
 ### 3.1 Three-state semantics (the `sdram` state machine)
 
-```
-DOWN ──init──> CONFIGURED ──verify──> VERIFIED
-```
+![SDRAM three-state machine](img/h743-sdram-state-flow.png)
 
 * `CONFIGURED`: registers are written, but **not one byte has been proven accessible**.
 * `VERIFIED`: a word went out and came back; only then may data be placed there.

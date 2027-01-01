@@ -289,12 +289,7 @@ The GCC projects must keep `make USE_ARKVIM=0` (one value per invocation) workin
 while not letting `-D` beat Kconfig. The mechanism is **generating a header per build
 and putting it first in `-I`**:
 
-```
-make
-  ├─ generate build/kconfig/<board>_defconfig  = config/<board>_defconfig + this invocation's knobs
-  ├─ generate build/kconfig/arkrtos_autoconf.h (genconfig.py, --kconfig $(ROOT)/Kconfig)
-  └─ INCS starts with -Ibuild/kconfig  ⇒  #include <arkrtos_autoconf.h> hits it
-```
+![Kconfig header generation flow](img/kconfig-make-flow-en.png)
 
 Three supporting details; missing one yields "looks wired up, actually inert":
 

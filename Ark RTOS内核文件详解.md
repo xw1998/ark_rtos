@@ -418,12 +418,7 @@ SVC 号 = ((char *)p_svc_ctx->pc)[-2]  # 从 SVC 指令字节中取出立即数
 
 #### 4.2.4 arkrtos_hardfault_handler() —— 故障处理
 
-```
-if(当前是应用任务)
-    → 把该任务标记为 INVALID，并强制调度切换
-else(idle 出错)
-    → 系统挂起
-```
+![HardFault 处理流程](docs/img/kernel-hardfault-flow-zh.png)
 
 将出错任务隔离为 INVALID 后不再参与调度，保证其他任务继续运行。
 
@@ -448,18 +443,16 @@ for 每个任务:
 
 为每个任务在被 `arkrtos_sched_next` 评估时更新其阻塞计时与周期计时：
 
-```
-1. 计算流逝 tick: escape_tick = kernel_tick - tim_tick
-2. 更新 tim_tick
-3. 若 escape_tick <= 0 直接返回（同一 tick 内不重复处理）
-4. 若 status == RUNNING 不处理（运行中任务不消耗等待时间）
-5. 若 wait_time > 0:
-    └ wait_time -= escape_tick
-    └ 若 wait_time <= 0: 唤醒为 READY
-6. 处理 period 周期:
-    └ period_time -= escape_tick
-    └ 若 period_time <= 0: 重载 period，唤醒为 READY
-```
+1. 计算流逝 tick：`escape_tick = kernel_tick - tim_tick`
+2. 更新 `tim_tick`
+3. 若 `escape_tick <= 0` 直接返回（同一 tick 内不重复处理）
+4. 若 `status == RUNNING` 不处理（运行中任务不消耗等待时间）
+5. 若 `wait_time > 0`：
+    - `wait_time -= escape_tick`
+    - 若 `wait_time <= 0`：唤醒为 READY
+6. 处理 period 周期：
+    - `period_time -= escape_tick`
+    - 若 `period_time <= 0`：重载 period，唤醒为 READY
 
 **关键修复**：`wait_time < 0` 表示无限阻塞（由 `arkrtos_task_block_internal` 设置），此时跳过 tick 处理，只能被显式唤醒（如信号量 post）。这修复了互斥锁竞争导致任务永远不被唤醒的问题。
 
@@ -477,27 +470,7 @@ else
 
 由 PendSV_Handler 调用，完成旧任务上下文保存与新任务上下文恢复：
 
-```
-1. 保存旧任务:
-   if(旧任务是 idle)
-       → 保存 PSP 到 arkrtos_idle_stack_ptr
-   else
-       → 保存 PSP 到 task.stack_ptr
-       └ 若 status == RUNNING:
-           栈溢出检测失败 → 置 INVALID
-           否则           → 置 READY
-       └ 若 status == WAIT: 保持阻塞状态不变
-
-2. 切换到新任务:
-   arkrtos_current_task_id = new_task
-   if(新任务是应用任务)
-       → 更新 touch_tick
-       → 置 status = RUNNING
-       → 重配 MPU 区域
-       → 返回 task.stack_ptr
-   else(idle)
-       → 返回 arkrtos_idle_stack_ptr
-```
+![上下文保存与切换流程](docs/img/sched-activate-flow-zh.png)
 
 **状态机要点**：只有 `status == RUNNING` 的任务会在被切走时降级；WAIT 任务被切走时保持阻塞，等待被显式唤醒。
 
@@ -541,10 +514,7 @@ void arkrtos_task_delay_internal(uint32 us)
 
 #### 4.2.13 arkrtos_sched_activate_higher() —— 唤醒后立即抢占
 
-```
-if(存在就绪任务 && 其优先级 > ck_pri)
-    → 触发切换（让更高优先级任务立即运行）
-```
+- 条件：`if(存在就绪任务 && 其优先级 > ck_pri)` → 触发切换（让更高优先级任务立即运行）
 
 用于信号量/互斥锁释放唤醒等待者后，若被唤醒任务优先级更高则立即抢占。
 
@@ -644,36 +614,28 @@ static arkrtos_mtx_obj_t arkrtos_mtxs[ARKRTOS_MTX_NUM];  // 互斥锁对象表
 #### 4.5.2 信号量
 
 **wait** (`arkrtos_sem_wait_internal`)：
-```
-1. count > 0  → count-- 立即获取
-2. count == 0 → 把当前任务加入 waiters，无限阻塞等待 post
-```
+1. `count > 0` → `count--`，立即获取
+2. `count == 0` → 把当前任务加入 `waiters`，无限阻塞等待 post
 
 **post** (`arkrtos_sem_post_internal`)：
-```
-1. waiters 非空 → 唤醒优先级最高的等待者为 READY
-2. waiters 为空 → count++
+1. `waiters` 非空 → 唤醒优先级最高的等待者为 READY
+2. `waiters` 为空 → `count++`
 3. 触发 PendSV 重新调度（被唤醒任务可能立即抢占）
-```
 
 #### 4.5.3 互斥锁（带优先级继承）
 
 **lock** (`arkrtos_mtx_lock_internal`)：
-```
-1. owner == 0      → 上锁成功，记录 owner 与 orig_priority
-2. owner == 当前任务 → 返回 -1（不支持递归）
-3. owner 优先级低于当前任务 → 提升 owner 优先级到当前任务（优先级继承）
-4. 把当前任务加入 waiters，阻塞
-```
+1. `owner == 0` → 上锁成功，记录 `owner` 与 `orig_priority`
+2. `owner == 当前任务` → 返回 `-1`（不支持递归）
+3. `owner` 优先级低于当前任务 → 提升 `owner` 优先级到当前任务（优先级继承）
+4. 把当前任务加入 `waiters`，阻塞
 
 **unlock** (`arkrtos_mtx_unlock_internal`)：
-```
-1. 校验调用者是 owner（非 owner 返回 -1）
-2. 若 owner 优先级被提升过，恢复其原始优先级
-3. waiters 非空 → 把锁移交给优先级最高的等待者并唤醒
-4. waiters 为空 → owner = 0
+1. 校验调用者是 `owner`（非 `owner` 返回 `-1`）
+2. 若 `owner` 优先级被提升过，恢复其原始优先级
+3. `waiters` 非空 → 把锁移交给优先级最高的等待者并唤醒
+4. `waiters` 为空 → `owner = 0`
 5. 触发 PendSV 重新调度
-```
 
 **优先级继承**：用于防止优先级反转。设想高优先级任务 H 等待低优先级任务 L 持有的锁，若不继承，中优先级任务 M 可抢占 L，使 H 被间接长时间阻塞。继承让 L 临时获得 H 的优先级，尽快释放锁。
 
@@ -787,97 +749,26 @@ void arkrtos_port_enter_idle(uint32 psp, uint32 use_priv)
 
 ### 5.1 任务主动让出（wait）
 
-```
-应用调用 arkrtos_task_wait(1000)
-  │
-  ├─ __svc(0x11)                    # SVC 指令携带 SVC 号
-  │   └─ r0=1(子操作), r1=1000(参数)
-  │
-  ├─ SVC_Handler (arkrtos_context.S)   # 异常入口
-  │   └─ 取出 SVC 上下文后调用 SVC_Server()
-  │
-  ├─ SVC_Server()                   # C 层分发
-  │   └─ case 0x11: r0=1 → arkrtos_task_wait_internal(1000)
-  │
-  ├─ arkrtos_task_wait_internal()
-  │   ├─ 关中断
-  │   ├─ wait_time = MS_TO_TICK(1000) = 2000
-  │   ├─ status = WAIT
-  │   ├─ ARKRTOS_SWITCH_TASK()        # 触发 PendSV
-  │   └─ 开中断
-  │
-  ├─ PendSV_Handler (arkrtos_context.S)
-  │   ├─ 保存当前任务现场（R4-R11 入 PSP）
-  │   ├─ 调用 arkrtos_sched_is_switching()
-  │   │   └─ arkrtos_sched_next() → 选下一个任务
-  │   ├─ 调用 arkrtos_sched_activate(new_id, old_psp)
-  │   │   ├─ 保存旧任务 PSP
-  │   │   ├─ status==WAIT → 保持阻塞不降级
-  │   │   └─ 返回新任务 PSP
-  │   └─ 恢复新任务现场（PSP 出栈 R4-R11）
-  │
-  └─ 新任务继续运行
-```
+![任务主动让出（wait）流程](docs/img/svc-task-wait-flow-zh.png)
 
 ### 5.2 节拍唤醒（tick wakeup）
 
-```
-SysTick 中断（每 500us）
-  │
-  ├─ SysTick_Handler()                # 板级实现（board/<芯片>/arkrtos_board.c）
-  │   ├─ 每 2 个节拍补一次 HAL_IncTick()  # 用 STM32 HAL 的板子必须补，见下方说明
-  │   └─ arkrtos_kernel_tick_handler()
-  │       ├─ arkrtos_kernel_tick++
-  │       └─ ARKRTOS_SWITCH_TASK()     # 触发 PendSV
-  │
-  ├─ PendSV_Handler()
-  │   ├─ 保存当前任务现场
-  │   ├─ arkrtos_sched_is_switching()
-  │   │   └─ arkrtos_sched_next()
-  │   │       └─ arkrtos_tick_tasks()  # 更新各任务计时
-  │   │           ├─ wait_time -= escape_tick
-  │   │           └─ if wait_time <= 0: status = READY  ← 唤醒!
-  │   │
-  │   ├─ arkrtos_sched_activate()
-  │   │   ├─ 旧任务: status==RUNNING → READY
-  │   │   └─ 新任务: status=RUNNING, 恢复 PSP
-  │   └─ 恢复新任务现场
-  │
-  └─ 到期任务从 arkrtos_task_wait() 返回继续执行
-```
+![节拍唤醒（tick wakeup）流程](docs/img/systick-tick-flow-zh.png)
 
 ### 5.3 设备写流程
 
-```
-应用调用 arkrtos_dev_write(led, &on, 1)
-  │
-  ├─ __svc(0x10)                    # SVC 指令
-  │   └─ r0 指向参数数组 [3(子操作=write), handle, data, len]
-  │
-  ├─ SVC_Handler → SVC_Server()
-  │   └─ case 0x10: p[0]=3 → arkrtos_dev_write_internal(handle, data, len)
-  │
-  ├─ arkrtos_dev_write_internal()
-  │   ├─ 取索引: idx = handle & 0xfffff
-  │   ├─ 校验类型: handle & 0xfff00000 == 0x01200000
-  │   └─ 调用 drv->drv_write(instance, data, len)
-  │
-  └─ drv_write → led_drv_write()    # 板级 LED 驱动
-      └─ GPIOC->BSRR = ...          # 操作硬件寄存器
-```
+![设备写流程](docs/img/svc-dev-write-flow-zh.png)
 
 ---
 
 ## 6. 中断优先级与抢占关系
 
-```
-优先级    中断           用途
-─────────────────────────────────────────────
-0x00     SysTick        系统节拍，最高优先级
-0x01     SVC            系统调用入口
-0x0A     USART1         外设中断（示例）
-0xFF     PendSV         上下文切换，最低优先级
-```
+| 优先级 | 中断 | 用途 |
+| --- | --- | --- |
+| 0x00 | SysTick | 系统节拍，最高优先级 |
+| 0x01 | SVC | 系统调用入口 |
+| 0x0A | USART1 | 外设中断（示例） |
+| 0xFF | PendSV | 上下文切换，最低优先级 |
 
 **设计要点**：
 - SysTick 最高，保证节拍准时

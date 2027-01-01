@@ -105,9 +105,7 @@ RAM 占用回到 439284 B / 97.50%。
 
 ### 3.1 三态语义（`sdram` 的状态机）
 
-```
-DOWN ──init──> CONFIGURED ──verify──> VERIFIED
-```
+![SDRAM 三态状态机](img/h743-sdram-state-flow.png)
 
 - `CONFIGURED`：寄存器写完了，但**没有一个字节被证明能存取**。
 - `VERIFIED`：一个 word 写进去又读回来了，才允许把数据放在那里。

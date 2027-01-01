@@ -210,12 +210,7 @@ trap 入口的保存顺序是 **t0 先存，恢复时 sp → t0 → tp 最后**�
 
 **中断使能顺序（本轮修掉的关键 bug）**：
 
-```
-irq_init:  csrw mtvec → mtimecmp = 0xFFFFFFFF（清挂起）
-           → 只 csrs mie, MSIE
-           → csrsi mstatus, 8
-start_timer / start_timer_counts: 末尾 csrs mie, MTIE
-```
+![RV32 中断初始化流程](img/rv32-irq-init-flow-zh.png)
 
 原因：CLINT 的 `mtimecmp` **复位值是 0**，只要 `MTIE` 与 `MIE` 同时为 1，
 在打开 `MIE` 的那一瞬间就会立刻进 timer trap。现象是「打印完横幅后一步
@@ -300,10 +295,7 @@ gcc -march=rv32imac -mabi=ilp32 -mcmodel=medany -mno-relax \
 
 启动顺序与 `kernelsrc/include/arkrtos_init.h` 一致：
 
-```
-board_init → cfg_load → task_register(A/B) → irq_init
-           → kernel_module_init → sem_create_internal → start_idle
-```
+![RV32 板级初始化顺序](img/rv32-board-init-chain-zh.png)
 
 **内核任务必须用 `*_internal` API**（`arkrtos_sem_create_internal` /
 `arkrtos_sem_wait_internal` / `arkrtos_task_wait_internal`）。`arkrtos_sem_create`、
@@ -2650,13 +2642,7 @@ shell 侧的 `wait` 于 2026-11-17 补上（§5.20.7）——它是**轮询任�
 要保证被换下的栈还能用——U-2 已经踩过一次「切换路径里碰窗口就吃到别人的帧」。
 所以退出口只写两个 TCB 字段，**不通知任何人**；装载器侧改成懒清理：
 
-```
-elf_slot_live(space)               # 装载/查询/exec 等待循环都会走到这里
-  └ id = s_elf_task[space]
-    └ status == INVALID ?          # 就是"任务死了但槽还没被复用"那一刻
-        arkrtos_task_exit_code(id, &code)   # 有码才写台账
-        s_elf_task[space] = 0
-```
+![elf_slot_live 调用路径](img/elf-slot-live-flow-zh.png)
 
 `exit_code_set` 存在的理由只有一个：`exit code 0` 是一个**有效结论**，
 不能和「没上报过」混为一谈。没上报时 shell 仍打原来的无码行
@@ -10887,16 +10873,7 @@ VxWorks 竞争的航空级取向，不因开关而放宽）。
 
 ### 18.2 机制：复用内核故障链，不自己切
 
-```
-a7_trap_c(frame, kind)
-  └─ else 分支（非 SVC / IRQ / FIQ）
-       └─ a7_user_fault_recover(frame, kind, &p_new)
-            ├─ 四条判据 ── 任一条不成立 → 返回 0（走致命路径）
-            ├─ 打印 [A7 FAULT] task= kind= pc= psr= lr= usp= [fsr= far=]
-            ├─ s_user_faults++
-            └─ arkrtos_cpu_fault_handler(ft)        ← 复用内核既有链
-                 └─ 返回新帧 sp；0 = 不可恢复 → 打 `recover failed`、返回 0
-```
+![A7 故障恢复流程](img/a7-fault-recover-flow-zh.png)
 
 为什么复用 `arkrtos_cpu_fault_handler()`（`arkrtos_task.c`）而不是直接调
 `arkrtos_task_recover()`：后者只挂起切换请求（`s_switch_pending = 1`），指望 trap

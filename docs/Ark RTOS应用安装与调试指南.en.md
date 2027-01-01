@@ -416,21 +416,7 @@ When production or a first article needs kernel + images flashed in one go:
 
 ## 5. Power-up sequence (kernel view)
 
-```
-main()
- └─ arkrtos_kernel_init()
-     ├─ module init (log / mutex / partition table / layout)
-     ├─ arkrtos_layout_init()        read the CONFIG sector; fall back to compile-time defaults
-     ├─ boot_delay_ms non-zero ?  → busy wait (attach window for the debugger)
-     ├─ scan the pool → identify headed images
-     ├─ RAW_ALLOW ?                → claim dev slots and bind RAM windows
-     ├─ reclaim (per reclaim_mode) → compact / erase empty sectors
-     ├─ start drivers (DRIVER_AUTO_START)
-     ├─ start apps (APP_AUTO_START)
-     └─ shell console
- ...
- scheduler starts
-```
+![Power-up sequence (kernel view)](img/app-install-boot-flow-en.png)
 
 Drivers start **before** apps because drivers should be ready for them.
 
@@ -463,12 +449,7 @@ the slot table would never see it again, and it would never autostart.
 
 ### 7.1 Policy
 
-```
-app/driver task HardFault
-   → that slot's crash counter +1
-      ├─ below the limit (APP_CRASH_RESTART_MAX, default 3) → rebuild the frame, reschedule
-      └─ at the limit                                       → disable: set INVALID, leave the scheduler
-```
+![App crash restart flow](img/app-crash-restart-flow-en.png)
 
 - the counter **accumulates per slot** and is not cleared by a restart; **reinstalling the image
   clears it**

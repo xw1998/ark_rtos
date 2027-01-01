@@ -246,17 +246,7 @@ uint32 arkrtos_port_stack_init(uint32 stack_top, void (*entry)(void))
 
 **栈布局**（栈从高地址往低地址生长）：
 
-```
-高地址  ┌─────────────┐  ← stack_top
-        │  xPSR       │  0x01000000 (Thumb 位)
-        │  PC         │  entry      ← 关键！恢复后 PC 跳到这里
-        │  LR R12 R3  │
-        │  R2 R1 R0   │  这 8 个是「硬件异常栈帧」，退出 PendSV 时硬件自动弹出
-        ├─────────────┤
-        │  EXC_RETURN │  0xFFFFFFFD
-        │  R11 ... R4 │  这 9 个由我们手动管理
-低地址  └─────────────┘  ← stack_ptr（存进 TCB）
-```
+![栈帧布局](docs/img/stack-frame-zh.png)
 
 两个致命细节：
 

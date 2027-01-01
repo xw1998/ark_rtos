@@ -960,13 +960,7 @@ After U-6 the shell could move user addresses into the kernel in a controlled wa
 
 Task suicide happens **inside the scheduler's switch path** (`arkrtos_thread_exit_internal()` never returns). Calling the loader there would mean the switch path knows about the ELF ledger, holds its lock, and guarantees the outgoing stack is still usable — U-2 already stepped on "touching the window in a switch path eats someone else's frame". So the exit point writes two TCB fields and **notifies nobody**; the loader does lazy cleanup:
 
-```
-elf_slot_live(space)               # reached by load / query / exec wait loop
-  └ id = s_elf_task[space]
-    └ status == INVALID ?          # precisely "task dead, slot not yet reused"
-        arkrtos_task_exit_code(id, &code)   # write the ledger only if a code exists
-        s_elf_task[space] = 0
-```
+![elf_slot_live call path](img/elf-slot-live-flow-en.png)
 
 `exit_code_set` exists for exactly one reason: `exit code 0` is a **valid conclusion** and must not be confused with "never reported". When nothing was reported the shell still prints the original codeless line (`finished after N ms (space N)`) and **does not invent a 0 that looks like an exit code**.
 
@@ -6559,16 +6553,7 @@ Mapping: UNDEF → `ARKRTOS_FAULT_USGFAULT`, PABT/DABT → `ARKRTOS_FAULT_BUSFAU
 
 ### 18.2 Mechanism: reuse the kernel fault chain, do not switch by hand
 
-```
-a7_trap_c(frame, kind)
-  └─ else branch (not SVC / IRQ / FIQ)
-       └─ a7_user_fault_recover(frame, kind, &p_new)
-            ├─ four criteria ── any failure → return 0 (fatal path)
-            ├─ print [A7 FAULT] task= kind= pc= psr= lr= usp= [fsr= far=]
-            ├─ s_user_faults++
-            └─ arkrtos_cpu_fault_handler(ft)        ← reuses the existing kernel chain
-                 └─ returns the new frame sp; 0 = unrecoverable → `recover failed`, 0
-```
+![A7 fault recovery flow](img/a7-fault-recover-flow-en.png)
 
 Why reuse `arkrtos_cpu_fault_handler()` (`arkrtos_task.c`) instead of calling
 `arkrtos_task_recover()` directly: the latter only raises a switch request

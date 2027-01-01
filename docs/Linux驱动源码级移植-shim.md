@@ -1015,18 +1015,7 @@ void *gpiochip_get_data (struct gpio_chip *);
 
 **事件怎么走（一次真实分发）**：
 
-```
-GIC 收到 GPIO1 的合并中断（INTID 98）
-  → port 的异常出口 arkrtos_irq_dispatch(98)
-    → 账本找到处理器 = ldrv_irq_chained_adapter（父线 attach 时挂的）
-      → desc[98].handle_irq = mxc_gpio_irq_handler（板级，drvgpio_mxc.c）
-        → pending = ISR & IMR；逐位 __ffs
-          → generic_handle_irq(irq_find_mapping(domain, 8)) = virq 168
-            → desc[168].handle_irq = handle_level_irq
-              → chip->irq_mask（IMR 清 bit8）→ chip->irq_ack（ISR 写 1 清）
-              → 账本 dispatch(168) → 扇出 action chain（gpio-key 的处理器）
-              → 出口：未被软件 disable 则 chip->irq_unmask（IMR 置 bit8）
-```
+![GIC 中断分发链路](img/gic-irq-chain-zh.png)
 
 三段各有各的账，门禁分开核对：`generic=2`（`generic_handle_irq` 被调 2 次）、
 `chained=2`（父线处理器跑 2 次）、`count1/count2`（客户端处理器真的跑了 2 次）——

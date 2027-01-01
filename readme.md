@@ -30,31 +30,41 @@ LoongArch64 共用同一份内核（LoongArch32 支持到 **MCU 级**：市面�
 **已经能跑**的是静态链接的原生 ELF 可执行文件：LoongArch64 走页表 + PLV3 窗口、RV32 走 PMP +
 U 模式，装载器按 `PT_LOAD` 落段、按 Linux 入口约定把 `sp` 指向 `argc/argv`，QEMU 上 `exec`
 反复跑过（[MMU进程模型与ELF装载](docs/MMU进程模型与ELF装载.md)）；**已经能按 Linux 的号说话**
-的是系统调用 ABI（`ARKRTOS_USE_LINUX_ABI`，默认关）：号表按 asm-generic 编号，门禁把 42 个核心号
-与 Linux UAPI 逐条对账相等，覆盖 `openat`/`close`/`read`/`write`/`pread64`/`pipe2`/`dup`/
+的是系统调用 ABI（`ARKRTOS_USE_LINUX_ABI`，默认关）：号表按 asm-generic 编号，记分板
+`tools/linux_abi_coverage.py` 是 327/327 = 100.00%（每个号都有明确答复：真实现，或按四档
+如实表态回 errno），`lx_dispatch()` 里 158 个不同的号，文档按号逐个写 72 个（53 个有 QEMU
+串口夹具读数、19 个只有号表与宿主断言，另有 T1–T2d 五批 46 个号只有号表与宿主断言），门禁把
+42 个号与 Linux UAPI 逐条对账相等，覆盖 `openat`/`close`/`read`/`write`/`pread64`/`pipe2`/`dup`/
 `dup3`/`fcntl`/`getpid`/`getuid`/`geteuid`/`getcpu`/`uname`/`set_tid_address`/`clock_gettime`/`brk`/`mmap`/`munmap`/
 `mprotect`/`execve`/`exit`/`exit_group`/`kill`/`tkill`/`tgkill`/`rt_sigaction`/
-`rt_sigprocmask`/`rt_sigreturn`/调度策略 12 个号/`rseq`），QEMU LA64 上五份夹具全跑通：hello
-14 条 check、`exit code 7`，非阻塞与阻塞管道 30 条、`exit code 55`，信号 31 条、
-`exit code 138`，`dup`/`dup3`/`fcntl` 56 条、`exit code 56`，`rseq` 16 条、`exit code 57`
+`rt_sigprocmask`/`rt_sigreturn`/调度策略 12 个号/`rseq`，QEMU LA64 上五份夹具九块读数全跑通：
+hello 17 条 check、`exit code 7`，非阻塞与阻塞管道 30 条、`exit code 55`，信号 36 条、
+`exit code 138`，`dup`/`dup3`/`fcntl` 56 条、`exit code 58`（同一份夹具另出 socketpair 38 条、
+seccomp 16 条、bpf 20 条、memfd_secret 19 条），`rseq` 16 条、`exit code 57`
 （[Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)）；
-**已经能跑动态链接程序，但只限「解释器由本仓提供」这一档**（`ARKRTOS_USE_DYNLOAD`，默认关，依赖
-`ARKRTOS_USE_ELF`，板级要给 `ARKRTOS_ELF_INTERP_BASE/SIZE`）：内核按 Linux 约定装载
-`PT_INTERP` 指定的解释器、铺 `auxv`、把入口换成解释器；解释器是本仓自带的 `ldso.c`，自己
+**已经能跑动态链接程序**（`ARKRTOS_USE_DYNLOAD`，默认关，依赖 `ARKRTOS_USE_ELF`，板级要给
+`ARKRTOS_ELF_INTERP_BASE/SIZE`）：内核按 Linux 约定装载 `PT_INTERP` 指定的解释器、铺 `auxv`、
+把入口换成解释器。解释器有两档：本仓自带的 `ldso.c` 自己
 `mmap` 装库、按各对象的 `PT_TLS` 建线程块、做 RELATIVE / `R_LARCH_64` / JUMP_SLOT /
 `R_LARCH_TLS_TPREL64` 四种重定位后跳回主程序，QEMU LA64 上两次 `[dyn] PASS … TLS all
 applied`、两次 `exit code 105`，坏夹具（JUMP_SLOT 指向不存在的符号）
-拿到 `[ldso] FAIL: unresolved PLT symbol` 与 `exit code 127`（[动态链接与PT_INTERP](docs/动态链接与PT_INTERP.md)）。
+拿到 `[ldso] FAIL: unresolved PLT symbol` 与 `exit code 127`（[动态链接与PT_INTERP](docs/动态链接与PT_INTERP.md)）；
+2026-12-06 起 `PT_INTERP` 也认发行版真 `ld.so`，能跑现成 glibc 动态二进制（文件映射由
+`ARKRTOS_USE_PAGING_FILEMAP` 提供），T119–T135 七批实跑 Debian loong64 发行版原件、第七批
+70 个应用，读数只到 QEMU，边界逐条登记在 [已知限制](docs/已知限制.md)。
 `fork`/`clone` 已做到十档（`ARKRTOS_USE_LINUX_FORK`，默认关，写时复制、`MAP_SHARED` 匿名共享页、
 futex（含 PI 与 robust）、文件映射写回、`mprotect` 页级写保护、`select`、socket、
 `CLONE_THREAD` 线程、进程配额逐档叠进），末档 `[fork]` 322 条 check，另有 LOCK 32 条与
 `[sched]` 63 条、`[sio]` 38 条、`[rseq]` 16（线程档 20）条每档都跑；跨任务信号与每进程 fd
-表随 fork 档落地，`MAP_FIXED`（真 `mmap` 语义）在按需分页档也做了；**还不能跑**的是现成
-Linux 发行版里的二进制：glibc 的 `ld-linux-loongarch-lp64d.so.1` 不在仓内，而且它要
-futex/rseq/文件映射一大片 syscall；FIFO 与 Unix domain socket、`shmget`/`shm_open`、PID
-命名空间也不支持，`mmap` 只做一次性快照 + 整文件写回（没有共享文件页的并发写），SMP 下的
-`exit_group` 强杀未验证——这些是**不支持**，不是还没测。这条差距按验收条款登记在
-[欠账盘点](docs/欠账盘点.md)，不写成"已经支持 Linux 程序"。
+表随 fork 档落地，`MAP_FIXED`（真 `mmap` 语义）在按需分页档也做了。**不支持的边界**：FIFO
+没有；Unix domain socket 只有受限真实现（命名 bind / 抽象名 / `listen` / `accept4` /
+`connect` / DGRAM 按名字路由 / `unlinkat` 摘名）；`shm_open` 没有（共享映射一律匿名）；
+`shmget` 那组 SysV 共享内存只在 `ARKRTOS_USE_PAGING_SHM` 档里实现（默认关）；PID 命名空间
+没有；`mmap` 的文件映射仍是一次性快照 + 整文件写回（没有共享文件页的并发写），`MAP_SHARED` +
+`MAP_FIXED` 如实 `-ENOSYS`；`symlinkat`/`linkat`/`mknodat` 与实时信号排队（`sigqueue`）
+明确不做——这些是**不支持**，不是还没测。SMP 下的 `exit_group` 强杀协议有实现
+（`ARKRTOS_USE_LINUX_SMP_KILL`，默认关），但「受害者正在次核上跑」的串口现场读数还没有。
+这条差距按验收条款登记在 [欠账盘点](docs/欠账盘点.md)，不写成"已经支持 Linux 程序"。
 
 **它对外的承诺只有一条：让 MCU 像手机一样安装、升级、卸载应用与驱动。**
 不写死地址、不重编内核、不整机重烧——应用与驱动以 `.svcapp` 镜像装进 Flash 上的统一镜像池，
@@ -312,30 +322,7 @@ ARKRTOS/
 
 ## 系统架构
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                  用户层 (Unprivileged)                                │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │
-│  │  App Task1   │  │  App Task2   │  │  App TaskN   │               │
-│  │  (arkrtos.h)   │  │  (arkrtos.h)   │  │  (arkrtos.h)   │               │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘               │
-│         │  SVC 0x10~0x13  │                 │                        │
-├─────────┼─────────────────┼─────────────────┼────────────────────────┤
-│         └─────────────────┼─────────────────┘                        │
-│           内核 kernelsrc/ (零芯片依赖)                                 │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐               │
-│  │  任务调度    │  │  事件管理    │  │  设备框架    │               │
-│  └──────────────┘  └──────────────┘  └──────────────┘               │
-│  ┌──────────────┐  ┌──────────────┘                                  │
-│  │  FIFO 缓冲   │  │  配置加载   │                                   │
-│  └──────────────┘  └──────────────┘                                  │
-├──────────────────────────────────────────────────────────────────────┤
-│        arkrtos_port.h (硬件抽象接口，纯声明)                             │
-├──────────────────────────────────────────────────────────────────────┤
-│        board/<芯片>/ (板级移植层)                                      │
-│   arkrtos_board.c / arkrtos_mpu.c / 驱动 / 中断入口                      │
-└──────────────────────────────────────────────────────────────────────┘
-```
+![系统架构](docs/img/readme-architecture-zh.png)
 
 ## 应用 API
 
@@ -489,20 +476,7 @@ python tools/pack_app.py --project example/stm32f427/driver_sdk/DRV_DEMO/MDK-ARM
 
 独立驱动是一个**自带启动代码、自带分散加载脚本、独立编译链接**的固件，烧录到内核之外的专属 ROM/RAM 分区。内核把该分区入口注册为任务后调度运行，驱动在用户态执行，通过 SVC `0x14` 向内核注册设备。注册后，**任何 App（无论内置还是独立固件）都可以用设备名打开它**，完全不需要知道驱动的实现或地址。
 
-```
-┌─────────────────────┐   ┌─────────────────────┐   ┌─────────────────────┐
-│   内核固件           │   │  独立驱动固件 BLED   │   │  独立应用固件 BLED   │
-│   (ROM 分区 0)       │   │  (ROM 分区 1)        │   │  (ROM 分区 2)        │
-│                     │   │                     │   │                     │
-│  任务调度/设备框架   │   │  DrvMain()          │   │  main()             │
-│         ▲           │   │   ├ 注册 "BLED"     │   │   ├ open("BLED")    │
-│         │ SVC 0x14  │?──┼───┘ (arkrtos_drv_     │   │   └ write(...)      │
-│         │ 注册设备   │   │      register)      │   │         │           │
-│         │           │   │                     │   │         │ SVC 0x10  │
-│         └───────────┼───┼─────────────────────┼───┼─────────┘ 设备 IO   │
-│      内核查表分发到驱动函数指针，三个固件互不依赖地址                      │
-└─────────────────────┘   └─────────────────────┘   └─────────────────────┘
-```
+![三个独立固件](docs/img/readme-three-firmware-zh.png)
 
 驱动开发者只需包含 `arkrtos_driver_sdk.h`，实现 `arkrtos_dev_drv_t` 接口，并在 `DrvMain()` 中注册：
 
@@ -730,16 +704,7 @@ Ark RTOS 可移植到任何 ARM Cortex-M MCU，只需在 `board/` 目录下创�
 
 ## 启动流程
 
-```
-main()
-  ├── arkrtos_port_board_init()      // 硬件早期初始化（board层实现）
-  ├── arkrtos_cfg_load()             // 加载任务配置表
-  ├── arkrtos_port_irq_init()        // 中断优先级配置（board层实现）
-  ├── arkrtos_kernel_init()          // 内核模块初始化（事件/设备/MPU等）
-  ├── arkrtos_port_start_timer()     // 启动 SysTick（board层实现）
-  └── arkrtos_start_idle()           // 切换到 PSP，进入特权模式
-        └── WFI 循环               // 等待第一个任务就绪
-```
+![启动流程](docs/img/readme-boot-flow-zh.png)
 
 ## 命名规范
 
@@ -882,7 +847,7 @@ STM32F427VGTx @96 MHz，DAPLink（SWD 两线，无 SWO）经 mdkdebug 的 SWD tr
 | 看调度器怎么实现、实测代价账怎么算 | [调度器说明](docs/调度器说明.md) |
 | 看内存保护怎么起效、App 越权会怎样 | [内存保护与App越权验证](docs/内存保护与App越权验证.md) |
 | 把 Linux / Windows 上的 C 程序搬过来 | [POSIX与Windows兼容层说明](docs/POSIX与Windows兼容层说明.md) |
-| 在 MMU 档上跑 Linux 的静态可执行文件（只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)（asm-generic 号表实测读数，门禁 42 个核心号逐条对账；两个 ABI 的分界、明确不支持项；linux-abi 门禁 147 条 QEMU 读数〔hello 14 / 管道 30 / 信号 31 / dup 56 / rseq 16〕+ fork 门禁 322 条〔十档，2026-12-06 实测〕) |
+| 在 MMU 档上跑 Linux 可执行文件（静态或动态，发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)（asm-generic 号表 327/327 = 100.00%、`lx_dispatch()` 158 个不同的号、文档按号逐个写 72 个（53 个有 QEMU 串口夹具读数、19 个只有号表与宿主断言），门禁 42 个号与 Linux UAPI 逐条对账；两个 ABI 的分界、明确不支持项；linux-abi 门禁 14 项、248 条 QEMU 读数〔hello 17 / 管道 30 / 信号 36 / dup 56 / rseq 16 / socketpair 38 / seccomp 16 / bpf 20 / memfd_secret 19〕+ fork 门禁 71 项、末档 322 条〔十档，2026-12-06 实测〕) |
 | 想知道它和 Linux 比还差什么 | [与Linux差距盘点](docs/与Linux差距盘点.md) |
 | 写 socket / select 程序 | [socket与select兼容层](docs/socket与select兼容层.md) |
 | 加一个「放在文件系统里、想跑就跑」的小程序 | [小程序设计](docs/小程序设计.md) |

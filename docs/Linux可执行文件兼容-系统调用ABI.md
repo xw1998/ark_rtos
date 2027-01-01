@@ -388,7 +388,7 @@ T2d 批补的 7 个号分两组：**五个 time64 变体**（`clock_gettime64` 4
 
 | 项 | 现状 | 为什么 |
 |---|---|---|
-| 动态链接（`PT_INTERP` / `.so`） | **默认档仍拒**；打开 `ARKRTOS_USE_DYNLOAD` 后已支持（2026-11-20，QEMU LA64 实跑） | 内核按 Linux 约定装载解释器、铺 auxv、入口跳解释器，配一套自研 `ld-ark.so`；见 [动态链接与PT_INTERP](动态链接与PT_INTERP.md)。范围是「自研装载器 + 一级依赖 + 立即重定位」：现成发行版二进制仍跑不了（`ld.so` 是 glibc 的，仓里没有） |
+| 动态链接（`PT_INTERP` / `.so`） | **默认档仍拒**；打开 `ARKRTOS_USE_DYNLOAD` 后已支持（2026-11-20，QEMU LA64 实跑） | 内核按 Linux 约定装载解释器、铺 auxv、入口跳解释器，配一套自研 `ld-ark.so`；见 [动态链接与PT_INTERP](动态链接与PT_INTERP.md)。范围是「自研装载器 + 一级依赖 + 立即重定位」；2026-12-06 起 `PT_INTERP` 也认发行版真 `ld.so`（T119–T135 七批实跑 Debian loong64 原件，读数只到 QEMU，边界见 [已知限制](已知限制.md)） |
 | `fork` / `clone` | **fork 与线程都有**（`ARKRTOS_USE_LINUX_FORK` / `ARKRTOS_USE_LINUX_THREAD`，默认关；2026-11-23 / 11-24，QEMU LA64 实跑） | `flags==0`/`SIGCHLD` 走 fork（复制整份地址空间）；`CLONE_VM`/`CLONE_THREAD` 走线程（共用一份地址空间，见 §8.10）；其余组合一律 `-EINVAL` |
 | 信号 | **已有跨任务投递**（`kill`/`tkill`/`tgkill` 按 pid 定位目标进程，2026-11-23，QEMU LA64 实跑）；`SA_SIGINFO` 三参派发与 `siginfo_t` / `ucontext_t` 已有（U-31，§8.19，2026-11-27）；仍无抢占式投递、无实时信号、无 `sigqueue` 排队（§7） | 跨任务靠「置目标 `sig_pending` + 目标卡在阻塞 `wait4` 时唤醒」，铺帧仍在目标自己下一次系统调用返回时做；抢占式入口还没有 |
 | `fd` 继承 | **已有**（fork 档每进程 fd 表 + 管道对象引用计数，2026-11-23）；`dup`(23) / `dup3`(24) 已有（U-30，§8.12，2026-11-27）；64 位号表里没有 `dup2`，glibc 用 `dup3` 实现 | 见 §4 与 §8 |
@@ -2783,11 +2783,11 @@ env -u PYTHONHOME -u PYTHONPATH py -3 tools/linux_abi_gate.py --no-build
 | `off-zero-symbols` | 关档 `.o` 符号表**全空**（不是「没测」） |
 | `port-wiring` | 关档无 `arkrtos_port_linux_syscall_num` / 开档有（两向） |
 | `compile-on` | LA64 真板级下 9 个 TU 全编过（含五个用户程序本身） |
-| `syscall-table` | 30 个号与 `asm-generic` 逐条相等 |
+| `syscall-table` | 42 个号与 `asm-generic` 逐条相等 |
 | `abi-split-la64` | 立即数 == 0 是 Linux、!= 0 是 Ark |
 | `abi-split-rv32` | `0x10..0x23` 归 Ark；`dup`/`dup3`（23/24）落在这一段里，所以另核「RV32 板级不开 ELF/ABI」——开 ABI 必须开 ELF 是 `features.h` 的 `#error`，歧义由构造不可达（不是靠推断） |
 | `build` | `make -f example/qemu_loongarch64/Makefile` 通过 |
-| `qemu-readout` | Linux 块 17 条 check 全 ok + PASS 行 + `exit code 7`；管道块 30 条 + `exit code 55`；信号块 36 条 + PASS 行 + `exit code 138`；dup 块 56 条（含 fcntl 20 条）+ `exit code 56`；rseq 块 16 条（开线程档时 20 条，由 `fork_gate` 单独校验）+ PASS 行 + `exit code 57`；旁路演示未受影响 |
+| `qemu-readout` | Linux 块 17 条 check 全 ok + PASS 行 + `exit code 7`；管道块 30 条 + `exit code 55`；信号块 36 条 + PASS 行 + `exit code 138`；dup 块 56 条（含 fcntl 20 条）+ `exit code 58`；同夹具另出 socketpair 端点 38 条、seccomp 16 条、bpf 20 条、memfd_secret 19 条 check 全 ok；rseq 块 16 条（开线程档时 20 条，由 `fork_gate` 单独校验）+ PASS 行 + `exit code 57`；旁路演示未受影响（九块合计 248 条） |
 | `parser-selfcheck` | 把 16 种坏日志喂回判据，必须全判红 |
 
 socket 这一层是**两侧都有读数**的：宿主侧是 `tools/coverage_gate.py` 的第六个 Linux ABI 档

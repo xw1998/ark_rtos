@@ -103,11 +103,8 @@ py -3 tools/pack_app.py --verify build/APP_X.svcapp
 
 ### 3.2 安装协议（`install` 窗口）
 
-```
-头 256 B + 重定位表(reloc_count × 4 B)   ← 一次突发，设备要先把表写进 Flash 才能 ACK
-随后负载按 512 B 分块，每块等一个流控字节
-    0x06 = 继续， 0x15 = 停止
-```
+- 头 256 B + 重定位表（`reloc_count × 4 B`）：一次突发，设备要先把表写进 Flash 才能 ACK
+- 随后负载按 512 B 分块，每块等一个流控字节：`0x06` = 继续，`0x15` = 停止
 
 - **流控字节不带原因码**。原因只在设备随后的打印行里
   （`[E][LOADER] frame rejected before payload: err=<code>` 或 `[E][INSTALL] rejected: err <code>, ...`）；

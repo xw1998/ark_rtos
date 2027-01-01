@@ -393,21 +393,7 @@ python tools/pack_app.py --verify build/APP_DEMO/APP_DEMO.svcapp    # 校验完�
 
 ## 5. 上电启动时序（内核视角）
 
-```
-main()
- └─ arkrtos_kernel_init()
-     ├─ 模块初始化（日志 / 互斥 / 分区表 / 布局）
-     ├─ arkrtos_layout_init()        读 CONFIG 扇区；无效则回退编译期默认
-     ├─ boot_delay_ms 非 0 ?       → 忙等（给调试器留挂接窗口）
-     ├─ 扫描池 → 认定带头镜像
-     ├─ RAW_ALLOW ?                → 认领开发槽位并绑定 RAM 窗口
-     ├─ 回收（按 reclaim_mode）     → 压实/擦除空扇区
-     ├─ 启动驱动（DRIVER_AUTO_START）
-     ├─ 启动 App（APP_AUTO_START）
-     └─ shell 控制台
- ...
- 调度器开始运行
-```
+![上电启动时序（内核视角）](img/app-install-boot-flow-zh.png)
 
 启动顺序上**驱动先于 App**，因为驱动力图先就绪供 App 使用。
 
@@ -437,12 +423,7 @@ main()
 
 ### 7.1 策略
 
-```
-App/驱动 任务 HardFault
-   → 该槽位崩溃计数 +1
-      ├─ 未达上限（APP_CRASH_RESTART_MAX，默认 3）→ 重建栈帧、重新调度
-      └─ 达到上限                                  → 禁用：置 INVALID、脱离调度
-```
+![App 崩溃重启流程](img/app-crash-restart-flow-zh.png)
 
 - 计数**按槽位累计**，重启不清零；**重新安装镜像时清零**
 - 上限也可来自设备端配置记录的 `fault_restart_max`

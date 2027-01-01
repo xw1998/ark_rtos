@@ -86,16 +86,7 @@ python tools/kconfig/genconfig.py --defconfig config/arkrtos_defconfig \
 
 单上下文模型：协议栈所有调用串行发生，泵浦集中在一条任务里。
 
-```
-arkrtcp_net_task()            (周期 = ARKRTOS_ARK_TCP_TICK_MS)
-  └─ arkrtos_arktcp_poll()
-       ├─ 循环 ≤ ARKRTOS_ARK_TCP_POLL_BUDGET(16) 次
-       │    arkrtos_net_dev_rx(buf, &len)
-       │      └─ arktcp_pbuf_alloc_ram(len) → arktcp_pbuf_copy_to(p,0,buf,len)
-       │           └─ arktcp_netif_input(netif, p)      /* 进栈 */
-       └─ arktcp_poll()                                   /* 协议栈自己的周期活 */
-          arktcp_tmr()                                   /* ARP/重传/时间轮 */
-```
+![arktcp 网络任务流程](img/arktcp-net-task-flow-zh.png)
 
 出方向反过来：协议栈要发帧时调 netif 的 `linkoutput` →
 `arkrtcp_link_output()` 把 pbuf 链拍平成连续缓冲 → `arkrtos_net_dev_tx()`。
@@ -204,11 +195,11 @@ GCC 16 下 46506 checks / 0 failures。它不进内核构建路径（`test/` 不
 
 `net` 命令（`ARKRTOS_ARK_TCP_SHELL=1` 且 `SHELL_ENABLE=1`）：
 
-```
-net            → 状态（init / tx / rx / poll 轮数 / 协议栈 rx/tx）
-net stat       → 同上
-net up         → 打印当前地址与链路状态
-```
+| 命令 | 作用 |
+| --- | --- |
+| `net` | 状态（init / tx / rx / poll 轮数 / 协议栈 rx/tx） |
+| `net stat` | 同上 |
+| `net up` | 打印当前地址与链路状态 |
 
 ## 8. 已知欠账
 

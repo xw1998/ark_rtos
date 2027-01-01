@@ -425,31 +425,7 @@ static void arkrtos_start_idle(void);
 
 ## 6. 内核启动流程
 
-```
-main()
-  │
-  ├── HAL_Init()                    # HAL 库初始化
-  ├── SystemClock_Config()          # 系统时钟配置（168MHz）
-  ├── MX_GPIO_Init()                # GPIO 初始化
-  │
-  ├── arkrtos_port_board_init()       # FPU 使能（CPACR）
-  ├── arkrtos_cfg_load()              # 加载任务配置表
-  ├── arkrtos_port_irq_init()         # NVIC 优先级分组 + PendSV/SysTick/SVC 优先级
-  │
-  ├── arkrtos_kernel_init()           # 内核子系统初始化
-  │   ├── arkrtos_event_module_init() # 事件模块
-  │   ├── arkrtos_dev_module_init()   # 设备框架
-  │   ├── arkrtos_dev_board_init()    # 注册板级驱动（ttyS0, led0）
-  │   └── arkrtos_mpu_module_init()   # MPU 初始化
-  │
-  ├── arkrtos_port_start_timer()      # 启动 SysTick 定时器
-  │
-  └── arkrtos_start_idle()            # 切换到非特权 idle 任务
-      ├── 设置 PSP 栈指针
-      ├── 配置 idle MPU 区域
-      ├── 切换到非特权模式 + PSP
-      └── WFI 等待中断
-```
+![内核启动流程](docs/img/porting-boot-flow-zh.png)
 
 ---
 
@@ -552,29 +528,7 @@ Ark RTOS 支持两种任务等待方式：
 
 ### 9.1 分层架构
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                    应用程序 (App)                        │
-│                  仅包含 arkrtos.h                          │
-├─────────────────────────────────────────────────────────┤
-│                    内核 API 层                           │
-│              arkrtos_task_wait / arkrtos_dev_open           │
-│                  (通过 SVC 调用进入内核)                  │
-├─────────────────────────────────────────────────────────┤
-│                    内核核心层                            │
-│     arkrtos_task.c / arkrtos_dev.c / arkrtos_event.c          │
-│              (架构无关，零芯片依赖)                       │
-├─────────────────────────────────────────────────────────┤
-│                    硬件抽象层                            │
-│                   arkrtos_hal.h                           │
-│            (定义 CPU/中断/定时器/上下文接口)              │
-├──────────────────────┬──────────────────────────────────┤
-│     Port 层          │          Board 层                │
-│  arkrtos_port.c        │      arkrtos_board.c               │
-│ (架构相关实现)        │    (板级初始化+设备注册)          │
-│  context_rvds.S      │      drvled.c / drvuart.c        │
-└──────────────────────┴──────────────────────────────────┘
-```
+![分层架构](docs/img/porting-layers-zh.png)
 
 ### 9.2 关键数据结构
 

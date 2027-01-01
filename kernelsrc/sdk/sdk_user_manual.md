@@ -784,18 +784,16 @@ Driver SDK 通过条件编译宏 `ARKRTOS_DRV_USER_MODE` 切换两种编译模�
 
 桥接层 `arkrtos_driver_bridge.c` 通过 `extern` 声明直接调用内核函数：
 
-```
-arkrtos_drv_register()  →  arkrtos_dev_register()    （内核函数，链接时解析）
-arkrtos_drv_unregister() →  arkrtos_dev_unregister()  （内核函数，链接时解析）
-arkrtos_drv_get_count()  →  arkrtos_dev_get_count()   （内核函数，链接时解析）
-```
+| 驱动侧 | 内核侧 | 说明 |
+| --- | --- | --- |
+| `arkrtos_drv_register()` | `arkrtos_dev_register()` | 内核函数，链接时解析 |
+| `arkrtos_drv_unregister()` | `arkrtos_dev_unregister()` | 内核函数，链接时解析 |
+| `arkrtos_drv_get_count()` | `arkrtos_dev_get_count()` | 内核函数，链接时解析 |
 
 **依赖链：**
 
-```
-arkrtos_driver_sdk.h     →  arkrtos_types.h  （SDK自包含，无MCU依赖）
-arkrtos_driver_bridge.c  →  arkrtos_driver_sdk.h  +  extern 内核函数声明
-```
+- `arkrtos_driver_sdk.h` → `arkrtos_types.h`（SDK 自包含，无 MCU 依赖）
+- `arkrtos_driver_bridge.c` → `arkrtos_driver_sdk.h` + `extern` 内核函数声明
 
 **编译配置（MDK工程）：**
 
@@ -825,9 +823,7 @@ arkrtos_driver_bridge.c  →  arkrtos_driver_sdk.h  +  extern 内核函数声明
 
 桥接层 `arkrtos_driver_bridge.c` 通过 SVC 指令陷入内核完成注册：
 
-```
-arkrtos_drv_register()  →  __svc(0x14)  →  SVC_Server  →  arkrtos_dev_register()
-```
+![SVC 0x14 注册流程](../../docs/img/driver-sdk-svc-flow-zh.png)
 
 SVC 0x14 的子功能编码：
 
@@ -845,13 +841,11 @@ SVC 0x14 的子功能编码：
 
 **依赖链：**
 
-```
-arkrtos_driver_sdk.h     →  arkrtos_types.h  （SDK自包含，无MCU依赖）
-arkrtos_driver_bridge.c  →  arkrtos_driver_sdk.h  （SVC调用，无内核依赖）
-arkrtos_drv_oslib.c      →  arkrtos_driver_sdk.h  （SVC调用，无内核依赖）
-arkrtos_drv_main.c       →  arkrtos_driver_sdk.h  （无内核依赖）
-arkrtos_drv_start.s      →  无依赖
-```
+- `arkrtos_driver_sdk.h` → `arkrtos_types.h`（SDK 自包含，无 MCU 依赖）
+- `arkrtos_driver_bridge.c` → `arkrtos_driver_sdk.h`（SVC 调用，无内核依赖）
+- `arkrtos_drv_oslib.c` → `arkrtos_driver_sdk.h`（SVC 调用，无内核依赖）
+- `arkrtos_drv_main.c` → `arkrtos_driver_sdk.h`（无内核依赖）
+- `arkrtos_drv_start.s` → 无依赖
 
 **编译配置（MDK工程）：**
 

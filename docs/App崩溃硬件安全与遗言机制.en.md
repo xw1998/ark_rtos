@@ -61,11 +61,7 @@ On the owner's death the kernel runs `drv->drv_ctrl(obj, cmd, val)` on that devi
 
 When both exist for the same device, **the owner's will runs first (channel B); only without a will is the driver callback used (channel A)**. With neither, the kernel just drops the ledger entry and counts it:
 
-```
-owner died → device has a will? → drv_ctrl(obj, will_cmd, will_val)
-                              └no→ device has a registered callback? → fn(obj, owner)
-                                                          └no→ drop entry + count (do not pretend safety)
-```
+![Owner will execution decision flow](img/device-will-flow-en.png)
 
 Reason: the will is the **concrete closing action for this device this time**, more precise than the device's default safe state; the driver callback is the factory-defined fallback. Both are **kernel-verifiable resident code**.
 
