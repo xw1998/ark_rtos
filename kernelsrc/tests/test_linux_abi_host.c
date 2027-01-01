@@ -870,6 +870,7 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_O_TRUNC           (0x200u)
 #define T_O_DIRECTORY       (0x10000u)
 #define T_O_TMPFILE         (0x400000u)
+#define T_O_NOFOLLOW        (0x20000u)
 /* fcntl(25) 的 cmd 与 FD_CLOEXEC（与 asm-generic 的号另写一份，理由同号表）。 */
 #define T_F_DUPFD           (0u)
 #define T_F_GETFD           (1u)
@@ -1028,6 +1029,17 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_AT_FDCWD          (-100L)
 #define T_AT_REMOVEDIR      (0x200L)
 #define T_AT_EMPTY_PATH     (0x1000L)
+#define T_AT_SYMLINK_NOFOLLOW (0x100L)
+#define T_AT_SYMLINK_FOLLOW (0x400L)
+#define T_ST_IFREG          (0x8000u)
+#define T_ST_IFDIR          (0x4000u)
+#define T_ST_IFCHR          (0x2000u)
+#define T_ST_IFIFO          (0x1000u)
+#define T_ST_IFBLK          (0x6000u)
+#define T_ST_IFLNK          (0xA000u)
+#define T_ST_IFSOCK         (0xC000u)
+#define T_ST_0644           (0x01A4u)
+#define T_ST_0755           (0x01EDu)
 #define T_F_OK              (0L)
 #define T_X_OK              (1L)
 #define T_W_OK              (2L)
@@ -1308,6 +1320,10 @@ static unsigned long long t_st_tail(uint32 off) { return (unsigned long long)u_g
 static unsigned long long t_st_ino(uint32 off) { return u_get64(off + 8u); }
 static unsigned long long t_st_unused(uint32 off) { return u_get64(off + 120u); }
 #endif
+
+/* T141：st_mode / st_nlink 在 LP64 与 ARM64 两种布局里偏移相同（16/20）。 */
+static unsigned long long t_st_mode(uint32 off) { return (unsigned long long)u_get32(off + 16u); }
+static unsigned long long t_st_nlink(uint32 off) { return (unsigned long long)u_get32(off + 20u); }
 
 /* T119：st_ino 是「规范化绝对路径的 FNV-1a 64 哈希」（0 改 1），测试这边
  * 独立复算同一算式，不从被测实现里取值。 */
@@ -2164,6 +2180,12 @@ static uint32 g_stat_uid;
 static uint32 g_stat_gid;
 static uint32 g_stat_mtime;
 static char   g_stat_path[64];
+static unsigned long long g_stat_ino;
+static uint32 g_stat_rdev;
+static uint32 g_stat_nlink;
+static int    g_lstat_use;
+static int32  g_lstat_rc;
+static uint32 g_lstat_mode;
 
 /* T86：按路径的 VFS 规则表（AF_UNIX bind/connect 的 VFS 判定用）。
  * 命中规则时覆盖默认的 g_stat_*；不命中回退旧口径。规则表为 0 时与旧行为
@@ -2231,7 +2253,8 @@ static void stub_stat_record(const char *path)
     g_stat_path[n] = 0;
 }
 
-int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+static int32 stub_meta_fill(const char *path, arkrtos_vfs_app_meta_t *out,
+                            int is_lstat)
 {
     stub_stat_record(path);
     if(out == NULL)
@@ -2243,6 +2266,25 @@ int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
     out->uid = 0u;
     out->gid = 0u;
     out->mtime = 0u;
+    out->ino = 0ull;
+    out->rdev = 0u;
+    out->nlink = 0u;
+    if((is_lstat != 0) && (g_lstat_use != 0))
+    {
+        if(g_lstat_rc != 0)
+        {
+            return g_lstat_rc;
+        }
+        out->mode = g_lstat_mode;
+        out->size = g_stat_size;
+        out->uid = g_stat_uid;
+        out->gid = g_stat_gid;
+        out->mtime = g_stat_mtime;
+        out->ino = g_stat_ino;
+        out->rdev = g_stat_rdev;
+        out->nlink = g_stat_nlink;
+        return 0;
+    }
     {
         int ri = stub_stat_rule_find(path);
         if(ri >= 0)
@@ -2252,6 +2294,9 @@ int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
                 return g_stat_rules[ri].rc;
             }
             out->mode = g_stat_rules[ri].mode;
+            out->ino = g_stat_ino;
+            out->rdev = g_stat_rdev;
+            out->nlink = g_stat_nlink;
             return 0;
         }
     }
@@ -2264,7 +2309,20 @@ int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
     out->uid = g_stat_uid;
     out->gid = g_stat_gid;
     out->mtime = g_stat_mtime;
+    out->ino = g_stat_ino;
+    out->rdev = g_stat_rdev;
+    out->nlink = g_stat_nlink;
     return 0;
+}
+
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    return stub_meta_fill(path, out, 0);
+}
+
+int32 arkrtos_vfs_app_lstat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    return stub_meta_fill(path, out, 1);
 }
 
 int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
@@ -2347,6 +2405,235 @@ int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec)
     }
     g_stat_mtime = mtime_sec;
     return 0;
+}
+
+/* T141：符号链接 / 硬链接 / 特殊节点族的新门面桩。默认值对齐旧口径：
+ * - 建节点门面（symlink/link/mknod/lchown/lutimes）默认成功（g_*_rc = 0）
+ * - readlink 默认 -2（EINVAL：不是符号链接），先看 g_stat_rc（不存在优先）
+ * - ino_of 默认 -1（失败），让 getdents64 回退到 lx_ino_of 的路径哈希 */
+static int32  g_lchown_rc;
+static int32  g_lchown_calls;
+static char   g_lchown_path[64];
+static uint32 g_lchown_uid;
+static uint32 g_lchown_gid;
+
+int32 arkrtos_vfs_app_lchown(const char *path, uint32 uid, uint32 gid)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_lchown_path)) { n = sizeof(g_lchown_path) - 1u; }
+    memcpy(g_lchown_path, path, n);
+    g_lchown_path[n] = 0;
+    g_lchown_calls++;
+    g_lchown_uid = uid;
+    g_lchown_gid = gid;
+    if(g_lchown_rc != 0)
+    {
+        return g_lchown_rc;
+    }
+    g_stat_uid = uid;
+    g_stat_gid = gid;
+    return 0;
+}
+
+static int32  g_lutimes_rc;
+static int32  g_lutimes_calls;
+static char   g_lutimes_path[64];
+static uint32 g_lutimes_mtime;
+
+int32 arkrtos_vfs_app_lutimes(const char *path, uint32 mtime_sec)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_lutimes_path)) { n = sizeof(g_lutimes_path) - 1u; }
+    memcpy(g_lutimes_path, path, n);
+    g_lutimes_path[n] = 0;
+    g_lutimes_calls++;
+    g_lutimes_mtime = mtime_sec;
+    if(g_lutimes_rc != 0)
+    {
+        return g_lutimes_rc;
+    }
+    g_stat_mtime = mtime_sec;
+    return 0;
+}
+
+static int32  g_symlink_rc;
+static int32  g_symlink_calls;
+static char   g_symlink_target[64];
+static char   g_symlink_path[64];
+
+int32 arkrtos_vfs_app_symlink(const char *target, const char *linkpath)
+{
+    size_t n = strlen(target);
+
+    if(n >= sizeof(g_symlink_target)) { n = sizeof(g_symlink_target) - 1u; }
+    memcpy(g_symlink_target, target, n);
+    g_symlink_target[n] = 0;
+    n = strlen(linkpath);
+    if(n >= sizeof(g_symlink_path)) { n = sizeof(g_symlink_path) - 1u; }
+    memcpy(g_symlink_path, linkpath, n);
+    g_symlink_path[n] = 0;
+    g_symlink_calls++;
+    return g_symlink_rc;
+}
+
+static int32  g_link_rc;
+static int32  g_link_calls;
+static char   g_link_old[64];
+static char   g_link_new[64];
+static uint32 g_link_follow;
+
+int32 arkrtos_vfs_app_link(const char *old_path, const char *new_path, uint32 follow)
+{
+    size_t n = strlen(old_path);
+
+    if(n >= sizeof(g_link_old)) { n = sizeof(g_link_old) - 1u; }
+    memcpy(g_link_old, old_path, n);
+    g_link_old[n] = 0;
+    n = strlen(new_path);
+    if(n >= sizeof(g_link_new)) { n = sizeof(g_link_new) - 1u; }
+    memcpy(g_link_new, new_path, n);
+    g_link_new[n] = 0;
+    g_link_calls++;
+    g_link_follow = follow;
+    return g_link_rc;
+}
+
+static int32  g_mknod_rc;
+static int32  g_mknod_calls;
+static char   g_mknod_path[64];
+static uint32 g_mknod_mode;
+static uint32 g_mknod_rdev;
+
+int32 arkrtos_vfs_app_mknod(const char *path, uint32 mode, uint32 rdev)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_mknod_path)) { n = sizeof(g_mknod_path) - 1u; }
+    memcpy(g_mknod_path, path, n);
+    g_mknod_path[n] = 0;
+    g_mknod_calls++;
+    g_mknod_mode = mode;
+    g_mknod_rdev = rdev;
+    return g_mknod_rc;
+}
+
+static int32  g_readlink_rc = -2;
+static int32  g_readlink_calls;
+static char   g_readlink_path[64];
+static char   g_readlink_target[256];
+
+int32 arkrtos_vfs_app_readlink(const char *path, char *buf, uint32 cap,
+                               uint32 *out_len)
+{
+    size_t n = strlen(path);
+    size_t tl;
+    uint32 k;
+
+    if(n >= sizeof(g_readlink_path)) { n = sizeof(g_readlink_path) - 1u; }
+    memcpy(g_readlink_path, path, n);
+    g_readlink_path[n] = 0;
+    g_readlink_calls++;
+    if(out_len != (uint32 *)0) { *out_len = 0u; }
+    if(g_stat_rc != 0)
+    {
+        return g_stat_rc;
+    }
+    if(g_readlink_rc != 0)
+    {
+        return g_readlink_rc;
+    }
+    tl = strlen(g_readlink_target);
+    k = (uint32)tl;
+    if(k > cap) { k = cap; }
+    if(buf != (char *)0 && k > 0u)
+    {
+        memcpy(buf, g_readlink_target, (size_t)k);
+    }
+    if(out_len != (uint32 *)0) { *out_len = (uint32)tl; }
+    return 0;
+}
+
+static int32  g_ino_of_rc = -1;
+static int32  g_ino_of_calls;
+static char   g_ino_of_path[64];
+static unsigned long long g_ino_of_val;
+
+int32 arkrtos_vfs_app_ino_of(const char *path, unsigned long long *out_ino)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_ino_of_path)) { n = sizeof(g_ino_of_path) - 1u; }
+    memcpy(g_ino_of_path, path, n);
+    g_ino_of_path[n] = 0;
+    g_ino_of_calls++;
+    if(out_ino != (unsigned long long *)0) { *out_ino = 0ull; }
+    if(g_ino_of_rc != 0)
+    {
+        return g_ino_of_rc;
+    }
+    if(out_ino != (unsigned long long *)0) { *out_ino = g_ino_of_val; }
+    return 0;
+}
+
+/* T141：把上面这批新桩复位到「默认口径」，t_t141 前后各调一次，避免污染
+ * 后续的 t_cov_edges 等用例。 */
+static void __attribute__((unused)) t141_reset(void)
+{
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    g_stat_mtime = 0u;
+    g_stat_ino = 0ull;
+    g_stat_rdev = 0u;
+    g_stat_nlink = 0u;
+    g_lstat_use = 0;
+    g_lstat_rc = 0;
+    g_lstat_mode = 0u;
+    stub_stat_rule_clear();
+    g_meta_rc = 0;
+    g_chmod_calls = 0;
+    g_chown_calls = 0;
+    g_utimes_calls = 0;
+    g_meta_path[0] = 0;
+    g_meta_mode = 0u;
+    g_meta_uid = 0u;
+    g_meta_gid = 0u;
+    g_meta_mtime = 0u;
+    g_lchown_rc = 0;
+    g_lchown_calls = 0;
+    g_lchown_path[0] = 0;
+    g_lchown_uid = 0u;
+    g_lchown_gid = 0u;
+    g_lutimes_rc = 0;
+    g_lutimes_calls = 0;
+    g_lutimes_path[0] = 0;
+    g_lutimes_mtime = 0u;
+    g_symlink_rc = 0;
+    g_symlink_calls = 0;
+    g_symlink_target[0] = 0;
+    g_symlink_path[0] = 0;
+    g_link_rc = 0;
+    g_link_calls = 0;
+    g_link_old[0] = 0;
+    g_link_new[0] = 0;
+    g_link_follow = 0u;
+    g_mknod_rc = 0;
+    g_mknod_calls = 0;
+    g_mknod_path[0] = 0;
+    g_mknod_mode = 0u;
+    g_mknod_rdev = 0u;
+    g_readlink_rc = -2;
+    g_readlink_calls = 0;
+    g_readlink_path[0] = 0;
+    g_readlink_target[0] = 0;
+    g_ino_of_rc = -1;
+    g_ino_of_calls = 0;
+    g_ino_of_path[0] = 0;
+    g_ino_of_val = 0ull;
 }
 
 static uint8  g_file[4096];
@@ -12939,11 +13226,6 @@ static void t_readv_writev(t_ctx *c)
  *   3) 元数据改动落到哪个 VFS 门面、VFS 错误码翻成哪个 errno、access 的三条
  *      判据（W 恒拒、X 看执行位、R 只看存在）与 umask 只记账。
  */
-#define T_ST_IFREG          (0x8000u)
-#define T_ST_IFDIR          (0x4000u)
-#define T_ST_IFCHR          (0x2000u)
-#define T_ST_0644           (0x01A4u)
-#define T_ST_0755           (0x01EDu)
 
 /* T2f（2026-12-11）：号表收口那一批「真做」的语义 + 表态表的四档 errno。
  *
@@ -13090,29 +13372,39 @@ static void t_compat_t2f(t_ctx *c)
     (void)call(c, T_NR_SETHOSTNAME, 0UL, 0UL, 0UL, 0UL);
     (void)call(c, T_NR_SETDOMAINNAME, 0UL, 0UL, 0UL, 0UL);
 
-    /* ---------------- 只读卷上的建节点 ---------------- */
+    /* ---------------- T141：建节点 / 链接 / 特殊文件（mknodat/symlinkat/linkat） ---------------- */
+    t141_reset();
     u_put_str(T_PATH_OFF, "/a.txt");
     (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                0x2000UL, 0UL);
-    ck_ret(c, -T_EEXIST, "mknodat 目标已存在 → -EEXIST（先于 EROFS）");
-    g_stat_rc = -1;
+    ck_ret(c, 0, "mknodat 字符设备 → app_mknod 成功回 0");
+    ck_u((unsigned long)g_mknod_calls, 1u, "mknodat 走 app_mknod 一次");
+    ck_u((unsigned long)g_mknod_mode, 0x2000UL, "mknodat mode 原样透传（IFCHR）");
+    ck_u((unsigned long)g_mknod_rdev, 0UL, "mknodat rdev 透传 0");
+    ck(strcmp(g_mknod_path, "/a.txt") == 0, "mknodat 路径透传");
+    g_mknod_rc = -9;
     (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                0x2000UL, 0UL);
-    ck_ret(c, -T_EROFS, "mknodat 新名字 → -EROFS");
+    ck_ret(c, -T_EROFS, "mknodat VFS 只读 → -EROFS");
+    g_mknod_rc = 0;
     u_put_str(T_PATH_OFF, "tgt");
+    g_symlink_rc = -9;
     (void)call(c, T_NR_SYMLINKAT, u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
                u_ptr(T_PATH_OFF), 0UL);
-    ck_ret(c, -T_EROFS, "symlinkat 新名字 → -EROFS");
+    ck_ret(c, -T_EROFS, "symlinkat VFS 只读 → -EROFS");
+    g_symlink_rc = 0;
     (void)call(c, T_NR_SYMLINKAT, 0UL, (unsigned long)T_AT_FDCWD,
                u_ptr(T_PATH_OFF), 0UL);
     ck_ret(c, -T_EFAULT, "symlinkat 空目标 → -EFAULT");
+    g_link_rc = -9;
     (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                 (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
-    ck_ret(c, -T_EROFS, "linkat 新名字 → -EROFS");
+    ck_ret(c, -T_EROFS, "linkat VFS 只读 → -EROFS");
+    g_link_rc = 0;
     (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                 (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0x2UL);
     ck_ret(c, -T_EINVAL, "linkat 未知 flags → -EINVAL");
-    g_stat_rc = 0;
+    t141_reset();
 
     /* ------------- T2f 补：目录 fd 上的定位写（Linux 判序 EISDIR） -------- */
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
@@ -13776,7 +14068,7 @@ static void t_meta_edges(t_ctx *c)
     g_dir_close_calls = 0;
     g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
     g_dir_set(1u, "dev", (uint32)(T_ST_IFCHR | 0x1B6u), 0u);
-    g_dir_set(2u, "weird", 0x1000u, 0u);      /* FIFO：dt_of 的 default */
+    g_dir_set(2u, "weird", 0x5000u, 0u);      /* 未知类型：dt_of 的 default */
     u_put_str(T_PATH_OFF, "/dir");
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, 3, "getdents 边界用例打开目录 fd 3");
@@ -31845,7 +32137,8 @@ static void t_t55(t_ctx *c)
 
     /* ================= F. SYMLINKAT(38) ================= */
     fresh(c);
-    g_stat_rc = -1;
+    t141_reset();
+    g_symlink_rc = -9;
     g_stat_size = 64u;
     g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
     fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
@@ -31858,16 +32151,29 @@ static void t_t55(t_ctx *c)
                    u_ptr(T55_PATH_OFF), 0u,
                    0x5551ull, 0u, 0u, 0u, 0u, &ud);
     ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
-         "T55 F: SYMLINKAT 目标不存在 -> -EROFS");
+         "T55 F: SYMLINKAT VFS 只读 -> -EROFS");
     ck(ud == 0x5551ull, "T55 F: SYMLINKAT CQE.user_data 回显");
+    ck_u((unsigned long)g_symlink_calls, 1u,
+         "T55 F: SYMLINKAT 走 app_symlink 一次");
+    ck(strcmp(g_symlink_target, "/t55tg") == 0,
+       "T55 F: SYMLINKAT target 透传");
+    ck(strcmp(g_symlink_path, "/t55lnk") == 0,
+       "T55 F: SYMLINKAT linkpath 透传");
 
-    g_stat_rc = 0;
+    g_symlink_rc = -7;
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
                    (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
                    u_ptr(T55_PATH_OFF), 0u,
                    0x5552ull, 0u, 0u, 0u, 0u, &ud);
     ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
-         "T55 F: SYMLINKAT 目标已存在 -> -EEXIST");
+         "T55 F: SYMLINKAT 名字已占用 -> -EEXIST");
+
+    g_symlink_rc = 0;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5552ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 F: SYMLINKAT 成功回 0");
 
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
                    (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
@@ -31923,7 +32229,8 @@ static void t_t55(t_ctx *c)
 
     /* ================= G. LINKAT(39) ================= */
     fresh(c);
-    g_stat_rc = -1;
+    t141_reset();
+    g_link_rc = -9;
     g_stat_size = 64u;
     g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
     fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
@@ -31936,10 +32243,14 @@ static void t_t55(t_ctx *c)
                    u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
                    0x5561ull, 0u, 0u, 0u, 0u, &ud);
     ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
-         "T55 G: LINKAT 新名不存在 -> -EROFS");
+         "T55 G: LINKAT VFS 只读 -> -EROFS");
     ck(ud == 0x5561ull, "T55 G: LINKAT CQE.user_data 回显");
+    ck_u((unsigned long)g_link_calls, 1u, "T55 G: LINKAT 走 app_link 一次");
+    ck(strcmp(g_link_old, "/t55old") == 0, "T55 G: LINKAT oldpath 透传");
+    ck(strcmp(g_link_new, "/t55new") == 0, "T55 G: LINKAT newpath 透传");
+    ck_u((unsigned long)g_link_follow, 0u, "T55 G: LINKAT 默认不跟随");
 
-    g_stat_rc = 0;
+    g_link_rc = -7;
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
                    (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
                    u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
@@ -31947,20 +32258,21 @@ static void t_t55(t_ctx *c)
     ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
          "T55 G: LINKAT 新名已存在 -> -EEXIST");
 
-    g_stat_rc = -1;
+    g_link_rc = 0;
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
                    (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
                    u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
                    0x5563ull, 0u, 0u, 0u, 0x400u, &ud);
-    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
-         "T55 G: LINKAT flags=AT_SYMLINK_FOLLOW 接受 -> -EROFS");
-    g_stat_rc = 0;
+    ck_u((unsigned long)r, 0u,
+         "T55 G: LINKAT flags=AT_SYMLINK_FOLLOW 成功回 0");
+    ck_u((unsigned long)g_link_follow, 1u,
+         "T55 G: LINKAT AT_SYMLINK_FOLLOW 透传 follow=1");
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
                    (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
                    u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
                    0x5564ull, 0u, 0u, 0u, 0x400u, &ud);
-    ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
-         "T55 G: LINKAT flags=AT_SYMLINK_FOLLOW 已存在 -> -EEXIST");
+    ck_u((unsigned long)r, 0u,
+         "T55 G: LINKAT flags=AT_SYMLINK_FOLLOW 再次成功回 0");
 
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
                    (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
@@ -86512,6 +86824,557 @@ static void t_t133(t_ctx *c)
     g_file_len = (save_flen < 16u) ? 300u : save_flen;
 }
 
+/* ============================================================
+ * T141：VFS 特殊节点与元数据族（symlink / hardlink / mknod / lstat 一族）
+ *
+ * 每节先 fresh() 再 t141_reset()：桩的默认口径是「一个 0644 的普通文件、
+ * 大小 64、没有 inode 号」，用例在它上面改个别字段。布局判据：通用断言
+ * 走 t_st_*（按档选 LP64 128 字节 / ARM64 96 字节），ARM 旧号那节按固定
+ * 偏移读 64 字节的旧 struct stat —— 两套都钉住「字段落在哪」。
+ * ============================================================ */
+static void t_t141(t_ctx *c)
+{
+    static const uint32 dt_types[8][2] =
+    {
+        { T_ST_IFLNK, 10u },
+        { T_ST_IFIFO, 1u },
+        { T_ST_IFBLK, 6u },
+        { T_ST_IFSOCK, 12u },
+        { T_ST_IFCHR, 2u },
+        { T_ST_IFDIR, 4u },
+        { T_ST_IFREG, 8u },
+        { 0x5000u, 0u }
+    };
+    static const char *const dt_names[8] =
+    {
+        "l", "p", "b", "s", "c", "d", "r", "x"
+    };
+    char   t141_buf[16];
+    int    t141_base_calls;
+    int    t141_base_utimes;
+    uint32 t141_i;
+
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    g_write_rc = 0;
+
+    /* ---- 1) newfstatat：st_ino / st_nlink / st_rdev 透传，布局随档 ---- */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 12u;
+    g_stat_ino = 0x1234ull;
+    g_stat_nlink = 3u;
+    g_stat_rdev = 0x103u;
+    u_put_str(T_PATH_OFF, "/l");
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "T141 newfstatat 回 0");
+    ck_u((unsigned long)t_st_mode(T_STAT_OFF),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "T141 newfstatat st_mode");
+    ck_u((unsigned long)t_st_nlink(T_STAT_OFF), 3UL, "T141 newfstatat st_nlink 透传");
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF), 0x1234UL, "T141 newfstatat st_ino 透传");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 12UL, "T141 newfstatat st_size");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0x103UL,
+         "T141 newfstatat st_rdev 透传");
+
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 newfstatat NOFOLLOW 回 0");
+    ck_u((unsigned long)t_st_mode(T_STAT_OFF),
+         (unsigned long)(T_ST_IFLNK | 0x1FFu), "T141 newfstatat NOFOLLOW 看链接本身");
+    ck_u((unsigned long)t_st_nlink(T_STAT_OFF), 3UL,
+         "T141 newfstatat NOFOLLOW st_nlink 透传");
+
+    /* nlink == 0（没有链接数概念）按类型补：目录 2、其余 1；ino == 0 回退
+     * 路径身份 lx_ino_of(path)。 */
+    fresh(c);
+    t141_reset();
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    u_put_str(T_PATH_OFF, "/l");
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "T141 newfstatat 目录回 0");
+    ck_u((unsigned long)t_st_nlink(T_STAT_OFF), 2UL, "T141 目录缺 nlink 补 2");
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF), (unsigned long)t_ino_of("/l"),
+         "T141 缺 ino 回退路径身份");
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "T141 newfstatat 普通文件回 0");
+    ck_u((unsigned long)t_st_nlink(T_STAT_OFF), 1UL, "T141 文件缺 nlink 补 1");
+
+    /* ---- 2) ARM 旧 stat/lstat/stat64/lstat64：64 字节布局 ----
+     * 伪号 4010/4011/4013/4014 在 ARM 档经号表翻成 106/107/195/196，非 ARM
+     * 档原样进派发表 —— 两种档都走到同一份 lx_arm_stat*。 */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 12u;
+    g_stat_ino = 0x1234ull;
+    g_stat_nlink = 3u;
+    g_stat_rdev = 0x103u;
+    u_put_str(T_PATH_OFF, "/l");
+
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    (void)call(c, T_NR_ARM_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T141 ARM stat 回 0");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 8u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "T141 ARM stat st_mode@8 16 位");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 10u) & 0xFFFFu), 3UL,
+         "T141 ARM stat st_nlink@10 16 位");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 4u), 0x1234UL, "T141 ARM stat st_ino@4");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u), 0x103UL, "T141 ARM stat st_rdev@16");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 12UL, "T141 ARM stat st_size@24");
+    ck_u((unsigned long)u_get8(T_STAT_OFF + 64u), 0xAAUL,
+         "T141 ARM stat 只写 64 字节");
+
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    (void)call(c, T_NR_ARM_LSTAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T141 ARM lstat 回 0");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 8u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFLNK | 0x1FFu), "T141 ARM lstat st_mode 看链接本身");
+    ck_u((unsigned long)(u_get32(T_STAT_OFF + 10u) & 0xFFFFu), 3UL,
+         "T141 ARM lstat st_nlink");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 4u), 0x1234UL, "T141 ARM lstat st_ino");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 24u), 12UL, "T141 ARM lstat st_size");
+
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    (void)call(c, T_NR_ARM_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T141 ARM stat64 回 0");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "T141 ARM stat64 st_mode@16");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 20u), 3UL, "T141 ARM stat64 st_nlink@20");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u), 0x1234UL, "T141 ARM stat64 st_ino@88");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 12UL, "T141 ARM stat64 st_size@44");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0x103UL, "T141 ARM stat64 st_rdev@32");
+    ck_u((unsigned long)u_get8(T_STAT_OFF + 96u), 0xAAUL,
+         "T141 ARM stat64 只写 96 字节");
+
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    (void)call(c, T_NR_ARM_LSTAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T141 ARM lstat64 回 0");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFLNK | 0x1FFu), "T141 ARM lstat64 st_mode 看链接本身");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u), 0x1234UL, "T141 ARM lstat64 st_ino");
+    ck_u((unsigned long)u_get8(T_STAT_OFF + 96u), 0xAAUL,
+         "T141 ARM lstat64 只写 96 字节");
+
+    /* ---- 3) statx：stx_nlink 有来源才置 STATX_NLINK，mode 随 NOFOLLOW ---- */
+    fresh(c);
+    t141_reset();
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 64u;
+    g_stat_nlink = 3u;
+    g_stat_ino = 0x5678ull;
+    u_put_str(T_PATH_OFF, "/f");
+    memset(&g_user[T_DATA_OFF], 0, 160u);
+    (void)call5(c, T_NR_STATX, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0UL, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T141 statx 回 0");
+    ck((u_get32(T_DATA_OFF) & 4u) != 0u, "T141 statx nlink 非 0 置 STATX_NLINK");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + 16u), 3UL, "T141 statx stx_nlink");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 32u), 0x5678UL, "T141 statx stx_ino");
+    ck_u((unsigned long)(u_get32(T_DATA_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "T141 statx stx_mode");
+
+    g_stat_nlink = 0u;
+    (void)call5(c, T_NR_STATX, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                0UL, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T141 statx nlink=0 回 0");
+    ck((u_get32(T_DATA_OFF) & 4u) == 0u, "T141 statx nlink=0 不置 STATX_NLINK");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + 16u), 0UL,
+         "T141 statx nlink=0 不编一个 1");
+
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    (void)call5(c, T_NR_STATX, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_SYMLINK_NOFOLLOW, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T141 statx NOFOLLOW 回 0");
+    ck_u((unsigned long)(u_get32(T_DATA_OFF + 28u) & 0xFFFFu),
+         (unsigned long)(T_ST_IFLNK | 0x1FFu),
+         "T141 statx NOFOLLOW stx_mode 看链接本身");
+
+    /* ---- 4) openat O_NOFOLLOW：末级是链接回 -ELOOP，不是链接照常打开 ---- */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 0u;
+    u_put_str(T_PATH_OFF, "/l");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDONLY | T_O_NOFOLLOW), 0UL);
+    ck_ret(c, -T_ELOOP, "T141 openat O_NOFOLLOW 链接回 -ELOOP");
+    g_lstat_use = 0;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_RDONLY | T_O_NOFOLLOW), 0UL);
+    ck_ret(c, 3, "T141 openat O_NOFOLLOW 普通文件照常打开");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T141 close 回 0");
+
+    /* ---- 5) O_CREAT|O_EXCL 遇悬空链接：-EEXIST；不带 O_EXCL 按目标建 ---- */
+    fresh(c);
+    t141_reset();
+    g_stat_rc = -1;
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_write_rc = 0;
+    u_put_str(T_PATH_OFF, "/dangling");
+    t141_base_calls = g_write_calls;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_WRONLY | T_O_CREAT | 0x80u), 0UL);
+    ck_ret(c, -T_EEXIST, "T141 openat O_CREAT|O_EXCL 悬空链接回 -EEXIST");
+    ck(g_write_calls == t141_base_calls, "T141 O_EXCL 不落盘建文件");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_WRONLY | T_O_CREAT), 0UL);
+    ck_ret(c, 3, "T141 openat O_CREAT 悬空链接按目标建");
+    ck(g_write_calls == (t141_base_calls + 1), "T141 O_CREAT 建空文件写一次");
+    ck(strcmp(g_write_path, "/dangling") == 0, "T141 建的是链接目标名");
+    ck_u((unsigned long)g_wlen, 0UL, "T141 建空文件长度 0");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T141 close 回 0");
+
+    /* ---- 6) getdents64：d_ino 走 VFS 身份、d_type 按类型、游标可重读 ---- */
+    fresh(c);
+    t141_reset();
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_stat_size = 0u;
+    g_dir_open_rc = 0;
+    g_dir_count = 1u;
+    g_dir_cursor = 0u;
+    g_dir_close_calls = 0;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T141 打开目录得 fd 3");
+
+    g_ino_of_rc = 0;
+    g_ino_of_val = 0xABCDull;
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 32, "T141 getdents64 一条 a.txt 回 32");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF), 0xABCDUL,
+         "T141 getdents64 d_ino 走 VFS 身份");
+    ck(strcmp(g_ino_of_path, "/dir/a.txt") == 0, "T141 按目录+名字问 inode");
+    ck_u((unsigned long)u_get8(T_DIRENT_OFF + 18u), 8u, "T141 getdents64 d_type=DT_REG");
+    ck_u((unsigned long)(u_get32(T_DIRENT_OFF + 16u) & 0xFFFFu), 32UL,
+         "T141 getdents64 d_reclen=32");
+    ck(strcmp((const char *)&g_user[T_DIRENT_OFF + 19u], "a.txt") == 0,
+       "T141 getdents64 d_name 从偏移 19 起");
+
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T141 目录 lseek SEEK_SET 0 回 0");
+    g_ino_of_rc = -1;
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 32, "T141 getdents64 重读仍回 32");
+    ck(u_get64(T_DIRENT_OFF) == t_ino_of("/dir/a.txt"),
+       "T141 问不到 inode 回退路径哈希");
+
+    g_dir_close_calls = 0;
+    for(t141_i = 0u; t141_i < 8u; t141_i++)
+    {
+        g_dir_count = 1u;
+        g_dir_set(0u, dt_names[t141_i], dt_types[t141_i][0], 0u);
+        (void)call(c, T_NR_LSEEK, 3UL, 0UL, T_SEEK_SET, 0UL);
+        memset(&g_user[T_DIRENT_OFF], 0, 256u);
+        (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+        ck_ret(c, 24, "T141 getdents64 单字符名 reclen=24");
+        ck_u((unsigned long)u_get8(T_DIRENT_OFF + 18u),
+             (unsigned long)dt_types[t141_i][1], "T141 getdents64 d_type");
+    }
+    ck_u((unsigned long)g_dir_close_calls, 8UL,
+         "T141 getdents64 每次打开/关闭一次目录句柄");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T141 close 目录 fd 回 0");
+
+    /* ---- 7) fchownat NOFOLLOW：改链接自己（lchown 口径） ---- */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/l");
+    (void)calln5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                 7UL, 8UL, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 fchownat NOFOLLOW 回 0");
+    ck(g_lchown_calls == 1, "T141 fchownat NOFOLLOW 走 lchown");
+    ck(g_chown_calls == 0, "T141 fchownat NOFOLLOW 不跟随");
+    ck(strcmp(g_lchown_path, "/l") == 0, "T141 lchown 路径");
+    ck_u((unsigned long)g_lchown_uid, 7UL, "T141 lchown uid");
+    ck_u((unsigned long)g_lchown_gid, 8UL, "T141 lchown gid");
+    g_lchown_rc = -9;
+    (void)calln5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                 7UL, 8UL, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, -T_EROFS, "T141 lchown 只读映射回 -EROFS");
+    ck(g_lchown_calls == 2, "T141 lchown 再调一次");
+    (void)calln5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                 7UL, 8UL, 0x2000UL);
+    ck_ret(c, -T_EINVAL, "T141 fchownat 未知 flags 回 -EINVAL");
+    ck(g_lchown_calls == 2, "T141 未知 flags 不进 VFS");
+
+    /* ---- 8) utimensat NOFOLLOW：改链接自己的时间；UTIME_OMIT 只探存在 ---- */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/l");
+    t_ts_put(T_TIME_OFF, 100LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 200LL, 0LL);
+    t141_base_utimes = (int)g_utimes_calls;
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 utimensat NOFOLLOW 回 0");
+    ck(g_lutimes_calls == 1, "T141 utimensat NOFOLLOW 走 lutimes");
+    ck((int)g_utimes_calls == t141_base_utimes, "T141 utimensat NOFOLLOW 不碰跟随口");
+    ck(strcmp(g_lutimes_path, "/l") == 0, "T141 lutimes 路径");
+    ck_u((unsigned long)g_lutimes_mtime, 200UL, "T141 lutimes 写的是 mtime 那格");
+
+    t_ts_put(T_TIME_OFF, 0LL, 0LL);
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 0LL, (long long)T_UTIME_OMIT);
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 utimensat UTIME_OMIT 回 0");
+    ck(g_lutimes_calls == 1, "T141 UTIME_OMIT 不写时间");
+    g_lstat_rc = -1;
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, -T_ENOENT, "T141 utimensat UTIME_OMIT 仍探存在");
+    g_lstat_rc = 0;
+    t_ts_put(T_TIME_OFF + T_TS_NAT, 200LL, 0LL);
+    g_lutimes_rc = -9;
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, -T_EROFS, "T141 lutimes 只读映射回 -EROFS");
+    ck(g_lutimes_calls == 2, "T141 lutimes 再调一次");
+
+    /* ---- 9) fchmodat2 NOFOLLOW：链接本身不可 chmod -> -EOPNOTSUPP ---- */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/l");
+    (void)call(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0640UL, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, -T_EOPNOTSUPP, "T141 fchmodat2 NOFOLLOW 链接回 -EOPNOTSUPP");
+    ck(g_chmod_calls == 0, "T141 链接 chmod 不进 VFS");
+    g_lstat_use = 0;
+    (void)call(c, T_NR_FCHMODAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0640UL, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 fchmodat2 NOFOLLOW 普通文件回 0");
+    ck(g_chmod_calls == 1, "T141 普通文件 chmod 进 VFS");
+    ck_u((unsigned long)g_meta_mode, 0640UL, "T141 chmod 模式透传");
+
+    /* ---- 10) openat2 RESOLVE_NO_SYMLINKS：路径里有链接 -> -ELOOP ---- */
+    fresh(c);
+    t141_reset();
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 0u;
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    u_put_str(T_PATH_OFF, "/l");
+    u_put64(T_DATA_OFF, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put64(T_DATA_OFF + 16u, 4ull);
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_ELOOP, "T141 openat2 RESOLVE_NO_SYMLINKS 链接回 -ELOOP");
+    g_lstat_use = 0;
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, 3, "T141 openat2 RESOLVE_NO_SYMLINKS 普通文件照常打开");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T141 close 回 0");
+
+    /* ---- 11) linkat / symlinkat / readlinkat ---- */
+    fresh(c);
+    t141_reset();
+    u_put_str(T_PATH_OFF, "/old");
+    u_put_str(T_DATA_OFF, "/new");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_DATA_OFF),
+                (unsigned long)T_AT_SYMLINK_FOLLOW);
+    ck_ret(c, 0, "T141 linkat 回 0");
+    ck(g_link_calls == 1, "T141 linkat 进 VFS 一次");
+    ck_u((unsigned long)g_link_follow, 1UL, "T141 linkat AT_SYMLINK_FOLLOW 透传");
+    ck(strcmp(g_link_old, "/old") == 0, "T141 linkat 旧路径");
+    ck(strcmp(g_link_new, "/new") == 0, "T141 linkat 新路径");
+    g_link_rc = -18;
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EXDEV, "T141 linkat 跨挂载回 -EXDEV");
+    ck_u((unsigned long)g_link_follow, 0UL, "T141 linkat 不带 FOLLOW 为 0");
+    ck(g_link_calls == 2, "T141 linkat 再调一次");
+
+    g_symlink_rc = 0;
+    u_put_str(T_PATH_OFF, "/target");
+    u_put_str(T_DATA_OFF, "/newlink");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "T141 symlinkat 回 0");
+    ck(g_symlink_calls == 1, "T141 symlinkat 进 VFS 一次");
+    ck(strcmp(g_symlink_target, "/target") == 0, "T141 symlinkat target 透传");
+    ck(strcmp(g_symlink_path, "/newlink") == 0, "T141 symlinkat linkpath 透传");
+    g_symlink_rc = -7;
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EEXIST, "T141 symlinkat 名字已占用回 -EEXIST");
+    ck(g_symlink_calls == 2, "T141 symlinkat 再调一次");
+
+    g_readlink_rc = 0;
+    g_stat_rc = 0;
+    u_put_str(T_PATH_OFF, "/l");
+    memcpy(g_readlink_target, "/target", sizeof("/target"));
+    memset(&g_user[T_DATA_OFF], 0, 64u);
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, 7, "T141 readlinkat 回链接文本长度 7");
+    u_get(T_DATA_OFF, t141_buf, 8u);
+    ck(strcmp(t141_buf, "/target") == 0, "T141 readlinkat 文本写进用户缓冲");
+    ck(strcmp(g_readlink_path, "/l") == 0, "T141 readlinkat 路径透传");
+    memset(&g_user[T_DATA_OFF], 0, 64u);
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 3UL);
+    ck_ret(c, 3, "T141 readlinkat 截断回 bufsiz");
+    u_get(T_DATA_OFF, t141_buf, 4u);
+    ck(strncmp(t141_buf, "/ta", 3u) == 0, "T141 readlinkat 只拷前 3 字节");
+    ck_u((unsigned long)u_get8(T_DATA_OFF + 3u), 0UL,
+         "T141 readlinkat 不补结尾 0");
+    g_readlink_rc = -2;
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, -T_EINVAL, "T141 readlinkat 非链接回 -EINVAL");
+
+    /* ---- 12) faccessat2 NOFOLLOW：链接本身恒可访问 ---- */
+    fresh(c);
+    t141_reset();
+    g_lstat_use = 1;
+    g_lstat_rc = 0;
+    g_lstat_mode = (uint32)(T_ST_IFLNK | 0x1FFu);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/l");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 faccessat2 NOFOLLOW 链接回 0");
+    g_lstat_use = 0;
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, 0, "T141 faccessat2 NOFOLLOW 普通文件回 0");
+    g_lstat_use = 1;
+    g_lstat_rc = -1;
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, (unsigned long)T_AT_SYMLINK_NOFOLLOW);
+    ck_ret(c, -T_ENOENT, "T141 faccessat2 NOFOLLOW 不存在回 -ENOENT");
+
+    /* ---- 13) mknodat + umask：节点类型透传、权限按 umask 裁 ---- */
+    fresh(c);
+    t141_reset();
+    stub_sock_clear();
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 0u;
+    g_write_rc = 0;
+    u_put_str(T_PATH_OFF, "/node");
+    (void)call(c, T_NR_UMASK, 022UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T141 umask 022 回旧值 0");
+
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFCHR | 0666u), 0x103UL);
+    ck_ret(c, 0, "T141 mknodat 字符设备回 0");
+    ck(g_mknod_calls == 1, "T141 mknodat 进 VFS 一次");
+    ck(strcmp(g_mknod_path, "/node") == 0, "T141 mknodat 路径透传");
+    ck_u((unsigned long)g_mknod_mode, (unsigned long)(T_ST_IFCHR | 0644u),
+         "T141 mknodat 字符设备 mode 按 umask 裁成 0644");
+    ck_u((unsigned long)g_mknod_rdev, 0x103UL, "T141 mknodat rdev 透传");
+
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFIFO | 0666u), 0UL);
+    ck_ret(c, 0, "T141 mknodat FIFO 回 0");
+    ck_u((unsigned long)g_mknod_mode, (unsigned long)(T_ST_IFIFO | 0644u),
+         "T141 mknodat FIFO mode");
+
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFBLK | 0600u), 0x800UL);
+    ck_ret(c, 0, "T141 mknodat 块设备回 0");
+    ck(g_mknod_calls == 3, "T141 mknodat 累计三次");
+    ck_u((unsigned long)g_mknod_mode, (unsigned long)(T_ST_IFBLK | 0600u),
+         "T141 mknodat 块设备 mode 0600 不被 umask 动");
+    ck_u((unsigned long)g_mknod_rdev, 0x800UL, "T141 mknodat 块设备 rdev");
+
+    (void)call(c, T_NR_MKNODAT, 0UL, 0UL, 0x5000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T141 mknodat 未知类型回 -EINVAL");
+    ck(g_mknod_calls == 3, "T141 类型检查先于路径拷贝");
+
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFREG | 0666u), 0UL);
+    ck_ret(c, -T_EEXIST, "T141 mknodat 普通文件已存在回 -EEXIST");
+    ck(g_mknod_calls == 3, "T141 已存在不建节点");
+
+    g_stat_rc = -1;
+    t141_base_calls = g_write_calls;
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFREG | 0666u), 0UL);
+    ck_ret(c, 0, "T141 mknodat 建普通文件回 0");
+    ck(g_write_calls == (t141_base_calls + 1), "T141 mknodat 普通文件建空文件");
+    ck(strcmp(g_write_path, "/node") == 0, "T141 mknodat 建的是 /node");
+    ck(g_chmod_calls == 1, "T141 mknodat 普通文件补一次 chmod");
+    ck_u((unsigned long)g_meta_mode, 0644UL, "T141 mknodat 普通文件权限 0644");
+
+    g_stat_rc = -1;
+    t141_base_calls = g_write_calls;
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "T141 mknodat mode=0 按普通文件建");
+    ck(g_write_calls == (t141_base_calls + 1), "T141 mknodat mode=0 建空文件");
+    ck(g_chmod_calls == 1, "T141 mknodat 权限 0 不补 chmod");
+
+    t141_reset();
+    stub_sock_clear();
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    stub_stat_rule_add("/", 0, (uint32)(T_ST_IFDIR | T_ST_0755));
+    stub_stat_rule_add("/s", -1, 0u);
+    u_put_str(T_PATH_OFF, "/s");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_IFSOCK | 0777u), 0UL);
+    ck_ret(c, 0, "T141 mknodat socket 节点回 0");
+    ck(g_sock_bind_calls == 1, "T141 mknodat socket 走 sock_bind");
+    ck(strcmp(g_sock_last, "/s") == 0, "T141 mknodat socket 路径");
+    ck_u((unsigned long)g_sock_count, 1UL, "T141 socket 节点入表");
+    ck(g_chmod_calls == 1, "T141 mknodat socket 补一次 chmod");
+    ck_u((unsigned long)g_meta_mode, 0755UL, "T141 mknodat socket 权限按 umask 裁");
+
+    (void)call(c, T_NR_UMASK, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 18, "T141 umask 0 回旧值 022（18）");
+
+    t141_reset();
+    stub_sock_clear();
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    g_write_rc = 0;
+}
+
 int main(void)
 {
     t_ctx c;
@@ -86711,6 +87574,7 @@ int main(void)
     t_t40_off(&c);
 #endif
     t_siginfo(&c);
+    t_t141(&c);
     t_cov_edges(&c);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     t_filemap(&c);

@@ -306,9 +306,12 @@ const char *arkrtos_vfs_error_name(int32 rc);
 #define ARKRTOS_VFS_O_DIRECTORY  (0x0020u)
 
 /** @brief stat 的文件类型位，与 POSIX 的 S_IFMT 同形，映射到 ARK_S_IF*。 */
+#define ARKRTOS_VFS_S_IFIFO      (0x1000u)
 #define ARKRTOS_VFS_S_IFCHR      (0x2000u)
 #define ARKRTOS_VFS_S_IFDIR      (0x4000u)
+#define ARKRTOS_VFS_S_IFBLK      (0x6000u)
 #define ARKRTOS_VFS_S_IFREG      (0x8000u)
+#define ARKRTOS_VFS_S_IFLNK      (0xA000u)
 #define ARKRTOS_VFS_S_IFSOCK     (0xC000u)
 #define ARKRTOS_VFS_S_IFMT       (0xF000u)
 
@@ -411,10 +414,12 @@ typedef struct
 int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out);
 
 /**
-* @brief 一个路径的完整元数据，字段与 POSIX stat 对齐（缺 inode 与 atime）。
+* @brief 一个路径的完整元数据，字段与 POSIX stat 对齐（缺 atime/ctime）。
 * @note  mtime 的口径是「开机以来的秒数」，不是墙钟：本机没有 RTC 也没有
 *        epoch，能排序两次改动，说不出它们发生在什么时候。0 表示「这个
 *        文件系统不存时间」，不是「1970-01-01」。
+*        ino 是核心按路径算出的 inode 身份（与 linux_abi 的 st_ino 同值）：
+*        同一 inode 的硬链接报同一个数；符号链接自己的 lstat 报自己的数。
 */
 typedef struct
 {
@@ -423,16 +428,78 @@ typedef struct
     uint32 uid;     /**< 数字属主                               */
     uint32 gid;     /**< 数字属组                               */
     uint32 mtime;   /**< 秒；0 = 不存时间                        */
+    unsigned long long ino; /**< inode 身份；0 = 无路径身份（匿名对象） */
+    uint32 rdev;    /**< 设备号（IFCHR/IFBLK 有意义，其余 0）   */
+    uint32 nlink;   /**< 硬链接数（目录至少 2）                 */
 } arkrtos_vfs_app_meta_t;
 
 /**
-* @brief 按路径取完整元数据（不打开）。
+* @brief 按路径取完整元数据（不打开），末级符号链接会被跟随。
 * @return 0=成功；ARK_E_INVAL 参数非法或 VFS 未初始化；ARK_E_NOENT 不存在；
 *         其余为下层错误码
 * @note  与 app_stat 是同一份数据的两种宽度：那个只要大小/类型，这个连
-*        权限位、属主、时间一起给。实现上 app_stat 就是它的薄封装。
+*        权限位、属主、时间、inode、硬链接数一起给。实现上 app_stat 就是
+*        它的薄封装。
 */
 int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out);
+
+/**
+* @brief 同 app_stat_meta，但**不跟随**末级符号链接（lstat 语义）。
+* @note  对符号链接本身，mode 报 ARKRTOS_VFS_S_IFLNK，size 是链接文本长度；
+*        硬链接别名仍报共享 inode 的元数据（硬链接是同一个 inode）。
+*/
+int32 arkrtos_vfs_app_lstat_meta(const char *path, arkrtos_vfs_app_meta_t *out);
+
+/**
+* @brief 取一个路径条目的 inode 号（lstat 语义，不跟随末级符号链接）。
+* @param out_ino 输出；失败时置 0
+* @return 0=成功；负值为 ark_vfs 错误码
+* @note  getdents64 的 d_ino 用它：同一 inode 的硬链接 d_ino 相同，符号链接
+*        报链接自己的 inode。
+*/
+int32 arkrtos_vfs_app_ino_of(const char *path, unsigned long long *out_ino);
+
+/**
+* @brief 读一个符号链接的文本（readlink 的内核侧）。
+* @param buf    输出缓冲（不加结尾 0，与 readlink(2) 同义）
+* @param cap    缓冲长度
+* @param out_len 收链接文本的完整长度（可 NULL）；截断时它仍报全长
+* @return 0=成功；ARK_E_INVAL 不是符号链接或参数非法；ARK_E_NOENT 不存在；
+*         其余为下层错误码
+*/
+int32 arkrtos_vfs_app_readlink(const char *path, char *buf, uint32 cap,
+                             uint32 *out_len);
+
+/**
+* @brief 建一个符号链接（symlink 的内核侧）。
+* @param target   链接文本（原样保存，不要求存在）
+* @param linkpath 新链接的路径
+* @return 0=成功；ARK_E_EXIST 名字已占用（含悬空链接）；ARK_E_NOENT 父目录
+*         不存在；ARK_E_NOTDIR 父路径不是目录；ARK_E_ROFS；ARK_E_FULL 表满；
+*         ARK_E_NOSYS 本构建裁掉了特殊节点
+*/
+int32 arkrtos_vfs_app_symlink(const char *target, const char *linkpath);
+
+/**
+* @brief 建一个硬链接（link 的内核侧）。
+* @param old_path 已有文件
+* @param new_path 新名字
+* @param follow   非 0 时跟随 old_path 的末级符号链接（linkat 的
+*                 AT_SYMLINK_FOLLOW），0 时链接符号链接本身
+* @return 0=成功；ARK_E_XDEV 跨挂载点；ARK_E_PERM 源是目录；ARK_E_EXIST
+*         新名字已占用；其余为下层错误码
+*/
+int32 arkrtos_vfs_app_link(const char *old_path, const char *new_path, uint32 follow);
+
+/**
+* @brief 建一个特殊节点（mknod 的内核侧）：FIFO、字符设备或块设备。
+* @param mode 类型位（IFIFO/IFCHR/IFBLK）+ 权限位
+* @param rdev 设备号（仅 IFCHR/IFBLK 有意义）
+* @return 0=成功；ARK_E_INVAL 类型位不是这三种；ARK_E_EXIST；ARK_E_NOENT；
+*         ARK_E_ROFS；ARK_E_FULL；ARK_E_NOSYS 本构建裁掉了特殊节点
+* @note  核心只保存节点元数据；真正打开/读写设备或 FIFO 是 port 层的事。
+*/
+int32 arkrtos_vfs_app_mknod(const char *path, uint32 mode, uint32 rdev);
 
 /**
 * @brief 改一个路径的访问权限位（POSIX chmod 的内核侧）。
@@ -452,6 +519,12 @@ int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode);
 int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid);
 
 /**
+* @brief 同 app_chown，但不跟随末级符号链接（lchown 语义）。
+* @note  对符号链接本身生效；对普通文件/硬链接别名与 app_chown 等价。
+*/
+int32 arkrtos_vfs_app_lchown(const char *path, uint32 uid, uint32 gid);
+
+/**
 * @brief 改一个路径的修改时间（POSIX utimensat 的内核侧）。
 * @param mtime_sec 秒；调用方给的时钟域原样存下（ABI 层用开机秒数）
 * @return 0=成功；ARK_E_NOENT；ARK_E_ROFS；ARK_E_NOSYS 该文件系统不存时间
@@ -459,6 +532,12 @@ int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid);
 *        stat 看起来更丰富而不更可信。
 */
 int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec);
+
+/**
+* @brief 同 app_utimes，但不跟随末级符号链接（lutimes 语义）。
+* @note  对符号链接本身生效；对普通文件/硬链接别名与 app_utimes 等价。
+*/
+int32 arkrtos_vfs_app_lutimes(const char *path, uint32 mtime_sec);
 
 /** @brief 删除一个文件（目录不可用这个入口删） */
 int32 arkrtos_vfs_app_unlink(const char *path);

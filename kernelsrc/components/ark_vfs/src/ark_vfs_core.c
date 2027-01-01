@@ -48,10 +48,44 @@ struct ark_vfs_sock_node {
     uint32_t             mtime;
 };
 static struct ark_vfs_sock_node g_socks[ARK_VFS_MAX_SOCKS];
-/* Per-open-directory merge state for sockets: which directory was opened
- * and how far the socket walk has got.  Same reasoning as g_dir_mask. */
-static char                  g_dir_path[ARK_VFS_MAX_FDS][ARK_VFS_PATH_MAX];
 static uint8_t               g_dir_sock_idx[ARK_VFS_MAX_FDS];
+#endif
+
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+/* T141: special nodes kept by the core: FIFOs, device nodes (char/block),
+ * symbolic links and hard-link aliases, plus inode pins that keep a file's
+ * identity stable once its original name goes away.  Like socket nodes they
+ * belong to the core so every filesystem gets them without the fsdrv
+ * contract having to learn a new file type. */
+enum {
+    ARK_SPECIAL_FIFO    = 1,
+    ARK_SPECIAL_CHR     = 2,
+    ARK_SPECIAL_BLK     = 3,
+    ARK_SPECIAL_SYMLINK = 4,
+    ARK_SPECIAL_LINK    = 5,    /* hard-link alias: path names target's inode */
+    ARK_SPECIAL_PIN     = 6     /* a real file whose inode number is pinned */
+};
+struct ark_vfs_special_node {
+    uint8_t              used;
+    uint8_t              kind;
+    struct ark_vfs_mnt  *mnt;
+    char                 path[ARK_VFS_PATH_MAX];
+    char                 target[ARK_VFS_PATH_MAX];  /* symlink text / link target */
+    uint32_t             rdev;
+    uint32_t             mode;
+    uint32_t             uid;
+    uint32_t             gid;
+    uint32_t             mtime;
+    uint64_t             ino;
+};
+static struct ark_vfs_special_node g_special[ARK_VFS_MAX_SPECIALS];
+static uint8_t               g_dir_spec_idx[ARK_VFS_MAX_FDS];
+#endif
+
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
+/* Per-open-directory listing state: which directory was opened and how far
+ * the core-node walk has got.  Same reasoning as g_dir_mask. */
+static char                  g_dir_path[ARK_VFS_MAX_FDS][ARK_VFS_PATH_MAX];
 #endif
 
 #if ARK_VFS_MERGE_MOUNTS
@@ -127,9 +161,14 @@ void ark_vfs_init(const ark_vfs_hooks_t *hooks)
         g_dir_mask[i] = 0u;
         g_dir_idx[i] = 0u;
 #endif
-#if ARK_VFS_ENABLE_SOCK_NODES
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
         g_dir_path[i][0] = '\0';
+#endif
+#if ARK_VFS_ENABLE_SOCK_NODES
         g_dir_sock_idx[i] = 0u;
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+        g_dir_spec_idx[i] = 0u;
 #endif
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
@@ -142,6 +181,22 @@ void ark_vfs_init(const ark_vfs_hooks_t *hooks)
         g_socks[i].uid = 0u;
         g_socks[i].gid = 0u;
         g_socks[i].mtime = 0u;
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        g_special[i].used = 0u;
+        g_special[i].kind = 0u;
+        g_special[i].mnt = NULL;
+        g_special[i].path[0] = '\0';
+        g_special[i].target[0] = '\0';
+        g_special[i].rdev = 0u;
+        g_special[i].mode = 0u;
+        g_special[i].uid = 0u;
+        g_special[i].gid = 0u;
+        g_special[i].mtime = 0u;
+        g_special[i].ino = 0u;
     }
 #endif
     g_open_count = 0u;
@@ -186,6 +241,22 @@ void ark_vfs_deinit(void)
         g_socks[i].path[0] = '\0';
     }
 #endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        g_special[i].used = 0u;
+        g_special[i].kind = 0u;
+        g_special[i].mnt = NULL;
+        g_special[i].path[0] = '\0';
+        g_special[i].target[0] = '\0';
+        g_special[i].rdev = 0u;
+        g_special[i].mode = 0u;
+        g_special[i].uid = 0u;
+        g_special[i].gid = 0u;
+        g_special[i].mtime = 0u;
+        g_special[i].ino = 0u;
+    }
+#endif
     ark_p_memset(&g_hooks, 0, (ark_size_t)sizeof(g_hooks));
     g_inited = 0u;
 }
@@ -198,7 +269,8 @@ void ark_vfs_deinit(void)
  * to normalise "/a/b/../c" is to forget "b" first.
  * ------------------------------------------------------------ */
 
-int32_t ark_vfs_normalize(const char *path, char *out, ark_size_t out_size)
+static int32_t ark_p_normalize_impl(const char *path, char *out,
+                                    ark_size_t out_size, int clamp)
 {
     ark_size_t seg[ARK_VFS_PATH_MAX / 2u + 2u];   /* start offset per level */
     ark_size_t o = 1u;
@@ -241,14 +313,26 @@ int32_t ark_vfs_normalize(const char *path, char *out, ark_size_t out_size)
         {
             if (depth == 0u)
             {
-                /* Walking above the root is a caller bug: report it instead
-                 * of quietly turning "../../etc" into "/etc". */
-                out[0] = '\0';
-                return ARK_E_LOOP;
+                if (clamp != 0)
+                {
+                    /* Symlink targets such as "../x" resolve against the
+                     * root: ".." at the root is the root (Linux behaviour),
+                     * not an escape. */
+                }
+                else
+                {
+                    /* Walking above the root is a caller bug: report it instead
+                     * of quietly turning "../../etc" into "/etc". */
+                    out[0] = '\0';
+                    return ARK_E_LOOP;
+                }
             }
-            depth--;
-            o = seg[depth];
-            out[o] = '\0';
+            else
+            {
+                depth--;
+                o = seg[depth];
+                out[o] = '\0';
+            }
         }
         else if (len > 0u)
         {
@@ -288,6 +372,11 @@ int32_t ark_vfs_normalize(const char *path, char *out, ark_size_t out_size)
     }
 
     return ARK_VFS_OK;
+}
+
+int32_t ark_vfs_normalize(const char *path, char *out, ark_size_t out_size)
+{
+    return ark_p_normalize_impl(path, out, out_size, 0);
 }
 
 /* ------------------------------------------------------------
@@ -354,7 +443,353 @@ static struct ark_vfs_mnt *ark_p_mount_for(const char *norm, ark_size_t *out_tle
     return best;
 }
 
-int32_t ark_vfs_resolve(const char *path, struct ark_vfs_mnt **out_mnt, char *rel)
+/* ------------------------------------------------------------
+ * Core-kept special nodes (T141)
+ * ------------------------------------------------------------ */
+
+/* Path identity: the same 64-bit FNV-1a hash the Linux ABI's lx_ino_of()
+ * computes, so a path that never grew a core node reports the same st_ino it
+ * always did, and a core node reports the hash of its canonical path. */
+static uint64_t ark_p_hash_path(const char *path)
+{
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i;
+
+    for (i = 0u; path[i] != '\0'; i++)
+    {
+        h ^= (uint64_t)(uint8_t)path[i];
+        h *= 1099511628211ull;
+    }
+    return (h == 0u) ? 1u : h;
+}
+
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+static int32_t ark_p_spec_find(const char *norm)
+{
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((g_special[i].used != 0u) &&
+            (ark_p_strcmp(g_special[i].path, norm) == 0))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void ark_p_spec_clear(struct ark_vfs_special_node *n)
+{
+    n->used = 0u;
+    n->kind = 0u;
+    n->mnt = NULL;
+    n->path[0] = '\0';
+    n->target[0] = '\0';
+    n->rdev = 0u;
+    n->mode = 0u;
+    n->uid = 0u;
+    n->gid = 0u;
+    n->mtime = 0u;
+    n->ino = 0u;
+}
+
+static int32_t ark_p_spec_alloc(void)
+{
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if (g_special[i].used == 0u)
+        {
+            ark_p_spec_clear(&g_special[i]);
+            g_special[i].used = 1u;
+            return i;
+        }
+    }
+    return ARK_E_FULL;
+}
+
+static int32_t ark_p_link_first(const char *canon)
+{
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((g_special[i].used != 0u) &&
+            (g_special[i].kind == ARK_SPECIAL_LINK) &&
+            (ark_p_strcmp(g_special[i].target, canon) == 0))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static uint32_t ark_p_link_count(const char *canon)
+{
+    uint32_t n = 0u;
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((g_special[i].used != 0u) &&
+            (g_special[i].kind == ARK_SPECIAL_LINK) &&
+            (ark_p_strcmp(g_special[i].target, canon) == 0))
+        {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void ark_p_links_retarget(const char *old_norm, const char *new_norm)
+{
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((g_special[i].used != 0u) &&
+            (g_special[i].kind == ARK_SPECIAL_LINK) &&
+            (ark_p_strcmp(g_special[i].target, old_norm) == 0))
+        {
+            (void)ark_p_strcpy(g_special[i].target,
+                               (ark_size_t)sizeof(g_special[i].target), new_norm);
+        }
+    }
+}
+
+static uint32_t ark_p_spec_nlink(const struct ark_vfs_special_node *n)
+{
+    uint32_t count = 0u;
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((g_special[i].used != 0u) &&
+            (g_special[i].kind == n->kind) &&
+            (g_special[i].ino == n->ino))
+        {
+            count++;
+        }
+    }
+    return (count == 0u) ? 1u : count;
+}
+
+static void ark_p_spec_fill_stat(const struct ark_vfs_special_node *n,
+                                 struct ark_vfs_stat *st)
+{
+    ark_p_memset(st, 0, (ark_size_t)sizeof(*st));
+    st->mode = n->mode;
+    st->size = (n->kind == ARK_SPECIAL_SYMLINK)
+               ? (ark_off_t)ark_p_strlen(n->target) : 0;
+    st->mtime = n->mtime;
+    st->uid = n->uid;
+    st->gid = n->gid;
+    st->ino = n->ino;
+    st->rdev = n->rdev;
+    st->nlink = ark_p_spec_nlink(n);
+}
+
+/* Rewrite a normalised path until no core-kept symbolic link or hard-link
+ * alias sits in it.  follow_final == 0 stops at a final symlink or alias so
+ * the caller can act on the directory entry itself (lstat, readlink, unlink,
+ * rename); otherwise the final component is followed like any other. */
+static int32_t ark_p_expand_links(const char *in, char *out, ark_size_t cap,
+                                  int follow_final)
+{
+    char cur[ARK_VFS_PATH_MAX];
+    char next[ARK_VFS_PATH_MAX];
+    int depth;
+
+    if (ark_p_strcpy(cur, (ark_size_t)sizeof(cur), in) < 0)
+    {
+        return ARK_E_NAMETOOLONG;
+    }
+    for (depth = 0; depth <= ARK_VFS_MAX_SYMLINK_DEPTH; depth++)
+    {
+        int best = -1;
+        ark_size_t best_len = 0u;
+        ark_size_t i;
+
+        for (i = 0u; i < (ark_size_t)ARK_VFS_MAX_SPECIALS; i++)
+        {
+            struct ark_vfs_special_node *n = &g_special[i];
+            ark_size_t pl;
+
+            if (n->used == 0u)
+            {
+                continue;
+            }
+            if ((n->kind != ARK_SPECIAL_SYMLINK) && (n->kind != ARK_SPECIAL_LINK))
+            {
+                continue;
+            }
+            pl = ark_p_strlen(n->path);
+            if (ark_p_strncmp(cur, n->path, pl) != 0)
+            {
+                continue;
+            }
+            if ((cur[pl] != '\0') && (cur[pl] != '/'))
+            {
+                continue;
+            }
+            if ((best < 0) || (pl < best_len))
+            {
+                best = (int)i;
+                best_len = pl;
+            }
+        }
+        if (best < 0)
+        {
+            if (ark_p_strcpy(out, cap, cur) < 0)
+            {
+                return ARK_E_NAMETOOLONG;
+            }
+            return ARK_VFS_OK;
+        }
+        {
+            struct ark_vfs_special_node *n = &g_special[best];
+            int is_final = (cur[best_len] == '\0') ? 1 : 0;
+            const char *target;
+            const char *rest;
+            ark_size_t nlen;
+            ark_size_t plen;
+            ark_size_t tlen;
+            ark_size_t rlen;
+            ark_size_t o = 0u;
+            int32_t r;
+
+            if ((is_final != 0) && (follow_final == 0))
+            {
+                if (ark_p_strcpy(out, cap, cur) < 0)
+                {
+                    return ARK_E_NAMETOOLONG;
+                }
+                return ARK_VFS_OK;
+            }
+            target = n->target;
+            rest = &cur[best_len];
+            /* Parent directory of the node path: the text up to (not
+             * including) the last '/'.  Root-level nodes get plen == 0. */
+            nlen = best_len;
+            while ((nlen > 0u) && (n->path[nlen - 1u] != '/'))
+            {
+                nlen--;
+            }
+            plen = (nlen > 1u) ? (nlen - 1u) : 0u;
+            tlen = ark_p_strlen(target);
+            rlen = ark_p_strlen(rest);
+            if (target[0] == '/')
+            {
+                if ((tlen + rlen + 1u) > (ark_size_t)sizeof(next))
+                {
+                    return ARK_E_NAMETOOLONG;
+                }
+                ark_p_memcpy(next, target, tlen);
+                o = tlen;
+            }
+            else
+            {
+                if ((plen + 1u + tlen + rlen + 1u) > (ark_size_t)sizeof(next))
+                {
+                    return ARK_E_NAMETOOLONG;
+                }
+                if (plen > 0u)
+                {
+                    ark_p_memcpy(next, n->path, plen);
+                    o = plen;
+                }
+                next[o] = '/';
+                o++;
+                ark_p_memcpy(&next[o], target, tlen);
+                o += tlen;
+            }
+            if (rlen > 0u)
+            {
+                ark_p_memcpy(&next[o], rest, rlen);
+                o += rlen;
+            }
+            next[o] = '\0';
+            r = ark_p_normalize_impl(next, cur, (ark_size_t)sizeof(cur), 1);
+            if (r != ARK_VFS_OK)
+            {
+                return r;
+            }
+        }
+    }
+    return ARK_E_LOOP;
+}
+
+/* The real file at norm is being removed, but hard-link aliases still name
+ * its inode: move the file to the first alias, turn that alias into a PIN
+ * carrying the old inode number, and retarget the other aliases. */
+static int32_t ark_p_detach_links(struct ark_vfs_mnt *mnt, const char *rel,
+                                  const char *norm, int32_t pi)
+{
+    int32_t li = ark_p_link_first(norm);
+    char alias[ARK_VFS_PATH_MAX];
+    char alias_rel[ARK_VFS_PATH_MAX];
+    ark_size_t tlen = 0u;
+    const char *p;
+    uint64_t ino = (pi >= 0) ? g_special[pi].ino : ark_p_hash_path(norm);
+    int32_t r;
+    int i;
+
+    if (li < 0)
+    {
+        return ARK_E_NOENT;
+    }
+    (void)ark_p_strcpy(alias, (ark_size_t)sizeof(alias), g_special[li].path);
+    if (ark_p_mount_for(alias, &tlen) != mnt)
+    {
+        return ARK_E_NOSYS;     /* aliases never cross a mount boundary */
+    }
+    p = &alias[tlen];
+    while (*p == '/')
+    {
+        p++;
+    }
+    if (ark_p_strcpy(alias_rel, (ark_size_t)sizeof(alias_rel), p) < 0)
+    {
+        return ARK_E_NAMETOOLONG;
+    }
+    if (mnt->fs->rename == NULL)
+    {
+        return ARK_E_NOSYS;
+    }
+    r = mnt->fs->rename(mnt, rel, alias_rel);
+    if (r != ARK_VFS_OK)
+    {
+        return r;
+    }
+    if (pi >= 0)
+    {
+        ark_p_spec_clear(&g_special[pi]);
+    }
+    /* The alias node becomes the pin at the file's new home. */
+    g_special[li].kind = ARK_SPECIAL_PIN;
+    g_special[li].ino = ino;
+    g_special[li].target[0] = '\0';
+    g_special[li].mode = 0u;
+    g_special[li].rdev = 0u;
+    g_special[li].mtime = 0u;
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((i != li) && (g_special[i].used != 0u) &&
+            (g_special[i].kind == ARK_SPECIAL_LINK) &&
+            (ark_p_strcmp(g_special[i].target, norm) == 0))
+        {
+            (void)ark_p_strcpy(g_special[i].target,
+                               (ark_size_t)sizeof(g_special[i].target), alias);
+        }
+    }
+    return ARK_VFS_OK;
+}
+#endif /* ARK_VFS_ENABLE_SPECIAL_NODES */
+
+static int32_t ark_p_resolve_ex(const char *path, struct ark_vfs_mnt **out_mnt,
+                                char *rel, char *norm_out, int follow_final)
 {
     char norm[ARK_VFS_PATH_MAX];
     ark_size_t tlen = 0u;
@@ -366,6 +801,23 @@ int32_t ark_vfs_resolve(const char *path, struct ark_vfs_mnt **out_mnt, char *re
     {
         return r;
     }
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        char ex[ARK_VFS_PATH_MAX];
+
+        r = ark_p_expand_links(norm, ex, (ark_size_t)sizeof(ex), follow_final);
+        if (r != ARK_VFS_OK)
+        {
+            return r;
+        }
+        if (ark_p_strcpy(norm, (ark_size_t)sizeof(norm), ex) < 0)
+        {
+            return ARK_E_NAMETOOLONG;
+        }
+    }
+#else
+    (void)follow_final;
+#endif
 
     mnt = ark_p_mount_for(norm, &tlen);
     if (mnt == NULL)
@@ -386,12 +838,46 @@ int32_t ark_vfs_resolve(const char *path, struct ark_vfs_mnt **out_mnt, char *re
             return ARK_E_NAMETOOLONG;
         }
     }
+    if (norm_out != NULL)
+    {
+        if (ark_p_strcpy(norm_out, ARK_VFS_PATH_MAX, norm) < 0)
+        {
+            return ARK_E_NAMETOOLONG;
+        }
+    }
 
     if (out_mnt != NULL)
     {
         *out_mnt = mnt;
     }
     return ARK_VFS_OK;
+}
+
+int32_t ark_vfs_resolve(const char *path, struct ark_vfs_mnt **out_mnt, char *rel)
+{
+    return ark_p_resolve_ex(path, out_mnt, rel, NULL, 1);
+}
+
+/* Entry-level resolve that still follows a final hard-link alias: hard links
+ * name the same inode, so every operation except unlinking or renaming the
+ * entry itself applies to the canonical file. */
+static int32_t ark_p_resolve_inode(const char *path, struct ark_vfs_mnt **out_mnt,
+                                   char *rel, char *norm_out, int follow_final)
+{
+    int32_t r = ark_p_resolve_ex(path, out_mnt, rel, norm_out, follow_final);
+
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    if (r == ARK_VFS_OK)
+    {
+        int32_t si = ark_p_spec_find(norm_out);
+
+        if ((si >= 0) && (g_special[si].kind == ARK_SPECIAL_LINK))
+        {
+            r = ark_p_resolve_ex(path, out_mnt, rel, norm_out, 1);
+        }
+    }
+#endif
+    return r;
 }
 
 int32_t ark_vfs_mount(const char *source, const char *target,
@@ -529,6 +1015,15 @@ int32_t ark_vfs_umount(const char *target)
             g_socks[i].used = 0u;
             g_socks[i].mnt = NULL;
             g_socks[i].path[0] = '\0';
+        }
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    for (i = 0; i < ARK_VFS_MAX_SPECIALS; i++)
+    {
+        if ((g_special[i].used != 0u) && (g_special[i].mnt == mnt))
+        {
+            ark_p_spec_clear(&g_special[i]);
         }
     }
 #endif
@@ -709,26 +1204,7 @@ static int ark_p_shadowed(const char *name, uint8_t mask)
 }
 #endif /* ARK_VFS_MERGE_MOUNTS */
 
-#if ARK_VFS_ENABLE_SOCK_NODES
-/* ------------------------------------------------------------
- * Named socket node helpers
- * ------------------------------------------------------------ */
-
-static int32_t ark_p_sock_find(const char *norm)
-{
-    int i;
-
-    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
-    {
-        if ((g_socks[i].used != 0u) &&
-            (ark_p_strcmp(g_socks[i].path, norm) == 0))
-        {
-            return i;
-        }
-    }
-    return -1;
-}
-
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
 /* Split a normalised path into its parent directory (also normalised). */
 static int32_t ark_p_path_parent(const char *norm, char *parent,
                                  ark_size_t cap)
@@ -775,31 +1251,66 @@ static const char *ark_p_path_base(const char *norm)
     }
     return norm + i;
 }
+#endif
+
+#if ARK_VFS_ENABLE_SOCK_NODES
+/* ------------------------------------------------------------
+ * Named socket node helpers
+ * ------------------------------------------------------------ */
+
+static int32_t ark_p_sock_find(const char *norm)
+{
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
+    {
+        if ((g_socks[i].used != 0u) &&
+            (ark_p_strcmp(g_socks[i].path, norm) == 0))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
 
 static void ark_p_sock_fill_stat(const struct ark_vfs_sock_node *n,
                                  struct ark_vfs_stat *st)
 {
+    ark_p_memset(st, 0, (ark_size_t)sizeof(*st));
     st->mode = n->mode;
     st->size = 0;
     st->mtime = n->mtime;
     st->uid = n->uid;
     st->gid = n->gid;
+    st->ino = 0u;
+    st->rdev = 0u;
+    st->nlink = 1u;
 }
+#endif /* ARK_VFS_ENABLE_SOCK_NODES */
 
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
 /* The parent of a node to be created or renamed must exist and be a
- * directory (and cannot itself be a socket leaf). */
-static int32_t ark_p_sock_parent_ok(const char *parent_norm)
+ * directory (and cannot itself be a socket or special leaf). */
+static int32_t ark_p_parent_ok(const char *parent_norm)
 {
     char rel[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *pmnt = NULL;
     struct ark_vfs_stat pst;
     int32_t r;
 
+#if ARK_VFS_ENABLE_SOCK_NODES
     if (ark_p_sock_find(parent_norm) >= 0)
     {
         return ARK_E_NOTDIR;
     }
-    r = ark_vfs_resolve(parent_norm, &pmnt, rel);
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    if (ark_p_spec_find(parent_norm) >= 0)
+    {
+        return ARK_E_NOTDIR;
+    }
+#endif
+    r = ark_p_resolve_ex(parent_norm, &pmnt, rel, NULL, 1);
     if (r != ARK_VFS_OK)
     {
         return r;
@@ -812,6 +1323,7 @@ static int32_t ark_p_sock_parent_ok(const char *parent_norm)
     {
         return ARK_E_NOSYS;
     }
+    ark_p_memset(&pst, 0, (ark_size_t)sizeof(pst));
     r = pmnt->fs->stat(pmnt, rel, &pst);
     if (r != ARK_VFS_OK)
     {
@@ -823,7 +1335,7 @@ static int32_t ark_p_sock_parent_ok(const char *parent_norm)
     }
     return ARK_VFS_OK;
 }
-#endif /* ARK_VFS_ENABLE_SOCK_NODES */
+#endif
 
 /* ------------------------------------------------------------
  * fd table
@@ -847,9 +1359,14 @@ static int32_t ark_p_fd_alloc(struct ark_vfs_mnt *mnt, struct ark_vfs_file *file
             g_dir_mask[i] = 0u;
             g_dir_idx[i] = 0u;
 #endif
-#if ARK_VFS_ENABLE_SOCK_NODES
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
             g_dir_path[i][0] = '\0';
+#endif
+#if ARK_VFS_ENABLE_SOCK_NODES
             g_dir_sock_idx[i] = 0u;
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+            g_dir_spec_idx[i] = 0u;
 #endif
             g_open_count++;
             return i;
@@ -887,6 +1404,7 @@ static int ark_p_write_intent(int flags)
 int32_t ark_vfs_open(const char *path, int flags)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     struct ark_vfs_file *file = NULL;
     int32_t r;
@@ -895,30 +1413,30 @@ int32_t ark_vfs_open(const char *path, int flags)
     void *token;
 
     token = ark_p_enter();
-
-#if ARK_VFS_ENABLE_SOCK_NODES
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 1);
+    if (r != ARK_VFS_OK)
     {
-        char norm[ARK_VFS_PATH_MAX];
+        ark_p_exit(token);
+        return r;
+    }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    if (ark_p_sock_find(norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_NXIO;
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
 
-        r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
-        if (r != ARK_VFS_OK)
-        {
-            ark_p_exit(token);
-            return r;
-        }
-        if (ark_p_sock_find(norm) >= 0)
+        if ((si >= 0) && (g_special[si].kind != ARK_SPECIAL_PIN))
         {
             ark_p_exit(token);
             return ARK_E_NXIO;
         }
     }
 #endif
-    r = ark_vfs_resolve(path, &mnt, rel);
-    if (r != ARK_VFS_OK)
-    {
-        ark_p_exit(token);
-        return r;
-    }
     if ((mnt->flags & ARK_MNT_RO) != 0u)
     {
         if (ark_p_write_intent(flags) != 0)
@@ -976,25 +1494,20 @@ int32_t ark_vfs_open(const char *path, int flags)
 #if ARK_VFS_MERGE_MOUNTS
     if (is_dir != 0)
     {
-        char dirnorm[ARK_VFS_PATH_MAX];
-
-        if (ark_vfs_normalize(path, dirnorm, (ark_size_t)sizeof(dirnorm)) == ARK_VFS_OK)
-        {
-            g_dir_mask[fd] = ark_p_dir_mask(dirnorm);
-            g_dir_idx[fd] = 0u;
-        }
+        g_dir_mask[fd] = ark_p_dir_mask(norm);
+        g_dir_idx[fd] = 0u;
     }
 #endif
-#if ARK_VFS_ENABLE_SOCK_NODES
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
     if (is_dir != 0)
     {
-        char dirnorm[ARK_VFS_PATH_MAX];
-
-        if (ark_vfs_normalize(path, dirnorm, (ark_size_t)sizeof(dirnorm)) == ARK_VFS_OK)
-        {
-            (void)ark_p_strcpy(g_dir_path[fd], (ark_size_t)sizeof(g_dir_path[fd]), dirnorm);
-        }
+        (void)ark_p_strcpy(g_dir_path[fd], (ark_size_t)sizeof(g_dir_path[fd]), norm);
+#if ARK_VFS_ENABLE_SOCK_NODES
         g_dir_sock_idx[fd] = 0u;
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+        g_dir_spec_idx[fd] = 0u;
+#endif
     }
 #endif
 
@@ -1139,30 +1652,33 @@ int32_t ark_vfs_lseek(int fd, ark_off_t off, int whence)
  * Path operations
  * ------------------------------------------------------------ */
 
-int32_t ark_vfs_stat(const char *path, struct ark_vfs_stat *st)
+static int32_t ark_p_stat_common(const char *path, struct ark_vfs_stat *st,
+                                 int follow)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     void *token;
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    int32_t pin = -1;
+#endif
 
     if (st == NULL)
     {
         return ARK_E_INVAL;
     }
     token = ark_p_enter();
+    r = ark_p_resolve_inode(path, &mnt, rel, norm, follow);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
 #if ARK_VFS_ENABLE_SOCK_NODES
     {
-        char norm[ARK_VFS_PATH_MAX];
-        int32_t si;
+        int32_t si = ark_p_sock_find(norm);
 
-        r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
-        if (r != ARK_VFS_OK)
-        {
-            ark_p_exit(token);
-            return r;
-        }
-        si = ark_p_sock_find(norm);
         if (si >= 0)
         {
             ark_p_sock_fill_stat(&g_socks[si], st);
@@ -1171,22 +1687,38 @@ int32_t ark_vfs_stat(const char *path, struct ark_vfs_stat *st)
         }
     }
 #endif
-    r = ark_vfs_resolve(path, &mnt, rel);
-    if (r != ARK_VFS_OK)
+#if ARK_VFS_ENABLE_SPECIAL_NODES
     {
-        ark_p_exit(token);
-        return r;
-    }
+        int32_t si = ark_p_spec_find(norm);
 
+        if (si >= 0)
+        {
+            if (g_special[si].kind == ARK_SPECIAL_PIN)
+            {
+                pin = si;       /* a real file: its fs entry supplies the rest */
+            }
+            else
+            {
+                ark_p_spec_fill_stat(&g_special[si], st);
+                ark_p_exit(token);
+                return ARK_VFS_OK;
+            }
+        }
+    }
+#endif
     if (rel[0] == '\0')
     {
         /* The mount root always exists and is always a directory, even if
          * the filesystem has no stat callback to say so. */
+        ark_p_memset(st, 0, (ark_size_t)sizeof(*st));
         st->mode = (uint32_t)(ARK_S_IFDIR | ARK_S_DEFAULT_DIR);
         st->size = 0;
         st->mtime = 0u;
         st->uid = 0u;
         st->gid = 0u;
+        st->ino = ark_p_hash_path(norm);
+        st->rdev = 0u;
+        st->nlink = 2u;
         ark_p_exit(token);
         return ARK_VFS_OK;
     }
@@ -1195,20 +1727,54 @@ int32_t ark_vfs_stat(const char *path, struct ark_vfs_stat *st)
         ark_p_exit(token);
         return ARK_E_NOSYS;
     }
+    ark_p_memset(st, 0, (ark_size_t)sizeof(*st));
     r = mnt->fs->stat(mnt, rel, st);
+    if (r == ARK_VFS_OK)
+    {
+        uint32_t type = st->mode & (uint32_t)ARK_S_IFMT;
+
+        st->rdev = 0u;
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+        if (pin >= 0)
+        {
+            st->ino = g_special[pin].ino;
+            st->nlink = 1u + ark_p_link_count(norm);
+        }
+        else
+        {
+            st->ino = ark_p_hash_path(norm);
+            st->nlink = ((type == (uint32_t)ARK_S_IFDIR) ? 2u : 1u) +
+                        ark_p_link_count(norm);
+        }
+#else
+        st->ino = ark_p_hash_path(norm);
+        st->nlink = (type == (uint32_t)ARK_S_IFDIR) ? 2u : 1u;
+#endif
+    }
     ark_p_exit(token);
     return r;
+}
+
+int32_t ark_vfs_stat(const char *path, struct ark_vfs_stat *st)
+{
+    return ark_p_stat_common(path, st, 1);
+}
+
+int32_t ark_vfs_lstat(const char *path, struct ark_vfs_stat *st)
+{
+    return ark_p_stat_common(path, st, 0);
 }
 
 int32_t ark_vfs_mkdir(const char *path)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 0);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1225,15 +1791,17 @@ int32_t ark_vfs_mkdir(const char *path)
         return ARK_E_EXIST;     /* the mount root is already a directory */
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
+    if (ark_p_sock_find(norm) >= 0)
     {
-        char norm[ARK_VFS_PATH_MAX];
-
-        if ((ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK) &&
-            (ark_p_sock_find(norm) >= 0))
-        {
-            ark_p_exit(token);
-            return ARK_E_EXIST;
-        }
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    if (ark_p_spec_find(norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
     }
 #endif
     if (mnt->fs->mkdir == NULL)
@@ -1249,12 +1817,13 @@ int32_t ark_vfs_mkdir(const char *path)
 int32_t ark_vfs_unlink(const char *path)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 0);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1272,20 +1841,59 @@ int32_t ark_vfs_unlink(const char *path)
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
     {
-        char norm[ARK_VFS_PATH_MAX];
+        int32_t si = ark_p_sock_find(norm);
 
-        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        if (si >= 0)
         {
-            int32_t si = ark_p_sock_find(norm);
+            g_socks[si].used = 0u;
+            g_socks[si].mnt = NULL;
+            g_socks[si].path[0] = '\0';
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
 
-            if (si >= 0)
+        if (si >= 0)
+        {
+            if (g_special[si].kind == ARK_SPECIAL_PIN)
             {
-                g_socks[si].used = 0u;
-                g_socks[si].mnt = NULL;
-                g_socks[si].path[0] = '\0';
+                /* The real file lives here under a pinned inode.  If hard
+                 * links still name it, hand the file over to the first one
+                 * instead of destroying their inode. */
+                if (ark_p_link_first(norm) >= 0)
+                {
+                    r = ark_p_detach_links(mnt, rel, norm, si);
+                    ark_p_exit(token);
+                    return r;
+                }
+                if (mnt->fs->unlink == NULL)
+                {
+                    ark_p_exit(token);
+                    return ARK_E_NOSYS;
+                }
+                r = mnt->fs->unlink(mnt, rel);
+                if (r == ARK_VFS_OK)
+                {
+                    ark_p_spec_clear(&g_special[si]);
+                }
                 ark_p_exit(token);
-                return ARK_VFS_OK;
+                return r;
             }
+            /* A symbolic link, FIFO, device node or hard-link alias lives
+             * only in the core table: dropping the entry is the unlink. */
+            ark_p_spec_clear(&g_special[si]);
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+        if (ark_p_link_first(norm) >= 0)
+        {
+            r = ark_p_detach_links(mnt, rel, norm, -1);
+            ark_p_exit(token);
+            return r;
         }
     }
 #endif
@@ -1302,13 +1910,14 @@ int32_t ark_vfs_unlink(const char *path)
 int32_t ark_vfs_rmdir(const char *path)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     struct ark_vfs_stat st;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 0);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1325,15 +1934,17 @@ int32_t ark_vfs_rmdir(const char *path)
         return ARK_E_INVAL;     /* cannot remove a mount point this way */
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
+    if (ark_p_sock_find(norm) >= 0)
     {
-        char norm[ARK_VFS_PATH_MAX];
-
-        if ((ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK) &&
-            (ark_p_sock_find(norm) >= 0))
-        {
-            ark_p_exit(token);
-            return ARK_E_NOTDIR;
-        }
+        ark_p_exit(token);
+        return ARK_E_NOTDIR;
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    if (ark_p_spec_find(norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_NOTDIR;
     }
 #endif
     if (mnt->fs->stat == NULL)
@@ -1346,6 +1957,7 @@ int32_t ark_vfs_rmdir(const char *path)
      * take a plain file; removing a file here would be exactly the
      * plausible-but-wrong answer this tree is meant to avoid.  So ask what
      * the entry is first. */
+    ark_p_memset(&st, 0, (ark_size_t)sizeof(st));
     r = mnt->fs->stat(mnt, rel, &st);
     if (r != ARK_VFS_OK)
     {
@@ -1371,16 +1983,18 @@ int32_t ark_vfs_rename(const char *old_path, const char *new_path)
 {
     char old_rel[ARK_VFS_PATH_MAX];
     char new_rel[ARK_VFS_PATH_MAX];
+    char old_norm[ARK_VFS_PATH_MAX];
+    char new_norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *old_mnt = NULL;
     struct ark_vfs_mnt *new_mnt = NULL;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(old_path, &old_mnt, old_rel);
+    r = ark_p_resolve_ex(old_path, &old_mnt, old_rel, old_norm, 0);
     if (r == ARK_VFS_OK)
     {
-        r = ark_vfs_resolve(new_path, &new_mnt, new_rel);
+        r = ark_p_resolve_ex(new_path, &new_mnt, new_rel, new_norm, 0);
     }
     if (r != ARK_VFS_OK)
     {
@@ -1406,17 +2020,9 @@ int32_t ark_vfs_rename(const char *old_path, const char *new_path)
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
     {
-        char old_norm[ARK_VFS_PATH_MAX];
-        char new_norm[ARK_VFS_PATH_MAX];
-        int32_t oi = -1;
-        int32_t ni = -1;
+        int32_t oi = ark_p_sock_find(old_norm);
+        int32_t ni = ark_p_sock_find(new_norm);
 
-        if ((ark_vfs_normalize(old_path, old_norm, (ark_size_t)sizeof(old_norm)) == ARK_VFS_OK) &&
-            (ark_vfs_normalize(new_path, new_norm, (ark_size_t)sizeof(new_norm)) == ARK_VFS_OK))
-        {
-            oi = ark_p_sock_find(old_norm);
-            ni = ark_p_sock_find(new_norm);
-        }
         if ((ni >= 0) && (oi < 0))
         {
             ark_p_exit(token);
@@ -1425,17 +2031,24 @@ int32_t ark_vfs_rename(const char *old_path, const char *new_path)
         if (oi >= 0)
         {
             char parent[ARK_VFS_PATH_MAX];
+            struct ark_vfs_stat nst;
 
             if (ni >= 0)
             {
                 ark_p_exit(token);
                 return ARK_E_EXIST;
             }
-            if (new_mnt->fs->stat != NULL)
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+            if (ark_p_spec_find(new_norm) >= 0)
             {
-                struct ark_vfs_stat nst;
-
-                if (new_mnt->fs->stat(new_mnt, new_rel, &nst) == ARK_VFS_OK)
+                ark_p_exit(token);
+                return ARK_E_EXIST;
+            }
+#endif
+            if (old_mnt->fs->stat != NULL)
+            {
+                ark_p_memset(&nst, 0, (ark_size_t)sizeof(nst));
+                if (old_mnt->fs->stat(old_mnt, new_rel, &nst) == ARK_VFS_OK)
                 {
                     ark_p_exit(token);
                     return ARK_E_EXIST;
@@ -1444,19 +2057,124 @@ int32_t ark_vfs_rename(const char *old_path, const char *new_path)
             r = ark_p_path_parent(new_norm, parent, (ark_size_t)sizeof(parent));
             if (r == ARK_VFS_OK)
             {
-                r = ark_p_sock_parent_ok(parent);
+                r = ark_p_parent_ok(parent);
             }
             if (r != ARK_VFS_OK)
             {
                 ark_p_exit(token);
                 return r;
             }
-            r = ark_p_strcpy(g_socks[oi].path, (ark_size_t)sizeof(g_socks[oi].path), new_norm);
+            r = ark_p_strcpy(g_socks[oi].path,
+                             (ark_size_t)sizeof(g_socks[oi].path), new_norm);
             if (r < 0)
             {
                 ark_p_exit(token);
                 return r;
             }
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t osi = ark_p_spec_find(old_norm);
+        int32_t nsi = ark_p_spec_find(new_norm);
+
+        if (nsi >= 0)
+        {
+            ark_p_exit(token);
+            return ARK_E_EXIST;
+        }
+#if ARK_VFS_ENABLE_SOCK_NODES
+        if (ark_p_sock_find(new_norm) >= 0)
+        {
+            ark_p_exit(token);
+            return ARK_E_EXIST;
+        }
+#endif
+        if ((osi >= 0) && (g_special[osi].kind != ARK_SPECIAL_PIN))
+        {
+            /* A core-kept leaf (symlink, FIFO, device node or hard-link
+             * alias): renaming it only moves its name. */
+            char parent[ARK_VFS_PATH_MAX];
+            struct ark_vfs_stat nst;
+
+            if (old_mnt->fs->stat != NULL)
+            {
+                ark_p_memset(&nst, 0, (ark_size_t)sizeof(nst));
+                if (old_mnt->fs->stat(old_mnt, new_rel, &nst) == ARK_VFS_OK)
+                {
+                    ark_p_exit(token);
+                    return ARK_E_EXIST;
+                }
+            }
+            r = ark_p_path_parent(new_norm, parent, (ark_size_t)sizeof(parent));
+            if (r == ARK_VFS_OK)
+            {
+                r = ark_p_parent_ok(parent);
+            }
+            if (r != ARK_VFS_OK)
+            {
+                ark_p_exit(token);
+                return r;
+            }
+            r = ark_p_strcpy(g_special[osi].path,
+                             (ark_size_t)sizeof(g_special[osi].path), new_norm);
+            if (r < 0)
+            {
+                ark_p_exit(token);
+                return r;
+            }
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+        if ((osi >= 0) || (ark_p_link_first(old_norm) >= 0))
+        {
+            /* The real file at old_norm has a pinned inode and/or hard-link
+             * aliases: rename the file and carry its identity to the new
+             * name so stat() keeps reporting the same inode. */
+            int32_t pin_alloc = -1;
+
+            if (old_mnt->fs->rename == NULL)
+            {
+                ark_p_exit(token);
+                return ARK_E_NOSYS;
+            }
+            if ((osi < 0) && (ark_p_link_first(old_norm) >= 0))
+            {
+                pin_alloc = ark_p_spec_alloc();
+                if (pin_alloc < 0)
+                {
+                    ark_p_exit(token);
+                    return pin_alloc;
+                }
+            }
+            r = old_mnt->fs->rename(old_mnt, old_rel, new_rel);
+            if (r != ARK_VFS_OK)
+            {
+                if (pin_alloc >= 0)
+                {
+                    ark_p_spec_clear(&g_special[pin_alloc]);
+                }
+                ark_p_exit(token);
+                return r;
+            }
+            if (osi >= 0)
+            {
+                (void)ark_p_strcpy(g_special[osi].path,
+                                   (ark_size_t)sizeof(g_special[osi].path), new_norm);
+            }
+            else if (pin_alloc >= 0)
+            {
+                g_special[pin_alloc].kind = ARK_SPECIAL_PIN;
+                g_special[pin_alloc].mnt = old_mnt;
+                g_special[pin_alloc].ino = ark_p_hash_path(old_norm);
+                (void)ark_p_strcpy(g_special[pin_alloc].path,
+                                   (ark_size_t)sizeof(g_special[pin_alloc].path),
+                                   new_norm);
+            }
+            ark_p_links_retarget(old_norm, new_norm);
             ark_p_exit(token);
             return ARK_VFS_OK;
         }
@@ -1479,12 +2197,13 @@ int32_t ark_vfs_rename(const char *old_path, const char *new_path)
 int32_t ark_vfs_chmod(const char *path, uint32_t mode)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_inode(path, &mnt, rel, norm, 1);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1502,18 +2221,26 @@ int32_t ark_vfs_chmod(const char *path, uint32_t mode)
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
     {
-        char norm[ARK_VFS_PATH_MAX];
+        int32_t si = ark_p_sock_find(norm);
 
-        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        if (si >= 0)
         {
-            int32_t si = ark_p_sock_find(norm);
+            g_socks[si].mode = (uint32_t)(ARK_S_IFSOCK | (mode & (uint32_t)ARK_S_PERM));
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
 
-            if (si >= 0)
-            {
-                g_socks[si].mode = (uint32_t)(ARK_S_IFSOCK | (mode & (uint32_t)ARK_S_PERM));
-                ark_p_exit(token);
-                return ARK_VFS_OK;
-            }
+        if ((si >= 0) && (g_special[si].kind != ARK_SPECIAL_PIN))
+        {
+            g_special[si].mode = (g_special[si].mode & (uint32_t)ARK_S_IFMT) |
+                                 (mode & (uint32_t)ARK_S_PERM);
+            ark_p_exit(token);
+            return ARK_VFS_OK;
         }
     }
 #endif
@@ -1536,15 +2263,17 @@ uint32_t ark_vfs_now_sec(void)
     return (uint32_t)(g_hooks.now_ms(g_hooks.user) / 1000u);
 }
 
-int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
+static int32_t ark_p_chown_impl(const char *path, uint32_t uid, uint32_t gid,
+                                int follow)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_inode(path, &mnt, rel, norm, follow);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1562,19 +2291,33 @@ int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
     {
-        char norm[ARK_VFS_PATH_MAX];
+        int32_t si = ark_p_sock_find(norm);
 
-        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        if (si >= 0)
         {
-            int32_t si = ark_p_sock_find(norm);
+            g_socks[si].uid = uid;
+            g_socks[si].gid = gid;
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
 
-            if (si >= 0)
+        if ((si >= 0) && (g_special[si].kind != ARK_SPECIAL_PIN))
+        {
+            if (uid != 0xFFFFFFFFu)
             {
-                g_socks[si].uid = uid;
-                g_socks[si].gid = gid;
-                ark_p_exit(token);
-                return ARK_VFS_OK;
+                g_special[si].uid = uid;
             }
+            if (gid != 0xFFFFFFFFu)
+            {
+                g_special[si].gid = gid;
+            }
+            ark_p_exit(token);
+            return ARK_VFS_OK;
         }
     }
 #endif
@@ -1600,15 +2343,26 @@ int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
     return r;
 }
 
-int32_t ark_vfs_utimes(const char *path, uint32_t mtime)
+int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
+{
+    return ark_p_chown_impl(path, uid, gid, 1);
+}
+
+int32_t ark_vfs_lchown(const char *path, uint32_t uid, uint32_t gid)
+{
+    return ark_p_chown_impl(path, uid, gid, 0);
+}
+
+static int32_t ark_p_utimes_impl(const char *path, uint32_t mtime, int follow)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_inode(path, &mnt, rel, norm, follow);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1626,18 +2380,25 @@ int32_t ark_vfs_utimes(const char *path, uint32_t mtime)
     }
 #if ARK_VFS_ENABLE_SOCK_NODES
     {
-        char norm[ARK_VFS_PATH_MAX];
+        int32_t si = ark_p_sock_find(norm);
 
-        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        if (si >= 0)
         {
-            int32_t si = ark_p_sock_find(norm);
+            g_socks[si].mtime = mtime;
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
 
-            if (si >= 0)
-            {
-                g_socks[si].mtime = mtime;
-                ark_p_exit(token);
-                return ARK_VFS_OK;
-            }
+        if ((si >= 0) && (g_special[si].kind != ARK_SPECIAL_PIN))
+        {
+            g_special[si].mtime = mtime;
+            ark_p_exit(token);
+            return ARK_VFS_OK;
         }
     }
 #endif
@@ -1649,6 +2410,16 @@ int32_t ark_vfs_utimes(const char *path, uint32_t mtime)
     r = mnt->fs->utimes(mnt, rel, mtime);
     ark_p_exit(token);
     return r;
+}
+
+int32_t ark_vfs_utimes(const char *path, uint32_t mtime)
+{
+    return ark_p_utimes_impl(path, mtime, 1);
+}
+
+int32_t ark_vfs_lutimes(const char *path, uint32_t mtime)
+{
+    return ark_p_utimes_impl(path, mtime, 0);
 }
 
 int32_t ark_vfs_ftruncate(int fd, ark_off_t size)
@@ -1695,6 +2466,7 @@ int32_t ark_vfs_ftruncate(int fd, ark_off_t size)
 int32_t ark_vfs_truncate(const char *path, ark_off_t size)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     struct ark_vfs_stat st;
     void *token;
@@ -1710,7 +2482,7 @@ int32_t ark_vfs_truncate(const char *path, ark_off_t size)
         return ARK_E_INVAL;
     }
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_inode(path, &mnt, rel, norm, 1);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -1726,6 +2498,17 @@ int32_t ark_vfs_truncate(const char *path, ark_off_t size)
         ark_p_exit(token);
         return ARK_E_ISDIR;     /* the mount root */
     }
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
+
+        if ((si >= 0) && (g_special[si].kind != ARK_SPECIAL_PIN))
+        {
+            ark_p_exit(token);
+            return ARK_E_INVAL;     /* only a regular file can be resized */
+        }
+    }
+#endif
     if (mnt->fs->truncate == NULL)
     {
         ark_p_exit(token);
@@ -1854,6 +2637,7 @@ int32_t ark_vfs_readdir(int fd, struct ark_vfs_dirent *ent)
         }
     }
 #endif
+#if ARK_VFS_ENABLE_SOCK_NODES || ARK_VFS_ENABLE_SPECIAL_NODES
 #if ARK_VFS_ENABLE_SOCK_NODES
     while ((int)g_dir_sock_idx[fd] < ARK_VFS_MAX_SOCKS)
     {
@@ -1889,6 +2673,71 @@ int32_t ark_vfs_readdir(int fd, struct ark_vfs_dirent *ent)
         ark_p_exit(token);
         return ARK_VFS_OK;
     }
+#endif
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    while ((int)g_dir_spec_idx[fd] < ARK_VFS_MAX_SPECIALS)
+    {
+        int si = (int)g_dir_spec_idx[fd];
+        char parent[ARK_VFS_PATH_MAX];
+        const char *base;
+        ark_size_t nlen;
+
+        g_dir_spec_idx[fd] = (uint8_t)(si + 1);
+        if (g_special[si].used == 0u)
+        {
+            continue;
+        }
+        if (g_special[si].kind == ARK_SPECIAL_PIN)
+        {
+            continue;       /* a real file: the filesystem lists it */
+        }
+        if (ark_p_path_parent(g_special[si].path, parent,
+                              (ark_size_t)sizeof(parent)) != ARK_VFS_OK)
+        {
+            continue;
+        }
+        if (ark_p_strcmp(parent, g_dir_path[fd]) != 0)
+        {
+            continue;
+        }
+        base = ark_p_path_base(g_special[si].path);
+        nlen = ark_p_strlen(base);
+        if ((nlen == 0u) || ((nlen + 1u) > (ark_size_t)ARK_VFS_NAME_MAX))
+        {
+            continue;
+        }
+        ark_p_memcpy(ent->name, base, nlen + 1u);
+        if (g_special[si].kind == ARK_SPECIAL_LINK)
+        {
+            struct ark_vfs_stat lst;
+
+            if (ark_p_stat_common(g_special[si].target, &lst, 1) == ARK_VFS_OK)
+            {
+                ent->mode = lst.mode;
+                ent->size = lst.size;
+                ent->uid = lst.uid;
+                ent->gid = lst.gid;
+            }
+            else
+            {
+                ent->mode = g_special[si].mode;
+                ent->size = 0;
+                ent->uid = g_special[si].uid;
+                ent->gid = g_special[si].gid;
+            }
+        }
+        else
+        {
+            ent->mode = g_special[si].mode;
+            ent->size = (g_special[si].kind == ARK_SPECIAL_SYMLINK)
+                        ? (ark_off_t)ark_p_strlen(g_special[si].target) : 0;
+            ent->uid = g_special[si].uid;
+            ent->gid = g_special[si].gid;
+        }
+        ark_p_exit(token);
+        return ARK_VFS_OK;
+    }
+#endif
 #endif
     ark_p_exit(token);
     return ARK_E_NOENT;
@@ -2009,6 +2858,7 @@ int32_t ark_vfs_write_at(const char *path, const void *buf, ark_size_t len,
                          ark_off_t off, ark_size_t *out_written)
 {
     char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     ark_size_t written = 0u;
     int32_t r;
@@ -2024,7 +2874,7 @@ int32_t ark_vfs_write_at(const char *path, const void *buf, ark_size_t len,
     }
 
     token = ark_p_enter();
-    r = ark_vfs_resolve(path, &mnt, rel);
+    r = ark_p_resolve_inode(path, &mnt, rel, norm, 1);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -2035,6 +2885,17 @@ int32_t ark_vfs_write_at(const char *path, const void *buf, ark_size_t len,
         ark_p_exit(token);
         return ARK_E_ISDIR;
     }
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    {
+        int32_t si = ark_p_spec_find(norm);
+
+        if ((si >= 0) && (g_special[si].kind != ARK_SPECIAL_PIN))
+        {
+            ark_p_exit(token);
+            return ARK_E_INVAL;     /* not a regular file */
+        }
+    }
+#endif
     if ((mnt->flags & ARK_MNT_RO) != 0u)
     {
         ark_p_exit(token);
@@ -2129,13 +2990,7 @@ int32_t ark_vfs_sock_bind(const char *path)
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
-    if (r != ARK_VFS_OK)
-    {
-        ark_p_exit(token);
-        return r;
-    }
-    r = ark_vfs_resolve(norm, &mnt, rel);
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 0);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -2156,10 +3011,18 @@ int32_t ark_vfs_sock_bind(const char *path)
         ark_p_exit(token);
         return ARK_E_EXIST;
     }
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    if (ark_p_spec_find(norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+#endif
     if (mnt->fs->stat != NULL)
     {
         struct ark_vfs_stat st;
 
+        ark_p_memset(&st, 0, (ark_size_t)sizeof(st));
         r = mnt->fs->stat(mnt, rel, &st);
         if (r == ARK_VFS_OK)
         {
@@ -2175,7 +3038,7 @@ int32_t ark_vfs_sock_bind(const char *path)
     r = ark_p_path_parent(norm, parent, (ark_size_t)sizeof(parent));
     if (r == ARK_VFS_OK)
     {
-        r = ark_p_sock_parent_ok(parent);
+        r = ark_p_parent_ok(parent);
     }
     if (r != ARK_VFS_OK)
     {
@@ -2213,14 +3076,13 @@ int32_t ark_vfs_sock_release(const char *path)
 {
 #if ARK_VFS_ENABLE_SOCK_NODES
     char norm[ARK_VFS_PATH_MAX];
-    char rel[ARK_VFS_PATH_MAX];
     struct ark_vfs_mnt *mnt = NULL;
     int32_t r;
     int32_t si;
     void *token;
 
     token = ark_p_enter();
-    r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
+    r = ark_p_resolve_ex(path, &mnt, NULL, norm, 0);
     if (r != ARK_VFS_OK)
     {
         ark_p_exit(token);
@@ -2231,12 +3093,6 @@ int32_t ark_vfs_sock_release(const char *path)
     {
         ark_p_exit(token);
         return ARK_E_NOENT;
-    }
-    r = ark_vfs_resolve(norm, &mnt, rel);
-    if (r != ARK_VFS_OK)
-    {
-        ark_p_exit(token);
-        return r;
     }
     if ((mnt->flags & ARK_MNT_RO) != 0u)
     {
@@ -2275,6 +3131,522 @@ int32_t ark_vfs_sock_exists(const char *path)
 #endif
 }
 
+
+/* ------------------------------------------------------------
+ * T141: core-kept special nodes
+ * ------------------------------------------------------------ */
+
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+/* Does anything (core node or filesystem entry) occupy the path?
+ * 1 = yes, 0 = no, <0 = a real error from the filesystem. */
+static int32_t ark_p_exists_at(struct ark_vfs_mnt *mnt, const char *rel,
+                               const char *norm)
+{
+    struct ark_vfs_stat st;
+    int32_t r;
+
+    if (rel[0] == '\0')
+    {
+        return 1;               /* the mount root is a directory */
+    }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    if (ark_p_sock_find(norm) >= 0)
+    {
+        return 1;
+    }
+#endif
+    if (ark_p_spec_find(norm) >= 0)
+    {
+        return 1;
+    }
+    if (mnt->fs->stat == NULL)
+    {
+        return 0;
+    }
+    ark_p_memset(&st, 0, (ark_size_t)sizeof(st));
+    r = mnt->fs->stat(mnt, rel, &st);
+    if (r == ARK_VFS_OK)
+    {
+        return 1;
+    }
+    if ((r == ARK_E_NOENT) || (r == ARK_E_NOSYS))
+    {
+        return 0;
+    }
+    return r;
+}
+#endif
+
+int32_t ark_vfs_symlink(const char *target, const char *linkpath)
+{
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
+    char parent[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    int32_t si;
+    int32_t r;
+    void *token;
+
+    if ((target == NULL) || (linkpath == NULL) || (target[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    if (ark_p_strlen(target) >= (ark_size_t)ARK_VFS_PATH_MAX)
+    {
+        return ARK_E_NAMETOOLONG;
+    }
+    token = ark_p_enter();
+    r = ark_p_resolve_ex(linkpath, &mnt, rel, norm, 0);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+    if ((mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    r = ark_p_exists_at(mnt, rel, norm);
+    if (r < 0)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (r > 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+    r = ark_p_path_parent(norm, parent, (ark_size_t)sizeof(parent));
+    if (r == ARK_VFS_OK)
+    {
+        r = ark_p_parent_ok(parent);
+    }
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    si = ark_p_spec_alloc();
+    if (si < 0)
+    {
+        ark_p_exit(token);
+        return si;
+    }
+    g_special[si].kind = ARK_SPECIAL_SYMLINK;
+    g_special[si].mnt = mnt;
+    (void)ark_p_strcpy(g_special[si].path,
+                       (ark_size_t)sizeof(g_special[si].path), norm);
+    (void)ark_p_strcpy(g_special[si].target,
+                       (ark_size_t)sizeof(g_special[si].target), target);
+    g_special[si].mode = (uint32_t)(ARK_S_IFLNK | ARK_S_DEFAULT_LNK);
+    g_special[si].rdev = 0u;
+    g_special[si].uid = 0u;
+    g_special[si].gid = 0u;
+    g_special[si].mtime = ark_vfs_now_sec();
+    g_special[si].ino = ark_p_hash_path(norm);
+    ark_p_exit(token);
+    return ARK_VFS_OK;
+#else
+    (void)target;
+    (void)linkpath;
+    return ARK_E_NOSYS;
+#endif
+}
+
+int32_t ark_vfs_readlink(const char *path, char *buf, ark_size_t cap,
+                         ark_size_t *out_len)
+{
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    int32_t si;
+    int32_t r;
+    void *token;
+
+    if (out_len != NULL)
+    {
+        *out_len = 0u;
+    }
+    if (path == NULL)
+    {
+        return ARK_E_INVAL;
+    }
+    if ((buf == NULL) && (cap > 0u))
+    {
+        return ARK_E_INVAL;
+    }
+    token = ark_p_enter();
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 0);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    si = ark_p_spec_find(norm);
+    if (si >= 0)
+    {
+        ark_size_t len;
+        ark_size_t copy;
+
+        if (g_special[si].kind != ARK_SPECIAL_SYMLINK)
+        {
+            ark_p_exit(token);
+            return ARK_E_INVAL;
+        }
+        len = ark_p_strlen(g_special[si].target);
+        copy = (len < cap) ? len : cap;
+        if (copy > 0u)
+        {
+            ark_p_memcpy(buf, g_special[si].target, copy);
+        }
+        if (out_len != NULL)
+        {
+            *out_len = len;
+        }
+        ark_p_exit(token);
+        return ARK_VFS_OK;
+    }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    if (ark_p_sock_find(norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_INVAL;
+    }
+#endif
+    if (rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_INVAL;
+    }
+    if (mnt->fs->stat != NULL)
+    {
+        struct ark_vfs_stat st;
+
+        ark_p_memset(&st, 0, (ark_size_t)sizeof(st));
+        r = mnt->fs->stat(mnt, rel, &st);
+        if (r == ARK_VFS_OK)
+        {
+            ark_p_exit(token);
+            return ARK_E_INVAL;     /* exists, but not a symbolic link */
+        }
+        if (r != ARK_E_NOENT)
+        {
+            ark_p_exit(token);
+            return r;
+        }
+    }
+    ark_p_exit(token);
+    return ARK_E_NOENT;
+#else
+    (void)path;
+    (void)buf;
+    (void)cap;
+    if (out_len != NULL)
+    {
+        *out_len = 0u;
+    }
+    return ARK_E_NOSYS;
+#endif
+}
+
+int32_t ark_vfs_link(const char *old_path, const char *new_path, int follow)
+{
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    char old_rel[ARK_VFS_PATH_MAX];
+    char old_norm[ARK_VFS_PATH_MAX];
+    char new_rel[ARK_VFS_PATH_MAX];
+    char new_norm[ARK_VFS_PATH_MAX];
+    char parent[ARK_VFS_PATH_MAX];
+    char target[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *old_mnt = NULL;
+    struct ark_vfs_mnt *new_mnt = NULL;
+    uint8_t kind;
+    uint32_t mode;
+    uint32_t rdev;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mtime;
+    uint64_t ino;
+    int32_t osi;
+    int32_t si;
+    int32_t r;
+    void *token;
+
+    if ((old_path == NULL) || (new_path == NULL))
+    {
+        return ARK_E_INVAL;
+    }
+    token = ark_p_enter();
+    r = ark_p_resolve_ex(old_path, &old_mnt, old_rel, old_norm, (follow != 0) ? 1 : 0);
+    if (r == ARK_VFS_OK)
+    {
+        r = ark_p_resolve_ex(new_path, &new_mnt, new_rel, new_norm, 0);
+    }
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (old_mnt != new_mnt)
+    {
+        ark_p_exit(token);
+        return ARK_E_XDEV;
+    }
+    if ((new_mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    if (old_rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_PERM;      /* a directory has no hard links */
+    }
+    if (new_rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    if (ark_p_sock_find(old_norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_NOSYS;     /* socket nodes do not carry an inode */
+    }
+    if (ark_p_sock_find(new_norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+#endif
+    osi = ark_p_spec_find(old_norm);
+    if ((osi >= 0) && (g_special[osi].kind != ARK_SPECIAL_PIN))
+    {
+        /* A core-kept node: the new name is a second node with the same
+         * kind and inode number, so both names report nlink == 2 and
+         * unlinking one leaves the other untouched.  A hard-link alias
+         * copies its target so the chain never grows. */
+        kind = g_special[osi].kind;
+        (void)ark_p_strcpy(target, (ark_size_t)sizeof(target),
+                           g_special[osi].target);
+        mode = g_special[osi].mode;
+        rdev = g_special[osi].rdev;
+        uid = g_special[osi].uid;
+        gid = g_special[osi].gid;
+        mtime = g_special[osi].mtime;
+        ino = g_special[osi].ino;
+    }
+    else
+    {
+        struct ark_vfs_stat ost;
+
+        if (old_mnt->fs->stat == NULL)
+        {
+            ark_p_exit(token);
+            return ARK_E_NOSYS;
+        }
+        ark_p_memset(&ost, 0, (ark_size_t)sizeof(ost));
+        r = old_mnt->fs->stat(old_mnt, old_rel, &ost);
+        if (r != ARK_VFS_OK)
+        {
+            ark_p_exit(token);
+            return r;
+        }
+        if ((ost.mode & (uint32_t)ARK_S_IFMT) == (uint32_t)ARK_S_IFDIR)
+        {
+            ark_p_exit(token);
+            return ARK_E_PERM;
+        }
+        kind = ARK_SPECIAL_LINK;
+        (void)ark_p_strcpy(target, (ark_size_t)sizeof(target), old_norm);
+        mode = ost.mode;
+        rdev = 0u;
+        uid = ost.uid;
+        gid = ost.gid;
+        mtime = ark_vfs_now_sec();
+        ino = (osi >= 0) ? g_special[osi].ino : ark_p_hash_path(old_norm);
+    }
+    r = ark_p_exists_at(new_mnt, new_rel, new_norm);
+    if (r < 0)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (r > 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+    r = ark_p_path_parent(new_norm, parent, (ark_size_t)sizeof(parent));
+    if (r == ARK_VFS_OK)
+    {
+        r = ark_p_parent_ok(parent);
+    }
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    si = ark_p_spec_alloc();
+    if (si < 0)
+    {
+        ark_p_exit(token);
+        return si;
+    }
+    g_special[si].kind = kind;
+    g_special[si].mnt = new_mnt;
+    (void)ark_p_strcpy(g_special[si].path,
+                       (ark_size_t)sizeof(g_special[si].path), new_norm);
+    (void)ark_p_strcpy(g_special[si].target,
+                       (ark_size_t)sizeof(g_special[si].target), target);
+    g_special[si].mode = mode;
+    g_special[si].rdev = rdev;
+    g_special[si].uid = uid;
+    g_special[si].gid = gid;
+    g_special[si].mtime = mtime;
+    g_special[si].ino = ino;
+    ark_p_exit(token);
+    return ARK_VFS_OK;
+#else
+    (void)old_path;
+    (void)new_path;
+    (void)follow;
+    return ARK_E_NOSYS;
+#endif
+}
+
+int32_t ark_vfs_mknod(const char *path, uint32_t mode, uint32_t rdev)
+{
+#if ARK_VFS_ENABLE_SPECIAL_NODES
+    char rel[ARK_VFS_PATH_MAX];
+    char norm[ARK_VFS_PATH_MAX];
+    char parent[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    uint32_t type = mode & (uint32_t)ARK_S_IFMT;
+    uint8_t kind;
+    int32_t si;
+    int32_t r;
+    void *token;
+
+    if (path == NULL)
+    {
+        return ARK_E_INVAL;
+    }
+    if (type == (uint32_t)ARK_S_IFIFO)
+    {
+        kind = ARK_SPECIAL_FIFO;
+    }
+    else if (type == (uint32_t)ARK_S_IFCHR)
+    {
+        kind = ARK_SPECIAL_CHR;
+    }
+    else if (type == (uint32_t)ARK_S_IFBLK)
+    {
+        kind = ARK_SPECIAL_BLK;
+    }
+    else
+    {
+        return ARK_E_INVAL;     /* only FIFO, char and block nodes live here */
+    }
+    token = ark_p_enter();
+    r = ark_p_resolve_ex(path, &mnt, rel, norm, 0);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+    if ((mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    r = ark_p_exists_at(mnt, rel, norm);
+    if (r < 0)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (r > 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+    r = ark_p_path_parent(norm, parent, (ark_size_t)sizeof(parent));
+    if (r == ARK_VFS_OK)
+    {
+        r = ark_p_parent_ok(parent);
+    }
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    si = ark_p_spec_alloc();
+    if (si < 0)
+    {
+        ark_p_exit(token);
+        return si;
+    }
+    g_special[si].kind = kind;
+    g_special[si].mnt = mnt;
+    (void)ark_p_strcpy(g_special[si].path,
+                       (ark_size_t)sizeof(g_special[si].path), norm);
+    g_special[si].target[0] = '\0';
+    g_special[si].mode = (uint32_t)(type | (mode & (uint32_t)ARK_S_PERM));
+    g_special[si].rdev = rdev;
+    g_special[si].uid = 0u;
+    g_special[si].gid = 0u;
+    g_special[si].mtime = ark_vfs_now_sec();
+    g_special[si].ino = ark_p_hash_path(norm);
+    ark_p_exit(token);
+    return ARK_VFS_OK;
+#else
+    (void)path;
+    (void)mode;
+    (void)rdev;
+    return ARK_E_NOSYS;
+#endif
+}
+
+int32_t ark_vfs_canonicalize(const char *path, char *out, ark_size_t out_size,
+                             int follow_final)
+{
+    char norm[ARK_VFS_PATH_MAX];
+    int32_t r;
+    void *token;
+
+    if ((path == NULL) || (out == NULL) || (out_size < 2u))
+    {
+        return ARK_E_INVAL;
+    }
+    token = ark_p_enter();
+    r = ark_p_resolve_ex(path, NULL, NULL, norm, (follow_final != 0) ? 1 : 0);
+    if (r == ARK_VFS_OK)
+    {
+        r = ark_p_strcpy(out, out_size, norm);
+        if (r >= 0)
+        {
+            r = ARK_VFS_OK;
+        }
+    }
+    ark_p_exit(token);
+    return r;
+}
+
 /* ------------------------------------------------------------
  * Diagnostics
  * ------------------------------------------------------------ */
@@ -2306,6 +3678,7 @@ const char *ark_vfs_error_name(int32_t err)
     case ARK_E_BUSY:        return "busy";
     case ARK_E_NXIO:        return "no such device or address";
     case ARK_E_PERM:        return "operation not permitted";
+    case ARK_E_XDEV:        return "cross-device link";
     default:                return "unknown";
     }
 }

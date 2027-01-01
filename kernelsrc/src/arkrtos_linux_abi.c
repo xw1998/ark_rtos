@@ -333,10 +333,10 @@
 #define LX_SYS_LLSEEK               (4005u)  /* ARM 140：_llseek（fd,hi,lo,ures,
                                              * whence），64 位出参走用户内存 */
 #define LX_SYS_ARM_STAT             (4010u)  /* ARM 106：旧 struct stat（64 字节） */
-#define LX_SYS_ARM_LSTAT            (4011u)  /* ARM 107：同上（本层无 symlink） */
+#define LX_SYS_ARM_LSTAT            (4011u)  /* ARM 107：不跟随末级符号链接 */
 #define LX_SYS_ARM_FSTAT32          (4012u)  /* ARM 108：fstat 旧布局 */
 #define LX_SYS_ARM_STAT64           (4013u)  /* ARM 195：stat64（96 字节） */
-#define LX_SYS_ARM_LSTAT64          (4014u)  /* ARM 196：同上 */
+#define LX_SYS_ARM_LSTAT64          (4014u)  /* ARM 196：不跟随末级符号链接 */
 #define LX_SYS_ARM_FSTAT64          (4015u)  /* ARM 197：fstat64 */
 #define LX_SYS_ARM_UNLINK           (4016u)  /* ARM 10：unlink(path)，没有 dirfd 格 */
 #define LX_SYS_ARM_MKDIR            (4017u)  /* ARM 39：mkdir(path, mode) */
@@ -1848,7 +1848,7 @@ typedef struct
 #define LX_O_DIRECT                 (0x4000u)    /* T71：io_uring PIPE 接受 O_DIRECT 但空操作 */
 #define LX_O_EXCL                   (0x80u)     /* T2b：openat2 的旗标白名单里认它 */
 #define LX_O_DIRECTORY              (0x10000u)  /* 目录打开（本层由来 open 自己判，旗标只做白名单） */
-#define LX_O_NOFOLLOW               (0x20000u)  /* 本层没有 symlink，认下来是空操作 */
+#define LX_O_NOFOLLOW               (0x20000u)  /* T141：末级是符号链接时 open 回 -ELOOP */
 /* T133：O_TMPFILE 位（__O_TMPFILE=0x400000，glibc 与 O_DIRECTORY 组合传入）。
  * 只认这一位本身：命中即走匿名文件分支，目标路径必须是一个目录。 */
 #define LX_O_TMPFILE                (0x400000u)
@@ -13917,6 +13917,20 @@ static int32 lx_open_core(char *path, uint32 flags)
         return (int32)(3u + i);
     }
 
+    /* T141：O_NOFOLLOW —— 末级是符号链接时不跟随，直接回 -ELOOP（Linux
+     * 只判末级：中间级符号链接照常展开）。非链接路径不受影响。 */
+    if((flags & (uint32)LX_O_NOFOLLOW) != 0u)
+    {
+        arkrtos_vfs_app_meta_t lmeta;
+
+        if((arkrtos_vfs_app_lstat_meta(path, &lmeta) == 0) &&
+           ((lmeta.mode & (uint32)ARKRTOS_VFS_S_IFMT) ==
+            (uint32)ARKRTOS_VFS_S_IFLNK))
+        {
+            return -LX_ELOOP;
+        }
+    }
+
     /* 路径是**命名空间**路径（/mnt/ram/xxx 是挂载点），必须走 VFS 门面；
      * arkrtos_fs_stat_path() 解的是卷内路径，拿错一层问就会把一个存在
      * 的文件报成 -ENOENT（2026-11-19 在 QEMU 上撞到的就是这个）。 */
@@ -13973,11 +13987,29 @@ static int32 lx_open_core(char *path, uint32 flags)
     {
         /* T106：O_CREAT 建空文件（与 Linux 同义：父目录不存在回 -ENOENT、
          * 只读挂载回 -EROFS）。建文件走整文件覆盖写（len=0），建完按普通
-         * 文件继续走下面的打开流程。 */
-        if((st_rc == LX_VFS_ENOENT) && ((flags & (uint32)LX_O_CREAT) != 0u))
+         * 文件继续走下面的打开流程。
+         * T141：非 ENOENT 的失败如实回（-ENAMETOOLONG/-EIO 等不再一律
+         * -ENOENT）；末级是悬空符号链接时，O_CREAT|O_EXCL 回 -EEXIST（不跟
+         * 随末级），不带 O_EXCL 则按链接目标建（VFS 展开链接后落目标名）。 */
+        if(st_rc != LX_VFS_ENOENT)
         {
+            return lx_vfs_to_errno(st_rc);
+        }
+        if((flags & (uint32)LX_O_CREAT) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        {
+            arkrtos_vfs_app_meta_t lmeta;
             int32 crc;
 
+            if((arkrtos_vfs_app_lstat_meta(path, &lmeta) == 0) &&
+               ((lmeta.mode & (uint32)ARKRTOS_VFS_S_IFMT) ==
+                (uint32)ARKRTOS_VFS_S_IFLNK) &&
+               ((flags & (uint32)LX_O_EXCL) != 0u))
+            {
+                return -LX_EEXIST;
+            }
             crc = arkrtos_vfs_app_writable(path);
             if(crc != 0)
             {
@@ -13992,10 +14024,17 @@ static int32 lx_open_core(char *path, uint32 flags)
             mode = (uint32)ARKRTOS_VFS_S_IFREG | 0644u;
             created = 1u;
         }
-        else
-        {
-            return -LX_ENOENT;
-        }
+    }
+
+    /* T141：O_CREAT|O_EXCL 只在「路径原本已存在」时回 -EEXIST；上面刚用
+     * O_CREAT 建出来的不算已存在（T129：bzip2 -k 用 O_EXCL 建 *.bz2）。
+     * 放在类型分派之前：已存在的目录/链接/socket 节点也算已存在（Linux
+     * 先判存在再判类型）。 */
+    if((created == 0u) &&
+       ((flags & (uint32)LX_O_CREAT) != 0u) &&
+       ((flags & (uint32)LX_O_EXCL) != 0u))
+    {
+        return -LX_EEXIST;
     }
 
     /* 目录只能只读打开（Linux 同义：对目录 O_WRONLY/O_RDWR/O_CREAT/O_TRUNC
@@ -14026,6 +14065,18 @@ static int32 lx_open_core(char *path, uint32 flags)
         {
             return -LX_ENOTDIR;
         }
+        /* T141：特殊节点 open 的口径（Linux）：字符/块设备节点没有驱动
+         * 绑定 → -ENXIO；FIFO 节点是命名管道，本层真管道语义在后续批次接入，
+         * 这里先如实 -ENOSYS（不假装打开成功）。 */
+        if(((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFCHR) ||
+           ((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFBLK))
+        {
+            return -LX_ENXIO;
+        }
+        if((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFIFO)
+        {
+            return -LX_ENOSYS;
+        }
         /* T106：普通文件可写打开。先问挂载点是否可写（RO 挂载 → -EROFS，
          * 与 Linux 在只读挂载上 open 写同义），再处理 O_EXCL / O_TRUNC；
          * FILEMAP 档的 O_RDWR（无 CREAT/TRUNC）也在这里，wr=1 同样成立。 */
@@ -14036,15 +14087,6 @@ static int32 lx_open_core(char *path, uint32 flags)
             if(wrc != 0)
             {
                 return lx_vfs_to_errno(wrc);
-            }
-            /* T129：O_CREAT|O_EXCL 只在"路径原本已存在"时回 -EEXIST；
-             * 上面刚为空文件建出来的不算已存在（bzip2 -k 用 O_EXCL 建 *.bz2，
-             * 旧代码刚建完就回 -EEXIST，还留下一个 0 字节的残件）。 */
-            if((created == 0u) &&
-               ((flags & (uint32)LX_O_CREAT) != 0u) &&
-               ((flags & (uint32)LX_O_EXCL) != 0u))
-            {
-                return -LX_EEXIST;
             }
             if((flags & (uint32)LX_O_TRUNC) != 0u)
             {
@@ -19866,9 +19908,12 @@ static int32 lx_pread64(void *p_ctx)
 
 /* linux_dirent64 的 d_type。 */
 #define LX_DT_UNKNOWN               (0u)
+#define LX_DT_FIFO                  (1u)
 #define LX_DT_CHR                   (2u)
 #define LX_DT_DIR                   (4u)
+#define LX_DT_BLK                   (6u)
 #define LX_DT_REG                   (8u)
+#define LX_DT_LNK                   (10u)
 #define LX_DT_SOCK                  (12u)
 /* linux_dirent64 的头：d_ino(8) + d_off(8) + d_reclen(2) + d_type(1)。 */
 #define LX_DIRENT_HDR               (19u)
@@ -19896,6 +19941,7 @@ static int32 lx_pread64(void *p_ctx)
 #define LX_VFS_ELOOP                (-14)
 #define LX_VFS_ENXIO                (-16)
 #define LX_VFS_EPERM                (-17)   /* T123：单身份内核下 chown 到别的属主 */
+#define LX_VFS_EXDEV                (-18)   /* T141：硬链接跨挂载点 */
 
 /* 进程的 umask。Linux 是「文件创建时按它清位」；本层没有按 mode 建文件的
  * 路径（openat 建文件是 -EROFS、VFS 的 mkdir 不带 mode），所以它只被记账
@@ -19959,34 +20005,32 @@ static unsigned long long lx_ino_of(const char *path)
     return (h == 0ull) ? 1ull : h;
 }
 
-/* 目录项名字的 inode 身份：把「目录路径 + 名字」拼成绝对路径再取哈希，
- * 与对同名路径直接 stat 得到的 st_ino 一致（getdents64 的 d_ino 必须和
- * stat 的 st_ino 对得上，否则 readdir 之后拿名字再 stat 的程序会以为换了个
- * 文件）。目录已是规范化绝对路径，根目录 "/" 不再补斜杠。 */
-static unsigned long long lx_ino_join(const char *dir, const char *name)
+/* 把「目录路径 + 名字」拼成绝对路径（写进 out）。目录已是规范化绝对路径，
+ * 根目录 "/" 不再补斜杠。getdents64 用拼出来的路径向 VFS 问 inode 身份
+ * （T141：硬链接与 stat 报同一个数），问不到时回退到 lx_ino_of 路径哈希。 */
+static void lx_join_path(const char *dir, const char *name, char *out,
+                         uint32 cap)
 {
-    char   joined[LX_PATH_MAX];
     uint32 i = 0u;
     uint32 j = 0u;
 
-    while((dir[i] != 0) && ((i + 2u) < (uint32)sizeof(joined)))
+    while((dir[i] != 0) && ((i + 2u) < cap))
     {
-        joined[i] = dir[i];
+        out[i] = dir[i];
         i++;
     }
-    if((i == 0u) || (joined[i - 1u] != '/'))
+    if((i == 0u) || (out[i - 1u] != '/'))
     {
-        joined[i] = '/';
+        out[i] = '/';
         i++;
     }
-    while((name[j] != 0) && ((i + 1u) < (uint32)sizeof(joined)))
+    while((name[j] != 0) && ((i + 1u) < cap))
     {
-        joined[i] = name[j];
+        out[i] = name[j];
         i++;
         j++;
     }
-    joined[i] = 0;
-    return lx_ino_of(joined);
+    out[i] = 0;
 }
 
 /* 一份 stat 写进内核缓冲，返回字节数（= 布局长度）。uid/gid/mtime 来自 VFS
@@ -20010,10 +20054,13 @@ static unsigned long long lx_ino_join(const char *dir, const char *name)
 
 static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
                            uint32 uid, uint32 gid, uint32 mtime,
-                           unsigned long long ino, unsigned long long rdev)
+                           unsigned long long ino, unsigned long long rdev,
+                           uint32 nlink)
 {
     uint32 blocks = ((size + 511u) / 512u);
-    uint32 nlink  = (((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR) ? 2u : 1u);
+    uint32 nlink_out = (nlink != 0u) ? nlink
+                                     : (((mode & (uint32)ARKRTOS_VFS_S_IFMT) ==
+                                         (uint32)ARKRTOS_VFS_S_IFDIR) ? 2u : 1u);
 
     if(layout == (uint8)LX_ST_LP64)
     {
@@ -20021,7 +20068,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
         lx_st_put64(p, 0u,  1ull);                          /* st_dev */
         lx_st_put64(p, 8u,  ino);                           /* st_ino */
         lx_st_put32(p, 16u, mode);                          /* st_mode */
-        lx_st_put32(p, 20u, nlink);                         /* st_nlink */
+        lx_st_put32(p, 20u, nlink_out);                     /* st_nlink */
         lx_st_put32(p, 24u, uid);                           /* st_uid */
         lx_st_put32(p, 28u, gid);                           /* st_gid */
         lx_st_put64(p, 32u, rdev);                          /* st_rdev */
@@ -20039,7 +20086,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
         lx_st_put64(p, 0u,  1ull);                          /* st_dev */
         lx_st_put64(p, 88u, ino);                           /* st_ino@88 */
         lx_st_put32(p, 16u, mode);                          /* st_mode */
-        lx_st_put32(p, 20u, nlink);                         /* st_nlink */
+        lx_st_put32(p, 20u, nlink_out);                     /* st_nlink */
         lx_st_put32(p, 24u, uid);                           /* st_uid */
         lx_st_put32(p, 28u, gid);                           /* st_gid */
         lx_st_put64(p, 32u, rdev);                          /* st_rdev */
@@ -20058,7 +20105,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
     lx_st_put32(p, 0u,  1u);                                /* st_dev */
     lx_st_put32(p, 4u,  (uint32)ino);                       /* st_ino（路径身份低位）*/
     lx_st_put16(p, 8u,  mode & 0xFFFFu);                    /* st_mode */
-    lx_st_put16(p, 10u, nlink & 0xFFFFu);                   /* st_nlink */
+    lx_st_put16(p, 10u, nlink_out & 0xFFFFu);               /* st_nlink */
     lx_st_put16(p, 12u, uid & 0xFFFFu);                     /* st_uid */
     lx_st_put16(p, 14u, gid & 0xFFFFu);                     /* st_gid */
     lx_st_put32(p, 16u, (uint32)rdev);                      /* st_rdev */
@@ -20078,7 +20125,8 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
 
 static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
                           uint32 size, uint32 uid, uint32 gid, uint32 mtime,
-                          unsigned long long ino, unsigned long long rdev)
+                          unsigned long long ino, unsigned long long rdev,
+                          uint32 nlink)
 {
     uint8  buf[LX_ST_MAX_BYTES];
     uint32 n;
@@ -20087,7 +20135,8 @@ static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
     {
         return -LX_EFAULT;
     }
-    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime, ino, rdev);
+    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime, ino, rdev,
+                     nlink);
     if(arkrtos_copy_to_user((void *)ubuf, buf, n) != 0)
     {
         return -LX_EFAULT;
@@ -20117,6 +20166,7 @@ static int32 lx_vfs_to_errno(int32 arc)
     case LX_VFS_ELOOP:          return -LX_ELOOP;
     case LX_VFS_ENXIO:          return -LX_ENXIO;
     case LX_VFS_EPERM:          return -LX_EPERM;
+    case LX_VFS_EXDEV:          return -LX_EXDEV;
     case LX_VFS_EIO:
     default:                    return -LX_EIO;
     }
@@ -20406,9 +20456,12 @@ static int32 lx_dirfd_check(int32 dirfd, char *path, uint32 cap)
 }
 
 static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
-                              uint8 layout)
+                              uint8 layout, uint32 nofollow)
 {
     arkrtos_vfs_app_meta_t meta;
+    unsigned long long ino;
+    unsigned long long rdev;
+    int32 rc;
 
     if(path[0] == 0)
     {
@@ -20420,19 +20473,29 @@ static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
                             (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
                             0u, 0u, 0u, 0u, lx_ino_of(path),
                             (unsigned long long)LX_RDEV_ENC(LX_RDEV_NULL_MAJOR,
-                                                            LX_RDEV_NULL_MINOR));
+                                                            LX_RDEV_NULL_MINOR),
+                            0u);
     }
-    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    /* T141：nofollow 时取符号链接本身的元数据（lstat）。ino/rdev/nlink 来自
+     * VFS 核心（硬链接同 inode 同数、nlink 是真链接数）；旧桩给 0 时回退到
+     * 路径哈希/1，保持既有口径。 */
+    rc = (nofollow != 0u) ? arkrtos_vfs_app_lstat_meta(path, &meta)
+                          : arkrtos_vfs_app_stat_meta(path, &meta);
+    if(rc < 0)
     {
-        return -LX_ENOENT;
+        return lx_vfs_to_errno(rc);
     }
+    ino  = (meta.ino != 0ull) ? (unsigned long long)meta.ino : lx_ino_of(path);
+    rdev = (unsigned long long)meta.rdev;
     return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
-                        meta.uid, meta.gid, meta.mtime, lx_ino_of(path), 0ull);
+                        meta.uid, meta.gid, meta.mtime, ino, rdev,
+                        (uint32)meta.nlink);
 }
 
 /* stat/lstat(path, buf)：路径在第 idx 个参数，缓冲在第 idx+1 个。
- * lstat 与 stat 同义：VFS 没有 symlink，不存在「跟随与否」的差别。 */
-static int32 lx_stat_path_of(void *p_ctx, uint32 idx, uint8 layout)
+ * nofollow=1 是 lstat：末级是符号链接时报链接自己的 mode/ino。 */
+static int32 lx_stat_path_of(void *p_ctx, uint32 idx, uint8 layout,
+                             uint32 nofollow)
 {
     char  path[LX_PATH_MAX];
     int32 rc;
@@ -20442,7 +20505,8 @@ static int32 lx_stat_path_of(void *p_ctx, uint32 idx, uint8 layout)
     {
         return rc;
     }
-    return lx_stat_path_buf(path, ARKRTOS_SVC_ARG(p_ctx, idx + 1u), layout);
+    return lx_stat_path_buf(path, ARKRTOS_SVC_ARG(p_ctx, idx + 1u), layout,
+                            nofollow);
 }
 
 /* fstat(fd, buf)。标准流没有别名时按控制台（字符设备 0666）报；管道与 socket
@@ -20451,6 +20515,7 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
 {
     arkrtos_vfs_app_meta_t meta;
     int32  idx;
+    int32  rc;
 
     if(fd < 0)
     {
@@ -20466,7 +20531,8 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
                                 0u, 0u, 0u, 0u, 0ull,
                                 (unsigned long long)LX_RDEV_ENC(
                                     LX_RDEV_CONSOLE_MAJOR,
-                                    LX_RDEV_CONSOLE_MINOR));
+                                    LX_RDEV_CONSOLE_MINOR),
+                                0u);
         }
     }
     else
@@ -20483,7 +20549,7 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         /* memfd 是普通文件的样子（Linux 上也报 S_IFREG），长度问对象。 */
         return lx_stat_emit(ubuf, layout,
                             (uint32)(ARKRTOS_VFS_S_IFREG | 0x1B6u),
-                            lx_memfd_size(idx), 0u, 0u, 0u, 0ull, 0ull);
+                            lx_memfd_size(idx), 0u, 0u, 0u, 0ull, 0ull, 0u);
     }
     if(s_fd[idx].kind == (uint8)LX_FD_NULL)
     {
@@ -20492,23 +20558,27 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
                             (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
                             0u, 0u, 0u, 0u, lx_ino_of(s_fd[idx].path),
                             (unsigned long long)LX_RDEV_ENC(LX_RDEV_NULL_MAJOR,
-                                                            LX_RDEV_NULL_MINOR));
+                                                            LX_RDEV_NULL_MINOR),
+                            0u);
     }
     if((s_fd[idx].kind == LX_FD_FILE) || (s_fd[idx].kind == LX_FD_DIR))
     {
         /* 现场问一次：打开之后文件可能被改过长度/权限/时间，fd 里那份只是
          * 打开时的快照。 */
-        if(arkrtos_vfs_app_stat_meta(s_fd[idx].path, &meta) < 0)
+        rc = arkrtos_vfs_app_stat_meta(s_fd[idx].path, &meta);
+        if(rc < 0)
         {
-            return -LX_ENOENT;
+            return lx_vfs_to_errno(rc);
         }
         return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
                             meta.uid, meta.gid, meta.mtime,
-                            lx_ino_of(s_fd[idx].path), 0ull);
+                            (meta.ino != 0ull) ? (unsigned long long)meta.ino
+                                               : lx_ino_of(s_fd[idx].path),
+                            (unsigned long long)meta.rdev, (uint32)meta.nlink);
     }
     return lx_stat_emit(ubuf, layout,
                         (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
-                        0u, 0u, 0u, 0u, 0ull, 0ull);
+                        0u, 0u, 0u, 0u, 0ull, 0ull, 0u);
 }
 
 /* fstat(80)：fd → 本机原生 64 位布局。 */
@@ -20546,18 +20616,31 @@ static int32 lx_newfstatat(void *p_ctx)
     {
         return rc;
     }
-    return lx_stat_path_buf(path, ubuf, (uint8)LX_ST_NATIVE);
+    return lx_stat_path_buf(path, ubuf, (uint8)LX_ST_NATIVE,
+                            ((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+                                ? 1u : 0u);
 }
 
-/* ARM 旧 stat(106) / lstat(107) / fstat(108)：64 字节布局。 */
+/* ARM 旧 stat(106) / lstat(107) / fstat(108)：64 字节布局。lstat 不跟随
+ * 末级符号链接（T141）。 */
 static int32 lx_arm_stat(void *p_ctx)
 {
-    return lx_stat_path_of(p_ctx, 0u, (uint8)LX_ST_ARM32);
+    return lx_stat_path_of(p_ctx, 0u, (uint8)LX_ST_ARM32, 0u);
+}
+
+static int32 lx_arm_lstat(void *p_ctx)
+{
+    return lx_stat_path_of(p_ctx, 0u, (uint8)LX_ST_ARM32, 1u);
 }
 
 static int32 lx_arm_stat64(void *p_ctx)
 {
-    return lx_stat_path_of(p_ctx, 0u, (uint8)LX_ST_ARM64);
+    return lx_stat_path_of(p_ctx, 0u, (uint8)LX_ST_ARM64, 0u);
+}
+
+static int32 lx_arm_lstat64(void *p_ctx)
+{
+    return lx_stat_path_of(p_ctx, 0u, (uint8)LX_ST_ARM64, 1u);
 }
 
 static int32 lx_arm_fstat(void *p_ctx)
@@ -20579,6 +20662,9 @@ static uint32 lx_dt_of(uint32 mode)
     case ARKRTOS_VFS_S_IFREG:   return (uint32)LX_DT_REG;
     case ARKRTOS_VFS_S_IFDIR:   return (uint32)LX_DT_DIR;
     case ARKRTOS_VFS_S_IFCHR:   return (uint32)LX_DT_CHR;
+    case ARKRTOS_VFS_S_IFIFO:   return (uint32)LX_DT_FIFO;
+    case ARKRTOS_VFS_S_IFBLK:   return (uint32)LX_DT_BLK;
+    case ARKRTOS_VFS_S_IFLNK:   return (uint32)LX_DT_LNK;
     case ARKRTOS_VFS_S_IFSOCK:  return (uint32)LX_DT_SOCK;
     default:                    return (uint32)LX_DT_UNKNOWN;
     }
@@ -20646,6 +20732,8 @@ static int32 lx_getdents64(void *p_ctx)
         uint32 nlen = 0u;
         uint32 reclen;
         uint32 i;
+        char   joined[LX_PATH_MAX];
+        unsigned long long dino = 0ull;
 
         if(arkrtos_vfs_app_readdir(h, name, (uint32)sizeof(name), &m, &sz) != 0)
         {
@@ -20669,7 +20757,12 @@ static int32 lx_getdents64(void *p_ctx)
         {
             ent[i] = 0u;
         }
-        lx_st_put64(ent, 0u, lx_ino_join(s_fd[idx].path, name));      /* d_ino */
+        lx_join_path(s_fd[idx].path, name, joined, (uint32)sizeof(joined));
+        if(arkrtos_vfs_app_ino_of(joined, &dino) != 0)
+        {
+            dino = lx_ino_of(joined);
+        }
+        lx_st_put64(ent, 0u, dino);                                    /* d_ino */
         lx_st_put64(ent, 8u, lx_ofd_f(&s_fd[idx])->dir_off + 1ull); /* d_off */
         lx_st_put16(ent, 16u, reclen);                                /* d_reclen */
         ent[18] = (uint8)lx_dt_of(m);                                 /* d_type */
@@ -20845,14 +20938,15 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
     lx_lease_break_path(opath, 1u);
     lx_lease_break_path(npath, 1u);
     {
-        uint32 rsize = 0u;
-        uint32 rmode = 0u;
-        uint32 dsize = 0u;
-        uint32 dmode = 0u;
+        arkrtos_vfs_app_meta_t rmeta;
+        arkrtos_vfs_app_meta_t dmeta;
         uint8  isdir = 0u;
 
-        if((arkrtos_vfs_app_stat(opath, &rsize, &rmode) == 0) &&
-           ((rmode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR))
+        /* T141：用 lstat 口径判类型 —— rename 不跟随末级符号链接：源是链接
+         * 时按链接本身（不是目录），目标是链接时它不是目录、可按非目录
+         * 目标被替换。 */
+        if((arkrtos_vfs_app_lstat_meta(opath, &rmeta) == 0) &&
+           ((rmeta.mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR))
         {
             isdir = 1u;
         }
@@ -20865,8 +20959,8 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
              * （非原子，但调用方看到的是 POSIX 结果）。目录目标不覆盖，
              * 原样返回 -EEXIST。 */
             if((isdir == 0u) &&
-               (arkrtos_vfs_app_stat(npath, &dsize, &dmode) == 0) &&
-               ((dmode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR) &&
+               (arkrtos_vfs_app_lstat_meta(npath, &dmeta) == 0) &&
+               ((dmeta.mode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR) &&
                (arkrtos_vfs_app_unlink(npath) == 0))
             {
                 rc = arkrtos_vfs_app_rename(opath, npath);
@@ -21399,17 +21493,53 @@ static int32 lx_fchmodat(void *p_ctx)
 }
 
 /* fchmodat2(452)：与 fchmodat 同，多一个 flags。Linux 只认
- * AT_SYMLINK_NOFOLLOW（本层无 symlink，等于空操作），其余位 -EINVAL。 */
+ * AT_SYMLINK_NOFOLLOW，其余位 -EINVAL。T141：带 NOFOLLOW 时末级是符号
+ * 链接 → -EOPNOTSUPP（Linux 对链接调 chmod 的结果，不能改链接目标）；不是
+ * 链接则照常改。 */
 static int32 lx_fchmodat2(void *p_ctx)
 {
     uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    char   path[LX_PATH_MAX];
+    int32  rc;
 
     if((flags & ~(uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
     {
         return -LX_EINVAL;
     }
-    return lx_chmod_path(p_ctx, ARKRTOS_SVC_ARG(p_ctx, 0u), 1u,
-                         ARKRTOS_SVC_ARG(p_ctx, 2u));
+    if((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) == 0u)
+    {
+        return lx_chmod_path(p_ctx, ARKRTOS_SVC_ARG(p_ctx, 0u), 1u,
+                             ARKRTOS_SVC_ARG(p_ctx, 2u));
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                        (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    {
+        arkrtos_vfs_app_meta_t meta;
+
+        rc = arkrtos_vfs_app_lstat_meta(path, &meta);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        if((meta.mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFLNK)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+    }
+    return lx_chmod_apply(path, ARKRTOS_SVC_ARG(p_ctx, 2u));
 }
 
 /* ARM 15：chmod(path, mode)，没有 dirfd 格。 */
@@ -21448,8 +21578,9 @@ static int32 lx_chown_apply(const char *path, uint32 uid, uint32 gid)
     return 0;
 }
 
-/* fchownat(54) / ARM 325：flags 只认 AT_SYMLINK_NOFOLLOW；path 为空且带
- * AT_EMPTY_PATH 时按 dirfd 本身（= fchown）。 */
+/* fchownat(54) / ARM 325：flags 只认 AT_SYMLINK_NOFOLLOW 与 AT_EMPTY_PATH；
+ * path 为空且带 AT_EMPTY_PATH 时按 dirfd 本身（= fchown）。T141：带
+ * NOFOLLOW 时改符号链接自己的属主（lchown 口径，不跟随）。 */
 static int32 lx_fchownat(void *p_ctx)
 {
     int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -21485,6 +21616,17 @@ static int32 lx_fchownat(void *p_ctx)
     if(rc != 0)
     {
         return rc;
+    }
+    if((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+    {
+        rc = arkrtos_vfs_app_lchown(path, uid, gid);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+        LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
+        return 0;
     }
     return lx_chown_apply(path, uid, gid);
 }
@@ -21964,11 +22106,14 @@ static int32 lx_membarrier(void *p_ctx)
 }
 
 /* statx(291)：把 VFS 的元数据按 struct statx（256 字节，64 位布局）摊开。
- * 规矩是 **stx_mask 声明哪几位有效**，调用方只看这些位；所以 atime/ctime/nlink
- * 这类**没有来源**的字段保持 0 且不置位 —— 把 nlink 填成 1 会让 tar/find
- * 的硬链接判断拿到假事实，比「没有这个字段」糟得多。
+ * 规矩是 **stx_mask 声明哪几位有效**，调用方只看这些位；所以 atime/ctime
+ * 这类**没有来源**的字段保持 0 且不置位。
+ * T141：nlink 有来源了（VFS 核心的真链接数，硬链接同 inode 同数）：meta.nlink
+ * 非 0 时填 stx_nlink 并置 LX_STATX_NLINK；0 表示「这个对象没有链接数概念」
+ * （管道/控制台/memfd/旧桩），保持 0 且不置位 —— 不编一个 1 出来。
  * T119：stx_ino 与 stx_dev_major/minor 不再是「没有来源」—— 与 stat 同一口径
- * （stx_ino = 路径身份 lx_ino_of、st_dev = makedev(0,1) 即 1），并置 LX_STATX_INO。
+ * （stx_ino = VFS 核心的 inode 身份、拿不到时回退路径身份 lx_ino_of、
+ * st_dev = makedev(0,1) 即 1），并置 LX_STATX_INO。
  * 为什么必须：loongarch64 的 glibc 把 stat/fstat 走 statx(291)（不是 newfstatat），
  * ld.so 的 _dl_get_file_id 用 fstat 的 dev+ino 判「这个文件是不是已经加载过」；
  * stx_ino/dev 恒 0 时 libc.so.6 与主程序身份相同，ld.so 直接复用主程序的 map
@@ -21977,6 +22122,7 @@ static int32 lx_membarrier(void *p_ctx)
 #define LX_STATX_BYTES              (256u)
 #define LX_STATX_TYPE               (0x00000001u)
 #define LX_STATX_MODE               (0x00000002u)
+#define LX_STATX_NLINK              (0x00000004u)
 #define LX_STATX_UID                (0x00000008u)
 #define LX_STATX_GID                (0x00000010u)
 #define LX_STATX_MTIME              (0x00000040u)
@@ -21992,6 +22138,9 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
     *p_ino = 0ull;
     *p_rdev_major = 0u;
     *p_rdev_minor = 0u;
+    p_meta->ino = 0ull;
+    p_meta->rdev = 0u;
+    p_meta->nlink = 0u;
     if(path[0] == 0)
     {
         int32 idx;
@@ -22069,11 +22218,21 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
             p_meta->mtime = 0u;
             return 0;
         }
-        if(arkrtos_vfs_app_stat_meta(s_fd[idx].path, p_meta) < 0)
         {
-            return -LX_ENOENT;
+            int32 frc = arkrtos_vfs_app_stat_meta(s_fd[idx].path, p_meta);
+
+            if(frc < 0)
+            {
+                return lx_vfs_to_errno(frc);
+            }
         }
-        *p_ino = lx_ino_of(s_fd[idx].path);
+        *p_ino = (p_meta->ino != 0ull) ? (unsigned long long)p_meta->ino
+                                       : lx_ino_of(s_fd[idx].path);
+        if(p_meta->rdev != 0u)
+        {
+            *p_rdev_major = (p_meta->rdev >> 8) & 0xFFFu;
+            *p_rdev_minor = p_meta->rdev & 0xFFu;
+        }
         return 0;
     }
     {
@@ -22096,11 +22255,23 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
         *p_rdev_minor = LX_RDEV_NULL_MINOR;
         return 0;
     }
-    if(arkrtos_vfs_app_stat_meta(path, p_meta) < 0)
     {
-        return -LX_ENOENT;
+        int32 prc = ((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+                        ? arkrtos_vfs_app_lstat_meta(path, p_meta)
+                        : arkrtos_vfs_app_stat_meta(path, p_meta);
+
+        if(prc < 0)
+        {
+            return lx_vfs_to_errno(prc);
+        }
     }
-    *p_ino = lx_ino_of(path);
+    *p_ino = (p_meta->ino != 0ull) ? (unsigned long long)p_meta->ino
+                                   : lx_ino_of(path);
+    if(p_meta->rdev != 0u)
+    {
+        *p_rdev_major = (p_meta->rdev >> 8) & 0xFFFu;
+        *p_rdev_minor = p_meta->rdev & 0xFFu;
+    }
     return 0;
 }
 
@@ -22119,12 +22290,17 @@ static int32 lx_statx_emit(unsigned long ubuf,
     {
         return -LX_EFAULT;
     }
+    if(p_meta->nlink != 0u)
+    {
+        mask |= (uint32)LX_STATX_NLINK;
+    }
     for(i = 0u; i < (uint32)sizeof(b); i++)
     {
         b[i] = 0u;
     }
     lx_st_put32(b, 0u,   mask);
     lx_st_put32(b, 4u,   4096u);                     /* stx_blksize */
+    lx_st_put32(b, 16u,  p_meta->nlink);             /* stx_nlink */
     lx_st_put32(b, 20u,  p_meta->uid);
     lx_st_put32(b, 24u,  p_meta->gid);
     lx_st_put16(b, 28u,  (p_meta->mode & 0xFFFFu));
@@ -23894,58 +24070,103 @@ static int32 lx_set_domainname(void *p_ctx)
     return 0;
 }
 
-/* mknodat(33) / symlinkat(36) / linkat(37)：只读卷上的建节点。
- * 判序：路径能拷进来 → 目标已存在就 -EEXIST（Linux 先报这个）→ 否则 -EROFS。
- * 不假装建成功：本层 VFS 只有普通文件与目录两种节点，设备节点/符号链接/
- * 硬链接都没有对应对象；只读卷上连普通文件也不该被建出来。 */
-static int32 lx_create_ro_core(int32 dirfd, char *path)
+/* mknodat(33)：建节点（T141：VFS 有 FIFO/设备节点/socket 节点/普通文件）。
+ * mode 的 type 只认 0/REG/FIFO/CHR/BLK/SOCK（Linux 同义，其它 -EINVAL）；
+ * 权限位按 umask 清掉后交给 VFS。REG/type=0 走整文件覆盖写建空文件再按
+ * 需 chmod；SOCK 走命名 socket 绑定（T87 的 app_sock_bind，冲突 VFS 回
+ * EEXIST → -EEXIST）；FIFO/CHR/BLK 走核心的 mknod。 */
+static int32 lx_mknodat(void *p_ctx)
 {
-    uint32 size = 0u;
-    uint32 mode = 0u;
-    int32 rc;
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 mode  = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 rdev  = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32 type  = mode & (uint32)ARKRTOS_VFS_S_IFMT;
+    uint32 perm  = (mode & (uint32)ARKRTOS_VFS_S_PERM) & ~s_umask;
+    char   path[LX_PATH_MAX];
+    int32  rc;
 
+    if((type != 0u) &&
+       (type != (uint32)ARKRTOS_VFS_S_IFREG) &&
+       (type != (uint32)ARKRTOS_VFS_S_IFIFO) &&
+       (type != (uint32)ARKRTOS_VFS_S_IFCHR) &&
+       (type != (uint32)ARKRTOS_VFS_S_IFBLK) &&
+       (type != (uint32)ARKRTOS_VFS_S_IFSOCK))
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
     if(path[0] == 0)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(dirfd, path, (uint32)LX_PATH_MAX);
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
     }
-    if(arkrtos_vfs_app_stat(path, &size, &mode) == 0)
+    if((type == 0u) || (type == (uint32)ARKRTOS_VFS_S_IFREG))
     {
-        return -LX_EEXIST;
+        arkrtos_vfs_app_meta_t meta;
+
+        if(arkrtos_vfs_app_lstat_meta(path, &meta) == 0)
+        {
+            return -LX_EEXIST;
+        }
+        rc = arkrtos_vfs_app_writable(path);
+        if(rc != 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        rc = arkrtos_vfs_write_file(path, NULL, 0u);
+        if(rc != 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        if(perm != 0u)
+        {
+            (void)arkrtos_vfs_app_chmod(path, perm);
+        }
+        LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+        LX_FAN_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+        return 0;
     }
-    return -LX_EROFS;
-}
-
-static int32 lx_create_ro(void *p_ctx, uint32 path_arg, uint32 dirfd_arg)
-{
-    int32 dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, dirfd_arg);
-    char  path[LX_PATH_MAX];
-    int32 rc;
-
-    rc = lx_copy_path(p_ctx, path_arg, path, (uint32)sizeof(path));
-    if(rc != 0)
+    if(type == (uint32)ARKRTOS_VFS_S_IFSOCK)
     {
-        return rc;
+        rc = arkrtos_vfs_app_sock_bind(path);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        if(perm != 0u)
+        {
+            (void)arkrtos_vfs_app_chmod(path, perm);
+        }
+        LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+        LX_FAN_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+        return 0;
     }
-    return lx_create_ro_core(dirfd, path);
+    rc = arkrtos_vfs_app_mknod(path, type | perm, rdev);
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+    LX_FAN_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+    return 0;
 }
 
-static int32 lx_mknodat(void *p_ctx)
-{
-    return lx_create_ro(p_ctx, 1u, 0u);
-}
-
+/* symlinkat(36)：建符号链接（T141）。target 原样保存、不要求存在；linkpath
+ * 名字已占用 → -EEXIST（VFS 回）。 */
 static int32 lx_symlinkat(void *p_ctx)
 {
     char  target[LX_PATH_MAX];
+    char  path[LX_PATH_MAX];
     int32 rc;
 
-    /* 目标串也要能读进来：坏指针在任何实现里都是 -EFAULT，不能在「反正
-     * 要 EROFS」的借口下省掉这次校验。 */
     rc = lx_copy_path(p_ctx, 0u, target, (uint32)sizeof(target));
     if(rc != 0)
     {
@@ -23955,30 +24176,66 @@ static int32 lx_symlinkat(void *p_ctx)
     {
         return -LX_ENOENT;      /* Linux：目标为空 -ENOENT */
     }
-    return lx_create_ro(p_ctx, 2u, 1u);
+    rc = lx_copy_path(p_ctx, 2u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 1u), path,
+                        (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = arkrtos_vfs_app_symlink(target, path);
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+    LX_FAN_NOTE_PARENT(path, LX_IN_CREATE, 0u, 0u);
+    return 0;
 }
 
+/* linkat(37)：建硬链接（T141）。AT_SYMLINK_FOLLOW 时旧路径的末级符号链接
+ * 先跟随到目标；不带时链接的是链接本身。跨挂载点由 VFS 回 -EXDEV。 */
 static int32 lx_linkat_core(int32 oldfd, char *opath, int32 newfd,
                             char *npath, uint32 flags)
 {
-    int32 rc;
+    uint32 follow;
+    int32  rc;
 
     if((opath[0] == 0) || (npath[0] == 0))
     {
         return -LX_ENOENT;
     }
-    /* AT_SYMLINK_FOLLOW 与否都不改变「只读卷拒绝建硬链接」这个结论；
-     * 其余位是 Linux 的 -EINVAL，这里也照判。 */
     if((flags & ~(uint32)LX_AT_SYMLINK_FOLLOW) != 0u)
     {
         return -LX_EINVAL;
     }
+    follow = ((flags & (uint32)LX_AT_SYMLINK_FOLLOW) != 0u) ? 1u : 0u;
     rc = lx_dirfd_check(oldfd, opath, (uint32)LX_PATH_MAX);
     if(rc != 0)
     {
         return rc;
     }
-    return lx_create_ro_core(newfd, npath);
+    rc = lx_dirfd_check(newfd, npath, (uint32)LX_PATH_MAX);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = arkrtos_vfs_app_link(opath, npath, follow);
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(npath, LX_IN_CREATE, 0u, 0u);
+    LX_FAN_NOTE_PARENT(npath, LX_IN_CREATE, 0u, 0u);
+    return 0;
 }
 
 static int32 lx_linkat(void *p_ctx)
@@ -24047,8 +24304,9 @@ static int32 lx_close_range(void *p_ctx)
 }
 
 /* faccessat2(439)：faccessat + flags。只认 AT_EACCESS(0x200) 与
- * AT_SYMLINK_NOFOLLOW(0x100)：本层没有 euid 差异（唯一身份 0），也没有
- * symlink，所以这两个旗标是**恒真的空操作**；其余位如实 -EINVAL。 */
+ * AT_SYMLINK_NOFOLLOW(0x100)：本层没有 euid 差异（唯一身份 0），EACCESS 是
+ * 空操作；NOFOLLOW 查符号链接本身（T141：链接权限恒 0777，Linux 语义）。
+ * 其余位如实 -EINVAL。 */
 static int32 lx_faccessat2(void *p_ctx)
 {
     char  path[LX_PATH_MAX];
@@ -24070,6 +24328,20 @@ static int32 lx_faccessat2(void *p_ctx)
     if(rc != 0)
     {
         return rc;
+    }
+    if((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+    {
+        arkrtos_vfs_app_meta_t meta;
+
+        rc = arkrtos_vfs_app_lstat_meta(path, &meta);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        if((meta.mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFLNK)
+        {
+            return 0;           /* 链接本身恒 0777：F/R/W/X 全过 */
+        }
     }
     return lx_access_core(path, amode);
 }
@@ -24386,6 +24658,48 @@ static int32 lx_path_bounded_walk(const char *base, const char *rel,
     return 0;
 }
 
+/* T141：路径（归一后的绝对路径）上是否有任何一级是符号链接。
+ * RESOLVE_NO_SYMLINKS 要拒掉整条路径上的链接（不只是末级）；判到第一处就
+ * 回 1。逐级 lstat：链接的父目录是真实目录即可命中，链接文本本身不展开。
+ * 超长路径这里不报错，交给后续解析去报 -ENAMETOOLONG。 */
+static int32 lx_path_has_symlink(const char *path)
+{
+    char   prefix[LX_PATH_MAX];
+    uint32 n = 0u;
+    uint32 i;
+
+    while((path[n] != 0) && ((n + 1u) < (uint32)sizeof(prefix)))
+    {
+        prefix[n] = path[n];
+        n++;
+    }
+    if(path[n] != 0)
+    {
+        return 0;
+    }
+    for(i = 1u; i <= n; i++)
+    {
+        if((i == n) || (prefix[i] == '/'))
+        {
+            char  saved = prefix[i];
+            arkrtos_vfs_app_meta_t meta;
+
+            if(i > 1u)
+            {
+                prefix[i] = 0;
+                if((arkrtos_vfs_app_lstat_meta(prefix, &meta) == 0) &&
+                   ((meta.mode & (uint32)ARKRTOS_VFS_S_IFMT) ==
+                    (uint32)ARKRTOS_VFS_S_IFLNK))
+                {
+                    return 1;
+                }
+                prefix[i] = saved;
+            }
+        }
+    }
+    return 0;
+}
+
 /* 取路径所在的最深挂载点，写到 out（容量 cap）。无 VFS（count=0）或一个都
  * 没匹配时回 "/"。挂载点来自 arkrtos_vfs_mount_count()/mount_info()。 */
 static void lx_mount_target_of(const char *path, char *out, uint32 cap)
@@ -24465,7 +24779,9 @@ static void lx_mount_target_of(const char *path, char *out, uint32 cap)
  *          `..` 越出基准 -EXDEV；
  * IN_ROOT：绝对路径按 dirfd/cwd 为根解释，`..` 在根处钳住，先校验 dirfd；
  * NO_XDEV：起点与结果各自的最深挂载点不同 → -EXDEV；
- * CACHED / NO_MAGICLINKS / NO_SYMLINKS 只是接受（本层没有对应失败路径）。 */
+ * NO_SYMLINKS：在 lx_openat2_core 里按 lstat 逐级查（T141，路径上有链接
+ *              就 -ELOOP）；NO_MAGICLINKS 没有对应对象（本层没有 /proc/self/fd
+ *              一类的魔法链接），CACHED 是提示位。 */
 static int32 lx_path_resolve_openat2(int32 dirfd, char *path, uint32 cap,
                                      uint32 resolve)
 {
@@ -24597,9 +24913,10 @@ static int32 lx_path_resolve_openat2(int32 dirfd, char *path, uint32 cap,
 
 /* openat2(437)：openat + 一个显式的 struct open_how。
  *
- * resolve 位（T43 起全部兑现）：
- *   - RESOLVE_NO_SYMLINKS(0x04) / RESOLVE_NO_MAGICLINKS(0x02)：本层没有
- *     symlink，自然成立；
+ * resolve 位（T43 起全部兑现，T141 补 NO_SYMLINKS）：
+ *   - RESOLVE_NO_SYMLINKS(0x04)：路径上任何一级是符号链接 → -ELOOP（逐级
+ *     lstat 判定，见 lx_path_has_symlink）；
+ *   - RESOLVE_NO_MAGICLINKS(0x02)：本层没有魔法链接对象，自然成立；
  *   - RESOLVE_BENEATH(0x08) / RESOLVE_IN_ROOT(0x10)：带基准/钳根的组件级
  *     解析（互斥，同开 -EINVAL）；
  *   - RESOLVE_NO_XDEV(0x01)：起点与结果的最深挂载点不同 → -EXDEV；
@@ -24703,6 +25020,11 @@ static int32 lx_openat2_core(int32 dirfd, unsigned long upath,
     {
         return rc;
     }
+    if(((resolve & LX_RESOLVE_NO_SYMLINKS) != 0u) &&
+       (lx_path_has_symlink(path) != 0))
+    {
+        return -LX_ELOOP;
+    }
     return lx_open_core(path, flags);
 }
 
@@ -24714,17 +25036,20 @@ static int32 lx_openat2(void *p_ctx)
                            (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u));
 }
 
-/* readlinkat(78)：本层没有 symlink。存在但不是链接 → -EINVAL（Linux 对
- * 「不是符号链接」就是这个）；不存在 → -ENOENT。不假装读出一段内容。 */
+/* readlinkat(78)：读符号链接的文本（T141 起 VFS 有 symlink 对象）。
+ * 不是链接 → -EINVAL、不存在 → -ENOENT（Linux 同义）；buf 不加结尾 0，
+ * 截断时返回拷进去的字节数（bufsiz 为上限），完整长度由 VFS 报回。 */
 static int32 lx_readlinkat(void *p_ctx)
 {
     int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 2u);
     char   path[LX_PATH_MAX];
+    char   buf[LX_PATH_MAX];
     uint32 bufsiz = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    arkrtos_vfs_app_meta_t meta;
+    uint32 len = 0u;
     int32  rc;
 
-    if(ARKRTOS_SVC_ARG(p_ctx, 2u) == 0ul)
+    if(ubuf == 0ul)
     {
         return -LX_EFAULT;
     }
@@ -24737,17 +25062,30 @@ static int32 lx_readlinkat(void *p_ctx)
     {
         return rc;
     }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
     rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
     }
-    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    rc = arkrtos_vfs_app_readlink(path, buf, (uint32)sizeof(buf), &len);
+    if(rc < 0)
     {
-        return -LX_ENOENT;
+        return lx_vfs_to_errno(rc);
     }
-    return -LX_EINVAL;              /* VFS 里没有 symlink 这种对象 */
-
+    if(len > bufsiz)
+    {
+        len = bufsiz;
+    }
+    if((len > 0u) &&
+       (arkrtos_copy_to_user((void *)ubuf, buf, len) != 0))
+    {
+        return -LX_EFAULT;
+    }
+    return (int32)len;
 }
 
 /* ------------------------------------------------------------ T2c 内务族 */
@@ -25352,6 +25690,23 @@ static int32 lx_tspec_check(long long sec, long long nsec)
     return 0;
 }
 
+/* utimensat 共用落点：按 nofollow 选 lutimes/utimes，成功后记两路 NOTE。 */
+static int32 lx_utimes_apply(const char *path, uint32 mtime_sec,
+                             uint32 nofollow)
+{
+    int32 rc;
+
+    rc = (nofollow != 0u) ? arkrtos_vfs_app_lutimes(path, mtime_sec)
+                          : arkrtos_vfs_app_utimes(path, mtime_sec);
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
+    return 0;
+}
+
 /* utimensat(88) / ARM 348 / ARM 412。
  *
  * 四条与 Linux 对齐的判据：
@@ -25360,7 +25715,8 @@ static int32 lx_tspec_check(long long sec, long long nsec)
  *   2) 每一半可以是 UTIME_NOW / UTIME_OMIT，也可以是一个具体时刻；
  *   3) atime 我们**不存**：只校验、不落盘，mtime = UTIME_OMIT 时仍要确认路径
  *      存在（Linux 会），然后回 0；
- *   4) flags 只认 AT_SYMLINK_NOFOLLOW，其余 -EINVAL。 */
+ *   4) flags 只认 AT_SYMLINK_NOFOLLOW，其余 -EINVAL；T141：NOFOLLOW 且走
+ *      路径时改的是符号链接自己（lutimes 口径）；走 fd（futimens）时忽略。 */
 static int32 lx_utimensat(void *p_ctx, uint8 layout)
 {
     int32         dirfd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -25373,6 +25729,8 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     long long     mt_nsec = 0;
     arkrtos_vfs_app_meta_t meta;
     uint32        now;
+    uint32        from_fd = 0u;
+    uint32        nofollow;
     int32         rc;
 
     if((flags & ~(uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
@@ -25407,6 +25765,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
         {
             return rc;
         }
+        from_fd = 1u;
     }
     else
     {
@@ -25416,18 +25775,13 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
             return rc;
         }
     }
+    nofollow = (((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u) &&
+                (from_fd == 0u)) ? 1u : 0u;
 
     now = (arkrtos_kernel_get_time() + s_wall_epoch_ms) / 1000u;   /* T123：墙钟 */
     if(utimes == 0ul)
     {
-        rc = arkrtos_vfs_app_utimes(path, now);
-        if(rc < 0)
-        {
-            return lx_vfs_to_errno(rc);
-        }
-        LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
-        LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
-        return 0;
+        return lx_utimes_apply(path, now, nofollow);
     }
 
     rc = lx_tspec_read(utimes, layout, &at_sec, &at_nsec);
@@ -25456,32 +25810,20 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     {
         /* mtime 不改。VFS 没有 atime 可改，所以这里只剩「确认路径存在」这一
          * 件事：路径不存在时 Linux 回 -ENOENT，不能因为「无事可做」就回 0。 */
-        rc = arkrtos_vfs_app_stat_meta(path, &meta);
+        rc = (nofollow != 0u) ? arkrtos_vfs_app_lstat_meta(path, &meta)
+                              : arkrtos_vfs_app_stat_meta(path, &meta);
         return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
     }
     if(mt_nsec == (long long)LX_UTIME_NOW)
     {
-        rc = arkrtos_vfs_app_utimes(path, now);
-        if(rc < 0)
-        {
-            return lx_vfs_to_errno(rc);
-        }
-        LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
-        LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
-        return 0;
+        return lx_utimes_apply(path, now, nofollow);
     }
     /* 具体的时刻：VFS 的 mtime 是 32 位秒，装不下的值按上限夹住。2038 之后
      * 的 far-future 时间戳在这里会变成 0xFFFFFFFF，而不是回绕成一个过去。 */
-    rc = arkrtos_vfs_app_utimes(path,
-                                (mt_sec > 0xFFFFFFFFLL) ? 0xFFFFFFFFu
-                                                        : (uint32)mt_sec);
-    if(rc < 0)
-    {
-        return lx_vfs_to_errno(rc);
-    }
-    LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
-    LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
-    return 0;
+    return lx_utimes_apply(path,
+                           (mt_sec > 0xFFFFFFFFLL) ? 0xFFFFFFFFu
+                                                   : (uint32)mt_sec,
+                           nofollow);
 }
 
 /* mprotect(addr, len, prot)
@@ -37486,7 +37828,23 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return rc;
         }
-        return lx_create_ro_core(fd, linkpath);
+        if(linkpath[0] == 0)
+        {
+            return -LX_ENOENT;
+        }
+        rc = lx_dirfd_check(fd, linkpath, (uint32)sizeof(linkpath));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        rc = arkrtos_vfs_app_symlink(target, linkpath);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        LX_INO_NOTE_PARENT(linkpath, LX_IN_CREATE, 0u, 0u);
+        LX_FAN_NOTE_PARENT(linkpath, LX_IN_CREATE, 0u, 0u);
+        return 0;
     }
     case LX_URING_OP_LINKAT:
     {
@@ -56129,12 +56487,16 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
      * 口径放在 ARM 档 #if 之外：不带 ARM 号表时没人会产生这些号，但用例
      * 可以直接拿伪号进来，实现也就不会变成「定义了没人调」。 */
     case LX_SYS_ARM_STAT:
-    case LX_SYS_ARM_LSTAT:
         rc = lx_arm_stat(p_svc_ctx);
         break;
+    case LX_SYS_ARM_LSTAT:
+        rc = lx_arm_lstat(p_svc_ctx);
+        break;
     case LX_SYS_ARM_STAT64:
-    case LX_SYS_ARM_LSTAT64:
         rc = lx_arm_stat64(p_svc_ctx);
+        break;
+    case LX_SYS_ARM_LSTAT64:
+        rc = lx_arm_lstat64(p_svc_ctx);
         break;
     case LX_SYS_ARM_FSTAT32:
         rc = lx_arm_fstat(p_svc_ctx);

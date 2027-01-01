@@ -248,7 +248,72 @@ int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
         out->uid = 0u;
         out->gid = 0u;
         out->mtime = 0u;
+        out->ino = 0ull;
+        out->rdev = 0u;
+        out->nlink = 0u;
     }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_lstat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    (void)path;
+    if (out != NULL)
+    {
+        out->mode = 0u;
+        out->size = 0u;
+        out->uid = 0u;
+        out->gid = 0u;
+        out->mtime = 0u;
+        out->ino = 0ull;
+        out->rdev = 0u;
+        out->nlink = 0u;
+    }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_ino_of(const char *path, unsigned long long *out_ino)
+{
+    (void)path;
+    if (out_ino != NULL) { *out_ino = 0ull; }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_readlink(const char *path, char *buf, uint32 cap,
+                             uint32 *out_len)
+{
+    (void)path; (void)buf; (void)cap;
+    if (out_len != NULL) { *out_len = 0u; }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_symlink(const char *target, const char *linkpath)
+{
+    (void)target; (void)linkpath;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_link(const char *old_path, const char *new_path, uint32 follow)
+{
+    (void)old_path; (void)new_path; (void)follow;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_mknod(const char *path, uint32 mode, uint32 rdev)
+{
+    (void)path; (void)mode; (void)rdev;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_lchown(const char *path, uint32 uid, uint32 gid)
+{
+    (void)path; (void)uid; (void)gid;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_lutimes(const char *path, uint32 mtime_sec)
+{
+    (void)path; (void)mtime_sec;
     return ARKRTOS_VFS_ENOSYS;
 }
 
@@ -359,7 +424,10 @@ typedef char arkrtos_vfs_enosys_check[(ARKRTOS_VFS_ENOSYS == ARK_E_NOSYS) ? 1 : 
 typedef char arkrtos_vfs_sif_check[((ARKRTOS_VFS_S_IFDIR == ARK_S_IFDIR) &&
                                   (ARKRTOS_VFS_S_IFREG == ARK_S_IFREG) &&
                                   (ARKRTOS_VFS_S_IFCHR == ARK_S_IFCHR) &&
-                                  (ARKRTOS_VFS_S_IFSOCK == ARK_S_IFSOCK)) ? 1 : -1];
+                                  (ARKRTOS_VFS_S_IFSOCK == ARK_S_IFSOCK) &&
+                                  (ARKRTOS_VFS_S_IFIFO == ARK_S_IFIFO) &&
+                                  (ARKRTOS_VFS_S_IFBLK == ARK_S_IFBLK) &&
+                                  (ARKRTOS_VFS_S_IFLNK == ARK_S_IFLNK)) ? 1 : -1];
 
 /* 权限位同样是透传的：两边不同值，App 读到的 rwx 就会与内核理解的不是一回事。 */
 typedef char arkrtos_vfs_sperm_check[((ARKRTOS_VFS_S_IRUSR == ARK_S_IRUSR) &&
@@ -1396,7 +1464,11 @@ int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out)
     return ARK_VFS_OK;
 }
 
-int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+/* stat_meta / lstat_meta 共用的取数：follow=1 跟随末级符号链接，
+ * follow=0 只报链接本身。字段宽度在这里一次裁齐：ino 原样给 64 位，
+ * nlink 至少报 1（核心对普通文件报 1、目录报 2 + 别名数）。 */
+static int32 app_meta_common(const char *path, arkrtos_vfs_app_meta_t *out,
+                           uint32 follow)
 {
     struct ark_vfs_stat st;
     int32 rc;
@@ -1407,18 +1479,116 @@ int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
     out->uid = 0u;
     out->gid = 0u;
     out->mtime = 0u;
+    out->ino = 0ull;
+    out->rdev = 0u;
+    out->nlink = 0u;
     if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
     {
         return ARK_E_INVAL;
     }
-    rc = ark_vfs_stat(path, &st);
+    rc = (follow != 0u) ? ark_vfs_stat(path, &st) : ark_vfs_lstat(path, &st);
     if (rc != ARK_VFS_OK) { return rc; }
     out->mode = (uint32)st.mode & (ARKRTOS_VFS_S_IFMT | ARKRTOS_VFS_S_PERM);
     out->size = (st.size > 0) ? (uint32)st.size : 0u;
     out->uid = st.uid;
     out->gid = st.gid;
     out->mtime = st.mtime;
+    out->ino = (unsigned long long)st.ino;
+    out->rdev = st.rdev;
+    out->nlink = (st.nlink > 0u) ? st.nlink : 1u;
     return ARK_VFS_OK;
+}
+
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    return app_meta_common(path, out, 1u);
+}
+
+int32 arkrtos_vfs_app_lstat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    return app_meta_common(path, out, 0u);
+}
+
+int32 arkrtos_vfs_app_ino_of(const char *path, unsigned long long *out_ino)
+{
+    struct ark_vfs_stat st;
+    int32 rc;
+
+    if (out_ino == NULL) { return ARK_E_INVAL; }
+    *out_ino = 0ull;
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    rc = ark_vfs_lstat(path, &st);
+    if (rc != ARK_VFS_OK) { return rc; }
+    *out_ino = (unsigned long long)st.ino;
+    return ARK_VFS_OK;
+}
+
+int32 arkrtos_vfs_app_readlink(const char *path, char *buf, uint32 cap,
+                             uint32 *out_len)
+{
+    ark_size_t len = 0u;
+    int32 rc;
+
+    if (out_len != NULL) { *out_len = 0u; }
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    if ((buf == NULL) && (cap != 0u)) { return ARK_E_INVAL; }
+    rc = ark_vfs_readlink(path, buf, (ark_size_t)cap, &len);
+    if (rc != ARK_VFS_OK) { return rc; }
+    if (out_len != NULL) { *out_len = (uint32)len; }
+    return ARK_VFS_OK;
+}
+
+int32 arkrtos_vfs_app_symlink(const char *target, const char *linkpath)
+{
+    if ((g_vfs_ready == 0u) || (target == NULL) || (linkpath == NULL) ||
+        (target[0] == '\0') || (linkpath[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_symlink(target, linkpath);
+}
+
+int32 arkrtos_vfs_app_link(const char *old_path, const char *new_path, uint32 follow)
+{
+    if ((g_vfs_ready == 0u) || (old_path == NULL) || (new_path == NULL) ||
+        (old_path[0] == '\0') || (new_path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_link(old_path, new_path, (follow != 0u) ? 1 : 0);
+}
+
+int32 arkrtos_vfs_app_mknod(const char *path, uint32 mode, uint32 rdev)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_mknod(path, mode, rdev);
+}
+
+int32 arkrtos_vfs_app_lchown(const char *path, uint32 uid, uint32 gid)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_lchown(path, uid, gid);
+}
+
+int32 arkrtos_vfs_app_lutimes(const char *path, uint32 mtime_sec)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_lutimes(path, mtime_sec);
 }
 
 int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode)

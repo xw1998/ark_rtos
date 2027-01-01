@@ -87,6 +87,29 @@
 #define ARK_VFS_MAX_SOCKS       8
 #endif
 
+/** @brief T141: compile in the core-kept special node table (FIFOs, device
+ *  nodes, symbolic links, hard-link aliases and inode pins).
+ *
+ *  Without them a path is just a path: stat() never follows anything and
+ *  open() refuses the leaf types.  Set to 0 to compile the table and every
+ *  special-node path out completely: the public entry points then return
+ *  ARK_E_NOSYS and resolution behaves as it did before. */
+#ifndef ARK_VFS_ENABLE_SPECIAL_NODES
+#define ARK_VFS_ENABLE_SPECIAL_NODES 1
+#endif
+
+/** @brief How many special nodes can exist at once (only used when
+ *  ARK_VFS_ENABLE_SPECIAL_NODES is 1). */
+#ifndef ARK_VFS_MAX_SPECIALS
+#define ARK_VFS_MAX_SPECIALS    16
+#endif
+
+/** @brief How many symlink/alias expansions one path resolution may perform
+ *  before giving up with ARK_E_LOOP. */
+#ifndef ARK_VFS_MAX_SYMLINK_DEPTH
+#define ARK_VFS_MAX_SYMLINK_DEPTH 8
+#endif
+
 #if ARK_VFS_MERGE_MOUNTS && (ARK_VFS_MAX_MOUNTS > 8)
 #error "ARK_VFS_MERGE_MOUNTS packs the child-mount set into a uint8_t; widen the mask or lower ARK_VFS_MAX_MOUNTS."
 #endif

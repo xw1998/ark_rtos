@@ -66,7 +66,8 @@ enum {
     ARK_E_LOOP            = -14,  /* path had too many '..' for its own depth */
     ARK_E_BUSY            = -15,  /* e.g. unmounting while files are still open */
     ARK_E_NXIO            = -16,  /* open() on a named socket node */
-    ARK_E_PERM            = -17   /* not permitted (single-identity kernel: chown to another owner) */
+    ARK_E_PERM            = -17,  /* not permitted (single-identity kernel: chown to another owner) */
+    ARK_E_XDEV            = -18   /* link across two mounts (different filesystems) */
 };
 
 /** @brief Open flags (bit mask). */
@@ -90,9 +91,12 @@ enum {
 
 /** @brief File type bits in ark_vfs_stat_t.mode. */
 enum {
+    ARK_S_IFIFO  = 0x1000,   /* a named pipe node kept by the core */
     ARK_S_IFDIR  = 0x4000,
     ARK_S_IFREG  = 0x8000,
     ARK_S_IFCHR  = 0x2000,   /* a device node - what /dev entries are */
+    ARK_S_IFBLK  = 0x6000,   /* a block device node kept by the core */
+    ARK_S_IFLNK  = 0xA000,   /* a symbolic link kept by the core */
     ARK_S_IFSOCK = 0xC000    /* a named socket node - what AF_UNIX paths are */
 };
 
@@ -130,6 +134,9 @@ enum {
 #define ARK_S_DEFAULT_CHR   (ARK_S_IRUSR | ARK_S_IWUSR | ARK_S_IRGRP | \
                              ARK_S_IWGRP | ARK_S_IROTH | ARK_S_IWOTH)
 #define ARK_S_DEFAULT_SOCK  (ARK_S_IRWXU | ARK_S_IRWXG | ARK_S_IRWXO)
+#define ARK_S_DEFAULT_FIFO  (ARK_S_IRUSR | ARK_S_IWUSR | ARK_S_IRGRP | \
+                             ARK_S_IWGRP | ARK_S_IROTH | ARK_S_IWOTH)
+#define ARK_S_DEFAULT_LNK   (ARK_S_IRWXU | ARK_S_IRWXG | ARK_S_IRWXO)
 
 /** @brief Filesystem capability bits an fsdrv declares. */
 enum {
@@ -150,6 +157,14 @@ struct ark_vfs_stat {
     uint32_t mtime;         /* seconds, 0 if the fs keeps no time */
     uint32_t uid;           /* numeric owner; 0 when ownership is not modelled */
     uint32_t gid;
+    /* T141: identity and link data, filled by the core after the fsdrv has
+     * answered.  A filesystem does not have to touch these fields: the core
+     * zeroes them before calling stat and overwrites them afterwards with
+     * the path identity (same FNV-1a hash the Linux ABI uses), the device
+     * number for core-kept nodes and the link count. */
+    uint64_t ino;           /* inode identity: same value for every hard link */
+    uint32_t rdev;          /* encoded device number for CHR/BLK nodes, else 0 */
+    uint32_t nlink;         /* 1 + number of hard-link aliases (2 for dirs) */
 };
 
 struct ark_vfs_dirent {
@@ -485,6 +500,67 @@ int32_t ark_vfs_sock_release(const char *path);
 
 /** @brief 1 if a named socket node exists at @p path, 0 if not, <0 on error. */
 int32_t ark_vfs_sock_exists(const char *path);
+
+/**
+* @brief T141: core-kept special nodes - symlinks, FIFOs, device nodes and
+* hard links.
+*
+* Like socket nodes these live in the core's own small table, so every mount
+* gets them without the fsdrv contract growing a new file type.  Path
+* resolution follows symlinks (intermediate components always, the final one
+* unless a call documents otherwise) and hard-link aliases.
+*/
+
+/** @brief Like ark_vfs_stat(), but does not follow a final symbolic link:
+ *  the link itself is reported (mode ARK_S_IFLNK, size = target length).
+ *  A final hard-link alias is still resolved to its inode - hard links are
+ *  two names for one file. */
+int32_t ark_vfs_lstat(const char *path, struct ark_vfs_stat *st);
+
+/** @brief Create a symbolic link @p linkpath whose text is @p target.
+ *  @return ARK_VFS_OK, ARK_E_EXIST when the name is taken, ARK_E_NOENT when
+ *          the parent directory does not exist, ARK_E_NOTDIR when the parent
+ *          is not a directory, ARK_E_ROFS on a read-only mount, ARK_E_FULL
+ *          when the special-node table is full, ARK_E_NOSYS when compiled out. */
+int32_t ark_vfs_symlink(const char *target, const char *linkpath);
+
+/** @brief Read the text of the symbolic link at @p path.
+ *
+ *  Copies at most @p cap bytes into @p buf (no NUL is appended, POSIX) and
+ *  writes the full target length to @p out_len when non-NULL.
+ *  @return ARK_VFS_OK, ARK_E_INVAL when the path is not a symbolic link,
+ *          ARK_E_NOENT when nothing exists at @p path. */
+int32_t ark_vfs_readlink(const char *path, char *buf, ark_size_t cap,
+                         ark_size_t *out_len);
+
+/** @brief Create a hard link @p new_path naming the same inode as @p old_path.
+ *  @param follow  non-zero follows a final symlink at @p old_path (POSIX
+ *                 linkat(AT_SYMLINK_FOLLOW)); 0 links the symlink itself.
+ *  @return ARK_VFS_OK, ARK_E_EXIST when @p new_path is taken, ARK_E_XDEV
+ *          when the two paths are on different mounts, ARK_E_PERM when the
+ *          target is a directory, ARK_E_NOENT when the old path or the new
+ *          parent is missing. */
+int32_t ark_vfs_link(const char *old_path, const char *new_path, int follow);
+
+/** @brief Create a FIFO, character-device or block-device node at @p path.
+ *  @param mode  type bits (ARK_S_IFIFO/IFCHR/IFBLK) plus access bits.
+ *  @param rdev  encoded device number (kept verbatim, returned by stat). */
+int32_t ark_vfs_mknod(const char *path, uint32_t mode, uint32_t rdev);
+
+/** @brief Like ark_vfs_chown(), but acts on a final symbolic link itself
+ *  instead of following it. */
+int32_t ark_vfs_lchown(const char *path, uint32_t uid, uint32_t gid);
+
+/** @brief Like ark_vfs_utimes(), but acts on a final symbolic link itself
+ *  instead of following it. */
+int32_t ark_vfs_lutimes(const char *path, uint32_t mtime);
+
+/** @brief Resolve @p path to its canonical form (symlinks and hard-link
+ *  aliases expanded, normalised) into @p out.
+ *  @param follow_final  non-zero follows a final symbolic link; 0 stops at
+ *                       the link so the caller sees where it lives. */
+int32_t ark_vfs_canonicalize(const char *path, char *out, ark_size_t out_size,
+                             int follow_final);
 
 /**
 * @brief Normalise @p path into @p out.
