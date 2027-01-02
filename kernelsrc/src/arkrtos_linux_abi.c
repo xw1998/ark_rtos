@@ -57943,7 +57943,7 @@ static int32 lx_shmctl(void *p_ctx)
         {
             ds[i] = 0u;
         }
-        lx_shm_ds_fill((int32)id, ds);
+        lx_shm_ds_fill(id, ds);
         if(arkrtos_copy_to_user((void *)ubuf, ds, (uint32)LX_SHM_DS_BYTES) != 0)
         {
             return -LX_EFAULT;
@@ -57963,7 +57963,7 @@ static int32 lx_shmctl(void *p_ctx)
         s_shm[qi].removed = 1u;
         if(s_shm[qi].nattch == 0u)
         {
-            lx_shm_wipe(qi);
+            lx_shm_wipe((uint32)qi);
         }
         return 0;
     }
@@ -57975,7 +57975,7 @@ static int32 lx_shmctl(void *p_ctx)
         {
             ds[i] = 0u;
         }
-        lx_shm_ds_fill(qi, ds);
+        lx_shm_ds_fill((uint32)qi, ds);
         if(arkrtos_copy_to_user((void *)ubuf, ds, (uint32)LX_SHM_DS_BYTES) != 0)
         {
             return -LX_EFAULT;
