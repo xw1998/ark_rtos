@@ -228,7 +228,13 @@ fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL`）。能真改长度的是
 弱定义回非 0，偏移保持 0（读数退回 T123：开机时长当墙钟用）。LA64 port 实现读
 QEMU LS7A RTC（MTLB +28 映射 `0x100D0100`，`TOYREAD0/1` 拼 UTC 年月日时分秒并按
 范围校验）。RTC 时刻按 **UTC** 解释：板上把 TOY 写成本地时间的话，这里没有时区
-数据库可换算 —— 边界记在 [已知限制](已知限制.md)。
+数据库可换算 —— 边界记在 [已知限制](已知限制.md)。**QEMU 夹具的
+`REALTIME sec>=1700000000 (RTC)` 一条（`linux_hello.c`，`[linux]` 18 条 check 的
+第 18 条）只在有 QEMU LS7A RTC 时成立**：没有 RTC（或 TOY 没走）的板子读数退回
+开机毫秒，这一条必红；`linux_abi_gate.py` 的 `[linux]` 18 条因此只在 QEMU virt 的
+LS7A 模型下成立。宿主 RTC 模拟只在 `linuxabisigio` 档（`-DARKRTOS_HOST_RTC_VAR=1`），
+其余开档 11 档走 `-DARKRTOS_HOST_WEAK_PORT=0` 的恒无 RTC stub（`linuxabioff` 是
+空目标），弱定义分支只在真实 port 构建里编到。
 
 **`CLOCK_REALTIME` 可以设**（`clock_settime`(112)/`clock_settime64`(404)、
 `settimeofday`(170)）：本内核单身份（uid 0、没有 caps 模型），没有可拒绝的「非特权
@@ -651,7 +657,7 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 |---|---|
 | 投递对象 | 同任务自我投递 + **跨任务投递**（2026-11-23 起 `kill`/`tkill`/`tgkill` 按 pid 定位目标进程槽与任务，FORK 档另有进程槽/进程组语义，T147 起 pid 按调用者当前 PID 命名空间翻译）；无目标一律 `-ESRCH`（`kill`/`tkill` 同实体，`tgkill` 另要求 `tgid == tid`） |
 | 号段 | **1..64**（T146 起 `LX_NSIG=65`，屏蔽字 64 位：信号 k 占 bit k-1；SIGKILL/SIGSTOP 位恒被清掉）。0 是存在性探测（返 0），`>64` 返 `-EINVAL`；32..64 是实时信号（每进程 `LX_RTQ_MAX=16` 条 FIFO 队列，满 `-EAGAIN`；`rt_sigqueueinfo`/`rt_tgsigqueueinfo` 解 `si_signo`/`si_code`/`si_value`） |
-| 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）；**T146 起加抢占式投递** `arkrtos_linux_abi_sig_preempt(p_frame)`：在「马上把 CPU 交出去、且被打断的是用户态」的切换点（LA64 `la_trap_c` 出口与对称调度 `sms_sym_switch` 各一处）直接在被打断点的 trap 帧上铺信号帧；只投给当前占用本 ABI 进程状态的任务，不打断内核态、不跑 job_stop |
+| 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）；**T146 起加抢占式投递** `arkrtos_linux_abi_sig_preempt(p_frame)`：在「马上把 CPU 交出去、且被打断的是用户态」的切换点（LA64 `la_trap_c` 出口与对称调度 `sms_sym_switch` 各一处）直接在被打断点的 trap 帧上铺信号帧；只投给当前占用本 ABI 进程状态的任务，不打断内核态、不跑 job_stop。**调用点只有这两处**：LA64 port（`la_trap_c`，`ARKRTOS_USE_LINUX_ABI==1`）与 SMP 对称调度（`sms_sym_switch`，`ARKRTOS_USE_SMP_SYMMETRIC==1`）；RV32/ARM port 没有调用点（只走系统调用返回前投递）。宿主没有同时开 LINUX_ABI 与 SMP_SYMMETRIC 的档，`t_t146` E6 直调函数；QEMU 夹具没有专门断言这个调用点 |
 | 动作地址 | `sa_handler` 必须是一个能取指的用户地址（内核先 `copy_from_user(..., 4)` 探一次） |
 | restorer | ARM EABI：**必须有**且非 0，否则 `rt_sigaction` 返 `-EINVAL`、旧动作不装（没有「处理完回哪」的路径，绝不猜地址）；非 ARM（LA64）：用户 `struct sigaction` 是 3 字 `{handler, flags, mask}`、没有这个字段，返回地址由内核在信号帧尾铺的 16 B 蹦床（`li.d $a7, 139` + `syscall`）承担（T123） |
 | 信号帧 | T146 起 5 字头（`magic` / `sig` / 保存的 `blocked` 低 / `fbytes` / 保存的 `blocked` 高）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）+ 帧尾 16 B `rt_sigreturn` 蹦床（仅非 ARM，T123；ARM 走 restorer 且要求非 0）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
@@ -725,7 +731,7 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   任务，置目标的 `sig_pending`；目标若正卡在阻塞 `wait4` 上就
   `arkrtos_task_wakeup_internal()` 唤醒它，信号在它下一次系统调用返回时送达。
   同任务自我投递仍走同一条路（pid == 自己）。
-- **抢占式投递（T146）**：`arkrtos_linux_abi_sig_preempt(p_frame)` 在 LA64 trap 出口与对称调度切换点直接把信号帧铺到被打断的用户态 trap 帧上，不等目标下一次进内核；内核态不打断。
+- **抢占式投递（T146）**：`arkrtos_linux_abi_sig_preempt(p_frame)` 在 LA64 trap 出口与对称调度切换点直接把信号帧铺到被打断的用户态 trap 帧上，不等目标下一次进内核；内核态不打断。调用点只有 LA64 `la_trap_c` 出口与 `sms_sym_switch` 两处（RV32/ARM port 无调用点，只走系统调用返回前投递）；宿主 `t_t146` E6 直调函数，无宿主档同时开 LINUX_ABI 与 SMP_SYMMETRIC，QEMU 夹具也无专门断言。
 - **实时信号 32..64 + 排队（T146）**：每进程 `LX_RTQ_MAX=16` 条 FIFO 队列（满 `-EAGAIN`，不覆盖旧条目），`sigqueue` 带 `si_value`，`F_SETSIG` 认 32..64。**T90 起 `SA_RESTART` 已实现**：被带 `SA_RESTART` 的用户
   handler 信号打断的可重启 syscall，在端口支持 `arkrtos_port_svc_restart` 且非 ptrace 停点时透明重放；
   27 个睡眠/等待类 syscall 列黑名单不重启，端口不支持时保持 `-EINTR`（见 T90 文档 §1.2）。**T91 起 `syslog(READ)` 空环也走阻塞重放**：端口支持 `arkrtos_port_svc_restart` 时空环不返回 0 而重放，有未屏蔽未决信号先回 `-EINTR`（`len==0`/`READ_ALL`/`READ_CLEAR` 不阻塞，见 T91 文档 §1.2）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
@@ -2568,10 +2574,16 @@ handler 被调到，`rt_sigreturn` 之后 `a0` 仍是被打断的那次调用的
 | 用户 `struct sigaction` | `{handler, flags, mask}`，**24 B（3 个机器字；T123 起按 asm-generic，无 restorer 字段；此前是 `{handler, flags, restorer, mask(8)}` 32 B 的旧口径）** | `{handler, sa_mask(8), sa_flags, sa_restorer}`，**20 B（掩码在 flags 前）** |
 | 线程指针 | `mcontext.regs[2]` 有槽，写 `tp` | **sigcontext 无 TP 槽**（ARM 走 CP15 `TPIDRURO`），不写、留 0 |
 
-两套都在宿主用例里断言（`linuxabiarm` 档 101 checks 含 ARM `sigaction` 的装/读回/
-越界写探针与「restorer 为空则拒」反证；`linuxabi64` 档用 `-DARKRTOS_LX_ABI_FORCE64=1`
-在 32 位宿主上铺 8 字节字段验 LP64 偏移）。仍待上板的是 A7 上 handler 返回经
-restorer 回跳的端到端一跳。
+`ucontext_t` / `siginfo_t` 两套布局都在宿主用例里断言（`linuxabiarm` 档 101 checks 含
+ARM `sigaction` 的装/读回/越界写探针与「restorer 为空则拒」反证；`linuxabi64` 档用
+`-DARKRTOS_LX_ABI_FORCE64=1` 在 32 位宿主上铺 8 字节字段验 LP64 偏移）。
+**`struct sigaction` 的 LP64 24 B / 8 字节掩码槽不在宿主断言内**：宿主是 32 位
+MinGW（`sizeof(unsigned long) == 4`），`FORCE64` 只换 `ucontext_t` / `siginfo_t` 的
+显式 64 位字段、不改 `sizeof(long)`，所以 `linuxabi64` / `linuxabi64sock` 的
+`sigaction` 仍是 12 B / 4 字节槽（`T_ACT_BYTES == 12`）；24 B 布局只在 LA64 目标
+构建里编出来（`__SIZEOF_LONG__ == 8`），QEMU `[sig]` 夹具用 24 B 的 `act_t` 但
+`sa_mask` 恒 0（只发 SIGUSR1/SIGUSR2），没有断言 8 字节槽高位的读回。
+仍待上板的是 A7 上 handler 返回经 restorer 回跳的端到端一跳。
 
 **为什么不排队。** pending 每个信号只有一位，来源也只有一格（8 字节：`code` / `pid` /
 `fd`，32 个信号共 256 B/进程）。同一信号连发两次，处理函数读到的是**最后一次**的来源。
@@ -2740,6 +2752,20 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
 | T146 | 信号 1..64、`rt_sigqueueinfo`/`rt_tgsigqueueinfo`、`F_SETSIG`/`F_GETSIG` | 64 位屏蔽字、每进程 16 条 FIFO 队列、抢占式投递（§7 表与边界已更新） |
 | T147 | `unshare`(97)/`setns`(268)/`clone(.3)` 的 `CLONE_NEWPID` + 全链 pid 翻译入口 | 4 槽子 ns 表、祖先链每 ns 各一号、退出杀子与槽回收；仅 FORK 档有子进程可进子 ns；其余 ns 位仍 `-EPERM` |
 | T148 | `clock_gettime`(113/403)/`clock_settime`(112/404)/`gettimeofday`(169)/`settimeofday`(170)/`nanosleep`(101)/`clock_nanosleep`(115/407)/futex 超时/管道与 FIFO 阻塞；`/proc` 6 个固定名 + 4 个每任务名 | 64 位墙钟 + 惰性 RTC（LA64 LS7A RTC，UTC）、`CLOCK_REALTIME` 可设、睡到截止点（§1.4）；`/proc/mountinfo`/`swaps`/`partitions`/`devices`/`modules`/`cmdline`、`/proc/<pid>/statm`/`environ`/`mountinfo`/`mounts` 见 [已知限制](已知限制.md) |
+
+**T141–T148 断言与 QEMU LA64 专属分支（2027-01-02 审计）**
+
+- **13 档宿主断言只在 `coverage_gate.py` 跑全**：`tools/ci_gate.py` 的 `linux-abi-host` 只跑其中 9 档（linuxabi、linuxabi64、linuxabioff、linuxabifutex、linuxabiselect、linuxabisocket、linuxabi64sock、linuxabiarm、linuxabiarmfilemap）；linuxabifork、linuxabifilemap、linuxabisched、linuxabisigio 4 档只在 `coverage_gate.py` 的 13 档 CASES 里跑。13 档并集覆盖率同样来自 `coverage_gate.py`，不含任何宿主档都不编的宏分支。
+- **T141–T144、T147 的新断言全在宿主 13 档**（`t_t141`–`t_t147`）；QEMU 夹具只跑既有段（`[linux]` 18 条、`[pipe]` 30、`[sig]` 36、`[dup]` 56、fork 十档 `[fork]`/`[shm]`），T144 的 filemap 档只经过 U-21 既有 `MAP_SHARED`+`msync` 写回段。
+
+| 只在 QEMU LA64 目标构建才编 / 才成立的分支 | 宿主 13 档 | LA64 目标构建 / QEMU |
+|---|---|---|
+| T146 非 ARM LP64 `struct sigaction` 24 B / 8 字节掩码槽（`__SIZEOF_LONG__ == 8`） | 不编（`linuxabi64` / `linuxabi64sock` 的 `FORCE64` 仍是 12 B / 4 字节槽） | 编译；`[sig]` 夹具只测 `sa_mask = 0`，未断言高位读回 |
+| T146 `arkrtos_linux_abi_sig_preempt` 调用点 | 不编（无档同时开 LINUX_ABI 与 SMP_SYMMETRIC；`t_t146` E6 直调函数） | LA64 `la_trap_c` 出口、SMP 对称 `sms_sym_switch` 各一处；无专门 QEMU 断言 |
+| T146 实时信号 32..64 / `sigqueue` / 64 位屏蔽字 | 宿主 13 档（`t_t146`） | 编译；QEMU `[sig]` 36 条只测 1..32 经典信号，无实时信号 / `sigqueue` 断言 |
+| T147 `FORK && THREAD` 分支（`lx_pidns_thread_exit`、`lx_pidns_exit` 组长保留、`on_task_exit` 线程提前返回） | 不编（13 档无 `ARKRTOS_USE_LINUX_THREAD=1`，不进并集覆盖率分母） | fork 门禁第 9 / 10 档（thread / thread+appq）编译；`linux_fork.c` 无 pidns / `unshare` / `setns` / `NEWPID` 断言 |
+| T145 `ARKRTOS_USE_PAGING_SHM == 1` 帧池后端 | 不编（13 档无 `ARKRTOS_USE_PAGING_SHM=1`） | fork 门禁 SHM 档（第 3–10 档）编译并跑 `[shm]` 段（T21/T22 既有夹具）；默认档软件后端只有宿主断言，QEMU 默认档只编译 |
+| T148 LA64 RTC（`arkrtos_port_rtc_epoch_ms`、MTLB+28 映射 LS7A RTC） | 弱定义回 -1；宿主 RTC 模拟只在 `linuxabisigio` 档 | LA64 port 实现；QEMU `[linux]` 第 18 条 `REALTIME sec>=1700000000 (RTC)` 只在有 LS7A RTC 时成立（无 RTC 板必红） |
 
 ## 9 开关与零体积
 

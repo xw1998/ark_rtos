@@ -926,7 +926,8 @@ def main(argv):
                            "管道与信号块各去 PASS 行 / 各改退出码，dup 块去 PASS / "
                            "改退出码 / 插 FAIL / 少 check，rseq 块去 PASS / 改退出码 / "
                            "插 FAIL / 少 check，spair 块插 FAIL / 少 check，sec 块插 FAIL / 少 check，"
-                           "bpf 块插 FAIL / 少 check，secmem 块插 FAIL / 少 check）全被判红" % 22)
+                           "bpf 块插 FAIL / 少 check，secmem 块插 FAIL / 少 check）全被判红"
+                           % len(mutations))
                 else:
                     bad("qemu-readout", "；".join(notes))
                     bad("parser-selfcheck", "读数没过，自检无从谈起")

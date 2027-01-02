@@ -258,7 +258,16 @@ falls back to T123, using uptime as the wall clock). The LA64 port reads the QEM
 LS7A RTC (MTLB +28 maps `0x100D0100`, `TOYREAD0/1` assemble UTC date/time and
 are range-checked). The RTC instant is interpreted as **UTC**: if a board stores
 local time in the TOY there is no timezone database here to convert it - recorded
-in [known limitations](已知限制.en.md).
+in [known limitations](已知限制.en.md). **The QEMU fixture's
+`REALTIME sec>=1700000000 (RTC)` check (`linux_hello.c`, the 18th of the 18
+`[linux]` checks) holds only when a QEMU LS7A RTC is present**: a board without
+an RTC (or with a stopped TOY) falls back to boot milliseconds and this check
+goes red; the 18 `[linux]` checks of `linux_abi_gate.py` therefore hold only
+under the QEMU virt LS7A model. The host RTC simulation exists only in the
+`linuxabisigio` tier (`-DARKRTOS_HOST_RTC_VAR=1`); the other 11 open host tiers
+use the always-no-RTC stub behind `-DARKRTOS_HOST_WEAK_PORT=0` (`linuxabioff` is
+an empty object), and the weak-definition branch is compiled only in real port
+builds.
 
 **`CLOCK_REALTIME` is settable** (`clock_settime`(112)/`clock_settime64`(404),
 `settimeofday`(170)): this kernel is single-identity (uid 0, no caps model), so
@@ -648,7 +657,7 @@ Landed 2026-11-21, measured on QEMU LA64 (`example/qemu_loongarch64/elf/linux_si
 |---|---|
 | delivery target | self or, in the fork tier, another process: `kill`/`tkill`/`tgkill` resolve the pid to a process slot and its task (2026-11-23; since T147 the pid is translated in the caller's current PID namespace); a pid that maps to no live task gives `-ESRCH`; `tgkill` additionally wants `tgid == tid` |
 | numbers | **1..64** (since T146 `LX_NSIG=65`, 64-bit mask: signal k is bit k-1; SIGKILL/SIGSTOP bits are always cleared). 0 is an existence probe (returns 0), `>64` gives `-EINVAL`; 32..64 are real-time signals (per-process `LX_RTQ_MAX=16` FIFO entries, `-EAGAIN` when full; `rt_sigqueueinfo`/`rt_tgsigqueueinfo` parse `si_signo`/`si_code`/`si_value`) |
-| delivery point | **before the syscall returns to user mode** (the single exit of the dispatcher); **since T146 plus preemptive delivery** `arkrtos_linux_abi_sig_preempt(p_frame)`: at the points that hand the CPU away while the interrupted context is user mode (LA64 `la_trap_c` exit and the symmetric-scheduler switch), it lays the signal frame directly on the interrupted trap frame; only tasks currently holding this ABI process state are targeted; kernel mode is never interrupted and job_stop does not run |
+| delivery point | **before the syscall returns to user mode** (the single exit of the dispatcher); **since T146 plus preemptive delivery** `arkrtos_linux_abi_sig_preempt(p_frame)`: at the points that hand the CPU away while the interrupted context is user mode (LA64 `la_trap_c` exit and the symmetric-scheduler switch), it lays the signal frame directly on the interrupted trap frame; only tasks currently holding this ABI process state are targeted; kernel mode is never interrupted and job_stop does not run. **The call sites are only those two**: the LA64 port (`la_trap_c`, `ARKRTOS_USE_LINUX_ABI==1`) and the SMP symmetric scheduler (`sms_sym_switch`, `ARKRTOS_USE_SMP_SYMMETRIC==1`); the RV32/ARM ports have no call site (they deliver only before a syscall returns). No host tier enables LINUX_ABI together with SMP_SYMMETRIC; `t_t146` E6 calls the function directly, and the QEMU fixtures have no dedicated assertion for the call site |
 | handler address | must be a fetchable user address (`copy_from_user(..., 4)` probes it first) |
 | restorer | **required** and non-zero, otherwise `rt_sigaction` gives `-EINVAL` and the old action is not installed - there is no "where to return" path and the address is never guessed |
 | signal frame | since T146 a 5-word header (`magic` / `sig` / saved `blocked` low / `fbytes` / saved `blocked` high) + `siginfo_t` (128 B) + `ucontext_t` (432 B on LP64, **232 B on ILP32**; section 8.19) + **a snapshot of the whole trap frame** (256 / 528 / 1040 B, the port reports the length; 528 on this board's FPU profile) + a 16 B `rt_sigreturn` trampoline at the tail (non-ARM only, T123; ARM uses the restorer and requires it non-zero); with `SA_SIGINFO`, `a1`/`a2` point at the middle two blocks (U-31, section 8.19) |
@@ -728,7 +737,7 @@ a 13/13 green gate and a format gate clean on 392 files.
 target's `sig_pending`; if the target is parked in a blocking `wait4`,
 `arkrtos_task_wakeup_internal()` wakes it, and the signal is delivered on the way
 out of its next syscall. Self-delivery still goes through the same path.
-- **Preemptive delivery (T146)**: `arkrtos_linux_abi_sig_preempt(p_frame)` lays the signal frame directly on the interrupted user-mode trap frame at the LA64 trap exit and the symmetric-scheduler switch, without waiting for the target to enter the kernel; kernel mode is never interrupted.
+- **Preemptive delivery (T146)**: `arkrtos_linux_abi_sig_preempt(p_frame)` lays the signal frame directly on the interrupted user-mode trap frame at the LA64 trap exit and the symmetric-scheduler switch, without waiting for the target to enter the kernel; kernel mode is never interrupted. The call sites are only the LA64 `la_trap_c` exit and `sms_sym_switch` (the RV32/ARM ports have none; they deliver only before a syscall returns); `t_t146` E6 calls the function directly on the host, no host tier enables LINUX_ABI and SMP_SYMMETRIC together, and no QEMU fixture asserts the call site either.
 - **Real-time signals 32..64 with queueing (T146)**: per-process `LX_RTQ_MAX=16` FIFO entries (`-EAGAIN` when full, old entries never overwritten), `sigqueue` carries `si_value`, `F_SETSIG` accepts 32..64. **Since T90 `SA_RESTART` is implemented**: a restartable
   syscall interrupted by a user handler with `SA_RESTART` is transparently replayed
   when the port supports `arkrtos_port_svc_restart` and the call is not at a ptrace
@@ -2860,13 +2869,21 @@ sizes and offsets; the discriminator is `__SIZEOF_POINTER__ == 4` (the host-only
 | `uc_sigmask` | 40 | 104 |
 | `si_pid` / `si_uid` | 16 / 20 | 12 / 16 |
 | `_sigpoll.si_band` / `si_fd` | 16 / 24 | 12 (4-byte `long`) / 16 |
-| user `struct sigaction` | `{handler, flags, restorer, mask(8)}`, 32 B | `{handler, sa_mask(8), sa_flags, sa_restorer}`, **20 B (mask before flags)** |
+| user `struct sigaction` | `{handler, flags, mask}`, **24 B (3 machine words; asm-generic since T123, no restorer field; previously `{handler, flags, restorer, mask(8)}` 32 B)** | `{handler, sa_mask(8), sa_flags, sa_restorer}`, **20 B (mask before flags)** |
 | thread pointer | `mcontext.regs[2]` slot holds `tp` | **no TP slot in the ARM `sigcontext`** (CP15 `TPIDRURO`), left 0 |
 
-Both layouts are asserted by the host cases (`linuxabiarm`, 101 checks, covers the ARM
-`sigaction` install / read-back / out-of-bounds probe / "empty restorer is refused"
-counter-case; `linuxabi64` builds with `-DARKRTOS_LX_ABI_FORCE64=1` on the 32-bit host
-and lays out 8-byte fields to assert the LP64 offsets). Still board-only: the
+The two layouts of `ucontext_t` / `siginfo_t` are asserted by the host cases
+(`linuxabiarm`, 101 checks, covers the ARM `sigaction` install / read-back /
+out-of-bounds probe / "empty restorer is refused" counter-case; `linuxabi64` builds
+with `-DARKRTOS_LX_ABI_FORCE64=1` on the 32-bit host and lays out 8-byte fields to
+assert the LP64 offsets). **The LP64 24 B `struct sigaction` / 8-byte mask slot is
+NOT covered by any host case**: the host is 32-bit MinGW (`sizeof(unsigned long) ==
+4`), `FORCE64` only switches the explicit 64-bit fields of `ucontext_t` / `siginfo_t`
+and does not change `sizeof(long)`, so `linuxabi64` / `linuxabi64sock` still use the
+12 B / 4-byte slot (`T_ACT_BYTES == 12`); the 24 B layout is compiled only in the
+LA64 target build (`__SIZEOF_LONG__ == 8`), and the QEMU `[sig]` fixture uses a
+24 B `act_t` but only sends SIGUSR1/SIGUSR2 (`sa_mask` stays 0), so the high half of
+the 8-byte mask slot is never asserted. Still board-only: the
 handler-returns-through-restorer round trip on the A7.
 
 **Why nothing is queued.** Pending is one bit per signal and the source record is a single
@@ -2953,6 +2970,20 @@ overlap was `si_band` staying correct while the rest went wrong.
 | T146 | signals 1..64, `rt_sigqueueinfo`/`rt_tgsigqueueinfo`, `F_SETSIG`/`F_GETSIG` | 64-bit mask, 16 FIFO entries per process, preemptive delivery (section 7 table and boundaries updated) |
 | T147 | `unshare`(97)/`setns`(268)/`clone(.3)` `CLONE_NEWPID` + every pid-translating entry | four-slot child ns table, one number per ancestor namespace, kill-children-on-exit and slot reclamation; only the FORK profile has child processes that can join a child ns; the other ns bits stay `-EPERM` |
 | T148 | `clock_gettime`(113/403)/`clock_settime`(112/404)/`gettimeofday`(169)/`settimeofday`(170)/`nanosleep`(101)/`clock_nanosleep`(115/407)/futex timeouts/pipe and FIFO blocking; 6 fixed `/proc` names + 4 per-task names | 64-bit wall clock + lazy RTC (LA64 LS7A RTC, UTC), settable `CLOCK_REALTIME`, sleep to the deadline (section 1.4); `/proc/mountinfo`/`swaps`/`partitions`/`devices`/`modules`/`cmdline`, `/proc/<pid>/statm`/`environ`/`mountinfo`/`mounts` in [已知限制](已知限制.md) |
+
+**T141-T148 assertions and QEMU-LA64-only branches (2027-01-02 audit)**
+
+- **All 13 host tiers run only in `coverage_gate.py`**: `tools/ci_gate.py`'s `linux-abi-host` runs 9 of them (linuxabi, linuxabi64, linuxabioff, linuxabifutex, linuxabiselect, linuxabisocket, linuxabi64sock, linuxabiarm, linuxabiarmfilemap); linuxabifork, linuxabifilemap, linuxabisched and linuxabisigio run only in the 13-tier CASES of `coverage_gate.py`. The 13-tier union coverage also comes from `coverage_gate.py` and excludes every macro branch no host tier compiles.
+- **The new T141-T144 and T147 assertions live in the 13 host tiers only** (`t_t141`-`t_t147`); the QEMU fixtures run only their existing blocks (`[linux]` 18 checks, `[pipe]` 30, `[sig]` 36, `[dup]` 56, the ten fork tiers' `[fork]`/`[shm]`); the T144 filemap tier only goes through the existing U-21 `MAP_SHARED` + `msync` write-back block.
+
+| Branch compiled / valid only in the QEMU LA64 target build | 13 host tiers | LA64 target build / QEMU |
+|---|---|---|
+| T146 non-ARM LP64 `struct sigaction` 24 B / 8-byte mask slot (`__SIZEOF_LONG__ == 8`) | not compiled (`linuxabi64` / `linuxabi64sock` with `FORCE64` still use the 12 B / 4-byte slot) | compiled; the `[sig]` fixture only checks `sa_mask = 0` and never reads back the high half |
+| T146 `arkrtos_linux_abi_sig_preempt` call sites | not compiled (no tier enables LINUX_ABI together with SMP_SYMMETRIC; `t_t146` E6 calls the function directly) | one call site each at the LA64 `la_trap_c` exit and the SMP symmetric `sms_sym_switch`; no dedicated QEMU assertion |
+| T146 real-time signals 32..64 / `sigqueue` / 64-bit mask | 13 host tiers (`t_t146`) | compiled; the 36 `[sig]` QEMU checks still cover classic 1..32 signals only, no real-time signal / `sigqueue` assertion |
+| T147 `FORK && THREAD` branch (`lx_pidns_thread_exit`, the leader-retention part of `lx_pidns_exit`, the thread early return in `on_task_exit`) | not compiled (no tier sets `ARKRTOS_USE_LINUX_THREAD=1`, so these lines are not in the union coverage denominator) | compiled in fork gate tiers 9 / 10 (thread / thread+appq); `linux_fork.c` has no pidns / `unshare` / `setns` / `NEWPID` assertion |
+| T145 `ARKRTOS_USE_PAGING_SHM == 1` frame-pool backend | not compiled (no tier sets `ARKRTOS_USE_PAGING_SHM=1`) | compiled and exercised by the fork gate SHM tier (tiers 3-10) `[shm]` block (the existing T21/T22 fixture); the default-tier software backend has host assertions only and the QEMU default tier only compiles it |
+| T148 LA64 RTC (`arkrtos_port_rtc_epoch_ms`, MTLB+28 mapping of the LS7A RTC) | weak definition returns -1; host RTC simulation only in the `linuxabisigio` tier | LA64 port implementation; the 18th `[linux]` check `REALTIME sec>=1700000000 (RTC)` holds only with an LS7A RTC (a board without RTC goes red) |
 
 ## 9 Switch and zero footprint
 

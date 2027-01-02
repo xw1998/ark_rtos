@@ -3027,21 +3027,24 @@ def check_linux_abi():
     这一档最容易出的假绿是「默认关 = 没人编译」：开关关着时
     arkrtos_linux_abi.c 整文件、port 里的号判定、内核钩子一个编译器都不经过，
     写错了也全绿。tools/linux_abi_gate.py 双向编（关档 .o 符号表必须全空 /
-    开档五个 TU 必须编过）、逐条对 15 个 asm-generic 号、钉两个 ABI 的分界，
-    并在 QEMU 上真跑一份纯 Linux ABI 的静态程序（15 条 check + PASS + exit 7），
-    而且解析器要能把自己喂进去的四种坏日志判红。
+    开档五个 TU 必须编过）、逐条对 42 个 asm-generic 号、钉两个 ABI 的分界，
+    并在 QEMU 上真跑一份纯 Linux ABI 的静态程序（[linux] 18 条 check +
+    [pipe] 30 / [sig] 36 / [dup] 56 等既有夹具 + PASS + exit 7），
+    而且解析器要能把自己喂进去的 24 种坏日志判红。
 
-    不覆盖：动态链接（PT_INTERP）、信号、socket、futex——这些是**不支持**，
-    不是欠验；fork/clone + wait4 + 真 mmap 语义（MAP_FIXED）见 check_fork，
-    出处 docs/Linux可执行文件兼容-系统调用ABI.md。
+    本门禁跑默认档：fork/clone + wait4 + 真 mmap 语义（MAP_FIXED）见
+    check_fork；socket/futex/select/sched/线程等开档档位见 tools/fork_gate.py
+    十档与 tools/coverage_gate.py 的 13 个宿主档；动态链接见
+    tools/dynlink_gate.py。出处 docs/Linux可执行文件兼容-系统调用ABI.md。
     """
     r = _run_check([sys.executable, os.path.join("tools", "linux_abi_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     if r.returncode == 0 and "LINUX-ABI-GATE OK" in txt:
         ok("linux-abi",
-           "default off zero symbols / LA64 ON 5 TU compile / 15 syscall numbers "
+           "default off zero symbols / LA64 ON 5 TU compile / 42 syscall numbers "
            "match asm-generic / LA64 instr!=0 is Ark, RV32 0x10..0x23 is Ark / "
-           "QEMU 15 checks + exit 7 / parser self-check 4/4")
+           "QEMU [linux] 18 checks + [pipe]/[sig]/[dup] fixtures + exit 7 / "
+           "parser self-check 24/24")
     else:
         fail("linux-abi", txt[-320:])
 
@@ -3913,12 +3916,16 @@ def check_linux_abi_host():
         caller's business (reset does not touch registers).
 
     Host is 32-bit MinGW (ILP32, unsigned long == 4 bytes), which is also
-    why both layouts of the signal structures get exercised here: the
-    default tiers build the ILP32 shape (16-byte header, 232-byte
-    ucontext, 84-byte ARM sigcontext, 20-byte ARM struct sigaction), and
-    the linuxabi64 tier builds with -DARKRTOS_LX_ABI_FORCE64=1 to lay the
-    same fields out at the LP64 offsets (32-byte header, 432-byte
-    ucontext) so a wrong offset in either shape fails on the host. Two
+    why the ucontext/siginfo layouts get two readings here: the default
+    tiers build the ILP32 shape (16-byte header, 232-byte ucontext,
+    84-byte ARM sigcontext, 20-byte ARM struct sigaction), and the
+    linuxabi64 tier builds with -DARKRTOS_LX_ABI_FORCE64=1 to lay the same
+    fields out at the LP64 offsets (32-byte header, 432-byte ucontext) so
+    a wrong offset in either shape fails on the host. The LP64 24-byte
+    struct sigaction / 8-byte mask slot is NOT exercised on the host
+    (FORCE64 does not change sizeof(long); every host tier stays at the
+    12-byte / 4-byte slot) - it is compiled only in the LA64 target build
+    and the QEMU [sig] fixture only checks sa_mask == 0. Two
     things this check explicitly does not claim to prove:
       1) the user window is simulated (copy_from_user/to_user are stubs),
          so the real paging backend's window test is not exercised;
@@ -3960,6 +3967,12 @@ def check_linux_abi_host():
     local entry (-ffunction-sections does not help; the call lands outside
     any section and faults), so both tiers are linked with
     -Wl,--wrap=arkrtos_port_svc_exec_frame and the test supplies __wrap_.
+
+    Only 9 of the 13 linuxabi host tiers run here (linuxabi, linuxabi64,
+    linuxabioff, linuxabifutex, linuxabiselect, linuxabisocket,
+    linuxabi64sock, linuxabiarm, linuxabiarmfilemap); linuxabifork,
+    linuxabifilemap, linuxabisched and linuxabisigio run only in
+    tools/coverage_gate.py, which runs all 13 CASES.
     """
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:

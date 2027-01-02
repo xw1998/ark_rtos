@@ -13052,12 +13052,16 @@ static uint32 lx_sig_default_stops(uint32 sig)
  *     掩码当 flags、把 restorer 读成掩码高半。这就是「ARM 档 rt_sigaction
  *     只能回 -ENOSYS」那条欠账的真身（帧布局是另一半，已在 U-31 补上）。
  * 掩码宽度按布局定：ARM EABI 的 sa_mask 固定 8 字节；非 ARM 布局里 mask
- * 槽宽度 = LX_ACT_BYTES - 2*sizeof(unsigned long)，32 位宿主（与
- * ARKRTOS_LX_ABI_FORCE64 的测试布局）只有 4 字节，真实 LA64（sizeof(long)
- * == 8）是 8 字节。64 位信号集在能写下 8 字节的布局里全读全写；4 字节槽
- * 只能装低 32 位（写回时高 32 位不落盘），这是测试布局的硬约束，不是
- * 目标 ABI 的。两套布局都在宿主用例里断言：ARM 那套由 linuxabiarm 档、
- * LP64 那套由 linuxabi 档与 linuxabi64 档。 */
+ * 槽宽度 = LX_ACT_BYTES - 2*sizeof(unsigned long)，32 位宿主（含
+ * ARKRTOS_LX_ABI_FORCE64 的 linuxabi64 / linuxabi64sock 档 —— FORCE64 只换
+ * ucontext / siginfo 的显式 64 位字段，不改 sizeof(long)）只有 4 字节，
+ * 真实 LA64（__SIZEOF_LONG__ == 8）是 8 字节。64 位信号集在能写下 8 字节
+ * 的布局里全读全写；4 字节槽只能装低 32 位（写回时高 32 位不落盘），这是
+ * 测试布局的硬约束，不是目标 ABI 的。宿主 13 档只断言 ARM 那套
+ * （linuxabiarm 档）与 12 字节 / 4 字节槽的非 ARM 测试布局（linuxabi 等档，
+ * T_ACT_BYTES == 12）；24 字节 / 8 字节槽的 LP64 布局只在 LA64 目标构建里
+ * 编出来，QEMU [sig] 夹具用 24 字节 act_t 但只发 SIGUSR1/SIGUSR2
+ * （sa_mask 恒 0），没有断言 8 字节掩码槽高位的读回。 */
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 #define LX_ACT_WORD                 (4u)
 #define LX_ACT_BYTES                (20u)
