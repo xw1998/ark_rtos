@@ -20,8 +20,9 @@
 *          晚到的 reap 如实回 -ECHILD）。线程（CLONE_VM 一族）一律 -EINVAL。
 *          管道（pipe2）已做：一条环形缓冲 + 两端引用计数，两个 fd 指向同一条
 *          管道。**阻塞语义（U-26）**：读空而写端还在、写满而读端还在时，任务
-*          登记在管道上睡一个时间片再重放，对侧一动作就被主动唤醒（读走数据
-*          唤醒写端、写入数据唤醒读端、关掉一端唤醒对侧）；O_NONBLOCK 档仍是
+*          登记在管道上睡到被唤醒再重放（T148 起不再按时间片轮询），对侧
+*          一动作就被主动唤醒（读走数据唤醒写端、写入数据唤醒读端、关掉一端
+*          唤醒对侧）；O_NONBLOCK 档仍是
 *          能读/写多少算多少 + -EAGAIN。读端全关时写回 -EPIPE 并置 SIGPIPE
 *          待投递位（Linux 语义：默认动作结束任务，忽略/捕获时只回 -EPIPE）；
 *          写端全关读回 EOF。
@@ -1123,13 +1124,34 @@ static uint32 lx_nr_norm(uint32 nr)
  * 推导，改这一处一起跟随。 */
 #define LX_MAX_FD                   (32u)
 
-/* 阻塞等待的一个时间片（ms）。两处用：
- *   1) wait4：子进程正常 exit 时由退出钩子立即唤醒，这个上限只在「子进程
- *      已经不在了但没人来唤醒」时兜底（例如故障路径把子任务禁用掉）；
- *   2) futex WAIT：本内核没有无限睡眠，等待按时间片重放，醒来后值没变就
- *      继续睡（不编 -ETIMEDOUT，与 Linux 不传 timeout 一致）。
- * 有界而不是无限：无限等待在那些情形下就是死锁。 */
+/* T148：有对象级唤醒的等待（sleep / 管道读写 / futex 全族）已改成
+ * 「登记与睡下同一个临界区 + 睡到截止点或无限等」，不再按时间片轮询。
+ *
+ * 旧做法的窗口：登记（关中断）→ 开中断 → 再 block_in_critical()。两步之间
+ * 对侧写入并调用 arkrtos_task_wakeup_internal() 时目标还不是 WAIT 态，唤醒
+ * 被丢掉，只能靠「最多睡 100 ms 就醒一次重新判」兜底。现在登记与
+ * block_in_critical() 在同一个临界区里（与 arkrtos_event.c 同形），登记之后
+ * 到置 WAIT 之前不再开出可被抢占的窗口：对侧的唤醒要么发生在登记前（重放
+ * 时条件已成立），要么发生在 WAIT 之后（wakeup 命中）。
+ *
+ * 传给 block_in_critical() 的时长用 lx_block_ms() 算：
+ *   - 有截止时刻 → 睡「还差多少」，上限 LX_BLOCK_MS_MAX；
+ *   - 没有截止时刻 → 传 0（内核约定 <=0 = 无限等待），只由事件/信号唤醒；
+ *   - 两种都按本任务最近的 itimer / POSIX timer 收紧：定时器到期只在系统
+ *     调用入口 lx_timers_tick() 结算，不收紧的话 SIGALRM 会迟到整段睡眠。
+ * 信号到达由 lx_sig_post() 里的 lx_wake_proc_waiters() 唤醒。
+ *
+ * LX_WAIT_SLICE_MS 仍是「没有对象级唤醒」的那些等待的轮询兜底（100 ms）：
+ * eventfd / timerfd / signalfd / inotify / fanotify / userfaultfd / syslog /
+ * POSIX mq / SysV msg+sem / pselect6 / ppoll / epoll / io_uring / aio /
+ * socket 控制面 / ptrace+job 停靠 / wait4/waitid / flock / 记录锁。这些等待
+ * 在对象状态变化时没有登记表可查，仍按片重放（边界记在文档 §8.1）。 */
 #define LX_WAIT_SLICE_MS            (100u)
+/* 一次 block_in_critical() 的最长等待（ms）。内核 ARKRTOS_MS_TO_TICK(ms)
+ * 是 (ms * 1000 / 500) 的 uint32 乘法：ms > 4294967 会回绕，转 (int32) 后
+ * 还可能变负被当成无限等。0x3FFFFF ms（≈69.9 分钟）乘 1000 仍在 uint32 内，
+ * 得到的 tick 数在 int32 内。超长等待按它分段，醒来重放时按剩余续上。 */
+#define LX_BLOCK_MS_MAX             (0x3FFFFFu)
 
 /* T147：同时存在的 PID 命名空间槽上限（root ns 不占槽、号恒等）。 */
 #define LX_PIDNS_MAX                (4u)
@@ -4053,6 +4075,7 @@ typedef struct
 static lx_mq_wait_t s_mq_wait[ARKRTOS_TASK_MAX_NUM];
 
 static uint8 lx_sig_pending_unblocked(void);
+static uint32 lx_block_ms(uint32 has_deadline, uint32 deadline);
 
 /* kind 是不是「对象类」（6..12、15..17）。T86 起 fork 复制 fd 表时这些槽保留，
  * 由 lx_obj_inc 给底层对象加一个引用；关闭按引用计数归还。 */
@@ -5142,6 +5165,126 @@ static uint8 lx_sig_pending_unblocked(void)
         return 1u;
     }
     return 0u;
+}
+
+/* T148：本任务最近一个定时器（ITIMER_REAL / POSIX timer）还有多少毫秒到期。
+ * 没有任何待到期定时器时返回 0xFFFFFFFF。account 只读当前进程槽。 */
+static uint32 lx_next_timer_ms(void)
+{
+    lx_proc_t *p_p = lx_proc_curp();
+    uint32 now = arkrtos_kernel_get_time();
+    uint32 best = 0xFFFFFFFFu;
+    uint32 i;
+
+    if(p_p->itimer_armed != 0u)
+    {
+        uint32 d = p_p->itimer_next - now;
+
+        if((int32)d < 0)
+        {
+            d = 0u;
+        }
+        if(d < best)
+        {
+            best = d;
+        }
+    }
+    for(i = 0u; i < (uint32)LX_PTIMER_MAX; i++)
+    {
+        if((p_p->timer[i].used != 0u) && (p_p->timer[i].armed != 0u))
+        {
+            uint32 d = p_p->timer[i].next_ms - now;
+
+            if((int32)d < 0)
+            {
+                d = 0u;
+            }
+            if(d < best)
+            {
+                best = d;
+            }
+        }
+    }
+    return best;
+}
+
+/* T148：一次阻塞等待该传给 arkrtos_task_block_in_critical() 多少毫秒。
+ *   has_deadline != 0：这次等待的截止时刻（内核毫秒坐标）→ 传「还差多少」，
+ *                     已到点回 1（让内核走一次调度再重放判定），上限
+ *                     LX_BLOCK_MS_MAX（见上面注释：避免 MS_TO_TICK 溢出）；
+ *   has_deadline == 0：没有截止时刻 → 传 0（内核约定 <=0 为无限等待）。
+ * 两种都再按本任务最近的定时器收紧：定时器到期只在系统调用入口
+ * lx_timers_tick() 结算，不收紧的话 SIGALRM 会迟到整段睡眠（旧时间片重放
+ * 时是「醒来重放顺带结算」掩盖了这一点）。 */
+static uint32 lx_block_ms(uint32 has_deadline, uint32 deadline)
+{
+    uint32 now = arkrtos_kernel_get_time();
+    uint32 rem;
+    uint32 tmr;
+
+    if(has_deadline != 0u)
+    {
+        rem = deadline - now;
+        if((int32)rem <= 0)
+        {
+            return 1u;
+        }
+        if(rem > (uint32)LX_BLOCK_MS_MAX)
+        {
+            rem = (uint32)LX_BLOCK_MS_MAX;
+        }
+    }
+    else
+    {
+        rem = 0u;                   /* 无限等 */
+    }
+    tmr = lx_next_timer_ms();
+    if(tmr != 0xFFFFFFFFu)
+    {
+        if(tmr == 0u)
+        {
+            tmr = 1u;               /* 已经到点：马上醒来重放结算 */
+        }
+        else if(tmr > (uint32)LX_BLOCK_MS_MAX)
+        {
+            tmr = (uint32)LX_BLOCK_MS_MAX;
+        }
+        if((rem == 0u) || (tmr < rem))
+        {
+            rem = tmr;
+        }
+    }
+    return rem;
+}
+
+/* T148：把某个进程槽上正在阻塞等待的任务叫醒（信号入队后调用）。
+ * 只对 status == WAIT 的任务生效（arkrtos_task_wakeup_internal 自己判），
+ * 正跑在别的内核等待上的任务不会被误叫醒（那些任务不占 Linux 进程槽）。
+ * fork 档一个槽可能挂多个线程任务（同一 tgid 的线程共槽），全部叫醒；
+ * 非 fork 档只有槽 0，主人记在 s_abi_owner。 */
+static void lx_wake_proc_waiters(uint32 slot)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 t;
+
+    if((slot >= (uint32)LX_PROC_MAX) || (s_proc_used[slot] == 0u))
+    {
+        return;
+    }
+    for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
+    {
+        if(s_proc_of_task[t - 1] == (uint8)(slot + 1u))
+        {
+            (void)arkrtos_task_wakeup_internal(t);
+        }
+    }
+#else
+    (void)slot;
+    if(s_abi_owner > 0)
+    {
+        (void)arkrtos_task_wakeup_internal(s_abi_owner);
+    }
+#endif
 }
 
 /* 临时信号屏蔽：ppoll 的第 4 个参数（sigmask）与 rt_sigsuspend 干的是同一件事
@@ -7088,7 +7231,7 @@ static uint32 lx_pipe_resume(int32 me, int32 pi, uint8 dir)
     return done;
 }
 
-/* 挂起一个时间片，返回 LX_RET_RETRY。
+/* 无限期挂起（直到对侧动作/信号唤醒后重放），返回 LX_RET_RETRY。
  *
  * 为什么用 LX_RET_RETRY 而不是像 futex 那样回 0：fd / 用户地址 / 长度就在
  * a0..a2 里，回 0 会把 a0 冲成 0（fd 0 = 控制台），重放那一轮读到的全是假
@@ -7096,9 +7239,9 @@ static uint32 lx_pipe_resume(int32 me, int32 pi, uint8 dir)
  * 寄存器原样留给重放的那一次，分发器既不写 a0、也不投信号（这次调用还没
  * 返回，信号帧里不该有这个半截的现场）。
  *
- * 时间片是「丢唤醒」的兜底：对侧的动作会主动叫醒我们，但如果不巧在登记
- * 与睡下之间被抢占，那一次唤醒就丢了；100 ms 后重放一轮重新判条件，不会
- * 因为一次没叫醒就永久卡住。 */
+ * T148：登记与 block_in_critical() 在同一个临界区里（丢唤醒窗口已关），
+ * 等待传 0（内核约定 <=0 = 无限等），由 lx_pipe_wake 或 lx_sig_post 的
+ * lx_wake_proc_waiters 唤醒；不再按 100 ms 时间片轮询。 */
 static int32 lx_pipe_sleep(void *p_ctx, int32 me, int32 pi, uint8 dir, uint32 done)
 {
     uint32 crit;
@@ -7118,8 +7261,10 @@ static int32 lx_pipe_sleep(void *p_ctx, int32 me, int32 pi, uint8 dir, uint32 do
     s_pipe_wait[me - 1].timed    = 0u;
     s_pipe_wait[me - 1].done     = done;
     s_pipe_wait[me - 1].deadline = 0u;
+    /* T148：登记与睡下同一个临界区；无限等（管道写/读/关端由
+     * lx_pipe_wake 叫醒，信号由 lx_wake_proc_waiters 叫醒）。 */
+    (void)arkrtos_task_block_in_critical(lx_block_ms(0u, 0u));
     ARKRTOS_EXIT_CRITICAL(crit);
-    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
     return LX_RET_RETRY;
 }
 
@@ -7164,8 +7309,9 @@ static int32 lx_pipe_sleep_to(void *p_ctx, int32 me, int32 pi, uint8 dir,
     s_pipe_wait[me - 1].timed    = timed;
     s_pipe_wait[me - 1].done     = done;
     s_pipe_wait[me - 1].deadline = deadline;
+    /* T148：同一临界区内睡到截止时刻（或无限，timed == 0） */
+    (void)arkrtos_task_block_in_critical(lx_block_ms(timed, deadline));
     ARKRTOS_EXIT_CRITICAL(crit);
-    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
     return LX_RET_RETRY;
 }
 
@@ -12855,6 +13001,11 @@ static int32 lx_sig_post(uint32 slot, uint32 sig, int32 code, int32 pid,
     {
         pr->sig_pending &= ~lx_sig_stop_mask();
     }
+    /* T148：信号入队即唤醒该槽上阻塞等待的任务（sleep / 管道 / futex / …）。
+     * 不唤醒的话，去掉时间片之后一个等空管道的 read 永远看不到「有信号来了，
+     * 该回 -EINTR」；唤醒后重放时按 lx_sig_pending_unblocked() 判 -EINTR，
+     * 被屏蔽/默认忽略的信号则由重放路径继续等待或丢弃。 */
+    lx_wake_proc_waiters(slot);
     return 0;
 }
 
@@ -19226,7 +19377,7 @@ static uint8 s_msg_buf[LX_MSG_BUF_MAX];
 /* 定义在下面的时钟段（本段的 recvmmsg 只借它读/写一个 timespec）。 */
 static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
                            long long *p_nsec);
-static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms);
+static int32 lx_ts_write(unsigned long ua, uint8 layout, long long ms);
 
 /* msghdr 的两种布局。ILP32：name/namelen/iov/iovlen/control/controllen/flags
  * 顺序紧凑排开共 28 字节；LP64：namelen 与 flags 后面各带 4 字节对齐填充，
@@ -20640,22 +20791,124 @@ static int32 lx_writev(void *p_ctx)
 
 /* 先声明：lx_clock_gettime() 落在 LX_TS_* 与 lx_ts_write() 之前，而它现在
  * 要按调用号的布局写回（403 clock_gettime64 是 time64、113 是目标自然宽度）。 */
-static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms);
+static int32 lx_ts_write(unsigned long ua, uint8 layout, long long ms);
 
-/* T123：墙钟口径。这台机器没有 RTC，但 bash/tar/sqlite3 在启动与计时路径
- * 上都会读 CLOCK_REALTIME / gettimeofday；回 -ENOSYS 会把「有墙钟」说成
- * 「内核没有这个接口」，调用方会走「老内核」分支。现在的口径：墙钟 = 单调
- * 开机时长 + 纪元偏移，偏移初值 0（即从 1970-01-01 00:00:00 起按开机时长
- * 走时），set 类调用仍按非特权回 -EPERM。有 RTC 的板子以后只需在初始化时
- * 把偏移设成「RTC 时刻 - 开机时长」，读墙钟与按墙钟绝对等待的路径都只认
- * 这一个变量（口径变更记在 T123 判据 §4 与 docs/已知限制）。 */
-static uint32 s_wall_epoch_ms = 0u;
+/* T148：墙钟口径（64 位）+ RTC。
+ *
+ * T123 的墙钟是「开机时长 + uint32 纪元偏移」：没有 RTC 的板子上偏移初值
+ * 是 0（墙钟从 1970-01-01 起按开机时长走时），而且 32 位毫秒装不下现代
+ * 时间（2027 年的 Unix 毫秒约 1.79e12，32 位上限 49.7 天）。现在：
+ *   - 纪元偏移与墙钟读数都是 64 位毫秒（long long），49.7 天回绕与 2038
+ *     年 sec 截断的隐患一并消掉（time32 落点仍按目标 ABI 截成 int32，那是
+ *     time32 接口自己的边界）；
+ *   - 第一次读墙钟时向 port 问一次 RTC（arkrtos_port_rtc_epoch_ms）：问到
+ *     就把偏移设成「RTC 时刻 - 开机时长」；没有 RTC 的板子弱定义回非 0，
+ *     偏移保持 0，读数与 T123 一致；
+ *   - CLOCK_REALTIME 可以设了（clock_settime / settimeofday）：本内核是单
+ *     身份（uid 0、没有 caps 模型），没有可拒绝的「非特权调用者」，按 Linux
+ *     特权调用者的语义接受；设过的墙钟跨 exec 保留（reset 不清这两个变量）。
+ *     其它 clockid 的 set 按 Linux 回 -EINVAL（实测 Linux 6.18：MONOTONIC
+ *     系 1..6 与 CPU 时钟全是 -EINVAL，不是 -EPERM）。
+ *   - RTC 时刻按 UTC 解释（QEMU ls7a-rtc 的 TOY 就是 UTC；板上若把 TOY 写
+ *     成本地时间，这里没有时区数据库可以换算 —— 边界记在文档里）。 */
+static long long s_wall_epoch_ms = 0;
+static uint8     s_wall_src = 0u;   /* 0 = 还没问过 RTC / 还没设过；1 = 已定 */
+
+#if defined(ARKRTOS_HOST_RTC_VAR)
+/* 宿主用例用全局变量模拟「这块板有没有 RTC、RTC 读数是几」；带
+ * -DARKRTOS_HOST_RTC_VAR 的宿主档打开（MinGW 的弱符号不能跨目标覆盖，
+ * 理由同 arkrtos_port_svc_restart）。g_rtc_rc != 0 表示没有 RTC / 读失败。 */
+extern int32 g_rtc_rc;
+extern unsigned long long g_rtc_epoch_ms;
+static int32 lx_rtc_read_ms(unsigned long long *p_ms)
+{
+    if(g_rtc_rc != 0)
+    {
+        return g_rtc_rc;
+    }
+    *p_ms = g_rtc_epoch_ms;
+    return 0;
+}
+#elif defined(ARKRTOS_HOST_WEAK_PORT)
+/* 其余宿主档（-DARKRTOS_HOST_WEAK_PORT=0）：没有 RTC 模拟，恒「无 RTC」。
+ * 不复用下面的弱定义 —— MinGW 下同 TU 引用弱符号会解析到段外入口。 */
+static int32 lx_rtc_read_ms(unsigned long long *p_ms)
+{
+    (void)p_ms;
+    return -1;
+}
+#else
+/* 没有 RTC 的 port 不提供这条符号：弱定义让那些构建照样链接，运行期墙钟
+ * 退回「纪元偏移 0」的 T123 口径，而不是编一个时间出来。 */
+__attribute__((weak)) int32 arkrtos_port_rtc_epoch_ms(unsigned long long *p_utc_ms)
+{
+    (void)p_utc_ms;
+    return -1;
+}
+static int32 lx_rtc_read_ms(unsigned long long *p_ms)
+{
+    return arkrtos_port_rtc_epoch_ms(p_ms);
+}
+#endif
+
+/* 惰性解析一次墙钟来源：只问一次 RTC，失败就不再问（不会每读一次墙钟都
+ * 打一次端口）。SMP 上两边同时进来最坏是各读一次 RTC 得到同一个偏移。 */
+static void lx_wall_ensure(void)
+{
+    unsigned long long rtc_ms;
+
+    if(s_wall_src != 0u)
+    {
+        return;
+    }
+    s_wall_src = 1u;
+    if(lx_rtc_read_ms(&rtc_ms) == 0)
+    {
+        s_wall_epoch_ms = (long long)rtc_ms - (long long)arkrtos_kernel_get_time();
+    }
+}
+
+/* 当前墙钟时刻（Unix 纪元毫秒，64 位）。 */
+static long long lx_wall_now_ms(void)
+{
+    lx_wall_ensure();
+    return (long long)arkrtos_kernel_get_time() + s_wall_epoch_ms;
+}
+
+/* 读一份 timespec（clock_settime 用；定义在下面的 utimensat 段，那里按
+ * LX_TS_* 布局读原始 sec/nsec）。 */
+static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
+                           long long *p_nsec);
+
+/* 把用户给的墙钟时刻写进纪元偏移。目标毫秒 = sec*1000 + nsec/1e6（截断到
+ * 毫秒：本层时钟分辨率是 1 ms，截断比进位回读更贴近用户设的值）。
+ * 超出 Linux timespec64_valid_settod 上界（KTIME_SEC_MAX ≈ 9.22e9 秒，
+ * 2262 年）的 sec 按 -EINVAL 拒绝，避免 sec*1000 溢出 64 位。 */
+#define LX_WALL_SET_SEC_MAX   (9223372036LL)    /* KTIME_SEC_MAX（Linux 6.18） */
+
+static int32 lx_wall_set_ms(long long sec, long long nsec)
+{
+    long long ms;
+
+    if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
+    {
+        return -LX_EINVAL;
+    }
+    if(sec > LX_WALL_SET_SEC_MAX)
+    {
+        return -LX_EINVAL;
+    }
+    ms = sec * 1000LL + (nsec / 1000000LL);
+    s_wall_epoch_ms = ms - (long long)arkrtos_kernel_get_time();
+    s_wall_src = 1u;
+    return 0;
+}
 
 static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
 {
     uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32 ms  = 0u;
+    long long ms;
 
     if(ua == 0u)
     {
@@ -20672,10 +20925,13 @@ static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
         return -LX_EINVAL;
     }
 
-    ms = arkrtos_kernel_get_time();     /* 内核毫秒计数 */
     if((clk == LX_CLOCK_REALTIME) || (clk == LX_CLOCK_REALTIME_COARSE))
     {
-        ms += s_wall_epoch_ms;          /* T123：墙钟 = 开机时长 + 纪元偏移 */
+        ms = lx_wall_now_ms();          /* T148：64 位墙钟 = 开机时长 + 纪元偏移 */
+    }
+    else
+    {
+        ms = (long long)arkrtos_kernel_get_time();     /* 内核毫秒计数 */
     }
 
     /* 落点按调用号的布局铺：113 是「目标自然宽度」（LA64 两个 8 字节、RV32
@@ -20700,14 +20956,21 @@ typedef struct
 
 static lx_sleep_t s_sleep[ARKRTOS_TASK_MAX_NUM];
 
-/* 读用户给的 timespec，换算成毫秒。absolute != 0 时不做「从现在起」的
- * 换算，原样当作内核毫秒坐标上的时刻。返回 0 或负数 errno。 */
+/* 读用户给的 timespec，换算成毫秒。
+ * absolute == 0（相对时长）：夹到 0x7FFFFFFF ms（约 24.8 天）—— 再长的时长
+ * 在 32 位单调坐标上没有意义，夹住避免 32 位乘加溢出成一个很短的睡眠。
+ * absolute != 0（绝对时刻）：64 位毫秒不夹（墙钟是 64 位的，2027 年约
+ * 1.79e12 ms），单调坐标的夹取留给 lx_sleep_core 按「还差多少」做。
+ * 上限 LX_TS_ABS_MAX_MS = 2^47-1 ms（约 4460 年），既装得下任何真实墙钟，
+ * 又不会让 sec*1000 溢出 64 位。返回 0 或负数 errno。 */
+#define LX_TS_ABS_MAX_MS            (0x7FFFFFFFFFFFLL)
+
 static int32 lx_ts_read(unsigned long ua, uint8 layout, int32 absolute,
-                        uint32 *p_ms)
+                        long long *p_ms)
 {
     long long sec;
     long long nsec;
-    uint32    ms;
+    long long ms;
 
     if(ua == 0ul)
     {
@@ -20764,23 +21027,33 @@ static int32 lx_ts_read(unsigned long ua, uint8 layout, int32 absolute,
     {
         return -LX_EINVAL;          /* Linux 也是 -EINVAL，不是 -EDOM */
     }
-    if(sec > 2147483LL)
+    if(absolute != 0)
+    {
+        if(sec > (LX_TS_ABS_MAX_MS / 1000LL))
+        {
+            ms = LX_TS_ABS_MAX_MS;
+        }
+        else
+        {
+            ms = (sec * 1000LL) + ((nsec + 999999LL) / 1000000LL);
+        }
+    }
+    else if(sec > 2147483LL)
     {
         /* 2^31-1 ms 约 24.8 天：更长的时长按上限算，避免 32 位乘加溢出后
          * 变成一个**很短**的睡眠（那是把「睡很久」变成「马上醒」）。 */
-        ms = 0x7FFFFFFFu;
+        ms = 0x7FFFFFFFLL;
     }
     else
     {
         /* 向上取整到毫秒：请求 1 ns 就该至少睡一个时间片，而不是被截成 0
          * 之后立刻返回。 */
-        ms = ((uint32)sec * 1000u) + (uint32)((nsec + 999999LL) / 1000000LL);
-        if(ms > 0x7FFFFFFFu)
+        ms = (sec * 1000LL) + ((nsec + 999999LL) / 1000000LL);
+        if(ms > 0x7FFFFFFFLL)
         {
-            ms = 0x7FFFFFFFu;
+            ms = 0x7FFFFFFFLL;
         }
     }
-    (void)absolute;
     *p_ms = ms;
     return 0;
 }
@@ -20793,10 +21066,10 @@ static int32 lx_ts_read(unsigned long ua, uint8 layout, int32 absolute,
  * 参数。所以这里不为 W64 写第三条分支 —— 写了也没有调用者，只会变成一段
  * 永远不执行的"看起来支持"的代码。真要加 time64 的 nanosleep，必须在这里
  * 加分支，而不是让它悄悄落到 else 上按 32 位宽度写。 */
-static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms)
+static int32 lx_ts_write(unsigned long ua, uint8 layout, long long ms)
 {
-    long long sec  = (long long)(ms / 1000u);
-    long long nsec = (long long)(ms % 1000u) * 1000000LL;
+    long long sec  = ms / 1000LL;
+    long long nsec = (ms % 1000LL) * 1000000LL;
 
     if(ua == 0ul)
     {
@@ -20886,7 +21159,7 @@ static int32 lx_sleep_core(void *p_ctx, unsigned long ua, unsigned long urem,
                            uint8 layout, int32 absolute)
 {
     int32  me = (int32)arkrtos_current_task_id;
-    uint32 req = 0u;
+    long long req = 0;
     uint32 now;
     uint32 dl;
     uint32 rem;
@@ -20910,15 +21183,35 @@ static int32 lx_sleep_core(void *p_ctx, unsigned long ua, unsigned long urem,
     }
     else if(absolute != 0)
     {
-        dl = req;                           /* 绝对时刻本身就是截止点 */
+        /* T148：绝对时刻的两种坐标都在 64 位上算「还差多少」，再夹进 32 位
+         * 单调截止点：墙钟（REALTIME）是 64 位毫秒（2027 年约 1.79e12），
+         * 单调时钟是 uint32 毫秒计数。 */
+        long long delta;
+
         if(absolute == 2)
         {
-            dl -= s_wall_epoch_ms;          /* T123：墙钟绝对时刻 → 单调坐标 */
+            delta = req - lx_wall_now_ms(); /* 墙钟绝对时刻 → 还差多少 */
+        }
+        else
+        {
+            delta = req - (long long)now;   /* 单调绝对时刻 */
+        }
+        if(delta <= 0)
+        {
+            dl = now;                       /* 已经过了：下面按到点处理 */
+        }
+        else
+        {
+            if(delta > 0x7FFFFFFFLL)
+            {
+                delta = 0x7FFFFFFFLL;
+            }
+            dl = now + (uint32)delta;
         }
     }
     else
     {
-        dl = now + req;                     /* 相对时长只在第一次换算 */
+        dl = now + (uint32)req;             /* 相对时长只在第一次换算 */
     }
     if((int32)(now - dl) >= 0)
     {
@@ -20943,16 +21236,14 @@ static int32 lx_sleep_core(void *p_ctx, unsigned long ua, unsigned long urem,
         s_sleep[me - 1].used = 0u;
         return -LX_ENOSYS;                  /* 端口不能重放：如实拒绝 */
     }
-    rem = dl - now;
-    if(rem > (uint32)LX_WAIT_SLICE_MS)
-    {
-        rem = (uint32)LX_WAIT_SLICE_MS;     /* 一个时间片后再判一次 */
-    }
     crit = ARKRTOS_ENTER_CRITICAL();
     s_sleep[me - 1].used        = 1u;
     s_sleep[me - 1].deadline_ms = dl;
+    /* T148：登记与睡下同一个临界区 + 直接睡到截止点（不再按 100 ms 时间片
+     * 轮询重放）：到点由内核延时链叫醒；SIGALRM / kill 由 lx_sig_post() 的
+     * lx_wake_proc_waiters() 叫醒，醒来重放时在下面按 -EINTR 处理。 */
+    (void)arkrtos_task_block_in_critical(lx_block_ms(1u, dl));
     ARKRTOS_EXIT_CRITICAL(crit);
-    (void)arkrtos_task_block_in_critical(rem);
     return LX_RET_RETRY;
 }
 
@@ -21566,7 +21857,7 @@ static void lx_shm_touch(uint8 oi)
 {
     if((oi < (uint8)LX_MEMFD_TOTAL) && (s_memfd[oi].named != 0u))
     {
-        s_memfd[oi].mtime = (arkrtos_kernel_get_time() + s_wall_epoch_ms) / 1000u;
+        s_memfd[oi].mtime = (uint32)(lx_wall_now_ms() / 1000LL);
     }
 }
 
@@ -24614,12 +24905,34 @@ static int32 lx_fsync(void *p_ctx)
     return -LX_EINVAL;              /* 管道 / socket / 控制台：Linux 同义 */
 }
 
-/* clock_settime(112) / clock_settime64(407)。墙钟有（T123），但没有特权模型：
- * 两个都给 -EPERM，与 Linux 上非特权调用一致，不假装设过。 */
-static int32 lx_clock_settime(void *p_ctx)
+/* clock_settime(112) / clock_settime64(404)。T148：墙钟可以设了 —— 本内核
+ * 是单身份（uid 0、没有 caps 模型），没有可拒绝的「非特权调用者」，按
+ * Linux 特权调用者的语义接受 CLOCK_REALTIME 的设置。其它 clockid 按 Linux
+ * 回 -EINVAL（实测 Linux 6.18：MONOTONIC 系 1..6 与 CPU 时钟全是 -EINVAL，
+ * 不是 -EPERM）。校验次序也与 Linux 一致：先看 clockid，再拷 timespec
+ * （-EFAULT），再验 tv_sec/tv_nsec（-EINVAL）。 */
+static int32 lx_clock_settime(void *p_ctx, uint8 layout)
 {
-    (void)p_ctx;
-    return -LX_EPERM;
+    uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    long long sec;
+    long long nsec;
+    int32 rc;
+
+    if(clk != (uint32)LX_CLOCK_REALTIME)
+    {
+        return -LX_EINVAL;
+    }
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    rc = lx_tspec_read(ua, layout, &sec, &nsec);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_wall_set_ms(sec, nsec);
 }
 
 /* gettimeofday(169)：T123 起与 clock_gettime(CLOCK_REALTIME) 同一口径
@@ -24630,19 +24943,23 @@ static int32 lx_clock_settime(void *p_ctx)
 static int32 lx_gettimeofday(void *p_ctx)
 {
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 0u);
-    uint32 ms;
+    long long ms;
+    long long sec;
+    long long usec;
 
     if(ua == 0ul)
     {
         return 0;
     }
-    ms = arkrtos_kernel_get_time() + s_wall_epoch_ms;
+    ms   = lx_wall_now_ms();                /* T148：64 位墙钟 */
+    sec  = ms / 1000LL;
+    usec = (ms % 1000LL) * 1000LL;          /* 微秒 */
 #if (LX_ABI_ILP32 == 1)
     {
         int32 tv[2];
 
-        tv[0] = (int32)(ms / 1000u);
-        tv[1] = (int32)((ms % 1000u) * 1000u);      /* 微秒 */
+        tv[0] = (int32)sec;
+        tv[1] = (int32)usec;
         if(arkrtos_copy_to_user((void *)ua, tv, 8u) != 0)
         {
             return -LX_EFAULT;
@@ -24650,11 +24967,14 @@ static int32 lx_gettimeofday(void *p_ctx)
     }
 #else
     {
-        long tv[2];
+        /* LP64 的 struct timeval 是两个 8 字节 long：显式用 long long 铺
+         * 16 字节，不靠宿主 long 的宽度（mingw32 宿主上 long 仍是 4 字节，
+         * 按 sizeof(long) 只写 8 字节会漏掉两个字段的高半）。 */
+        long long tv[2];
 
-        tv[0] = (long)(ms / 1000u);
-        tv[1] = (long)((ms % 1000u) * 1000u);
-        if(arkrtos_copy_to_user((void *)ua, tv, (uint32)sizeof(tv)) != 0)
+        tv[0] = sec;
+        tv[1] = usec;
+        if(arkrtos_copy_to_user((void *)ua, tv, 16u) != 0)
         {
             return -LX_EFAULT;
         }
@@ -24663,12 +24983,50 @@ static int32 lx_gettimeofday(void *p_ctx)
     return 0;
 }
 
-/* settimeofday(170)：没有特权模型可设墙钟；与 clock_settime 回同一个
- * -EPERM（Linux 上非特权调用就是这个），不假装设过。 */
+/* settimeofday(170)：T148 起真的设墙钟（单身份 → 按 Linux 特权语义接受）。
+ * tv 按目标 ABI 铺：ILP32 两个 int32（8 字节），LP64 两个 8 字节 long
+ * （16 字节；用 long long 显式铺，不靠宿主 long 宽度）。tv == NULL 时
+ * Linux 特权调用者下是 no-op 成功（不改时间），这里同义；tz 参数 Linux
+ * 早已忽略，不读也不写。校验：tv_usec ∈ [0, 1e6)、tv_sec ≥ 0 且不超上界，
+ * 否则 -EINVAL（与 clock_settime 共用 lx_wall_set_ms）。 */
 static int32 lx_settimeofday(void *p_ctx)
 {
-    (void)p_ctx;
-    return -LX_EPERM;
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    long long sec;
+    long long usec;
+
+    if(ua == 0ul)
+    {
+        return 0;
+    }
+#if (LX_ABI_ILP32 == 1)
+    {
+        int32 tv[2];
+
+        if(arkrtos_copy_from_user(tv, (const void *)ua, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        sec  = (long long)tv[0];
+        usec = (long long)tv[1];
+    }
+#else
+    {
+        long long tv[2];
+
+        if(arkrtos_copy_from_user(tv, (const void *)ua, 16u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        sec  = tv[0];
+        usec = tv[1];
+    }
+#endif
+    if((sec < 0) || (usec < 0) || (usec >= 1000000LL))
+    {
+        return -LX_EINVAL;
+    }
+    return lx_wall_set_ms(sec, usec * 1000LL);
 }
 
 /* ---------------------------------------------------------------------------
@@ -28237,7 +28595,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     nofollow = (((flags & (uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u) &&
                 (from_fd == 0u)) ? 1u : 0u;
 
-    now = (arkrtos_kernel_get_time() + s_wall_epoch_ms) / 1000u;   /* T123：墙钟 */
+    now = (uint32)(lx_wall_now_ms() / 1000LL);   /* T123/T148：墙钟秒 */
     if(utimes == 0ul)
     {
         return lx_utimes_apply(path, now, nofollow);
@@ -33124,15 +33482,17 @@ static uint8 lx_futex_sig_pending(void)
  *
  * 为什么先换成「截止时刻」而不是每次重放都算 now + 时长：相对超时只该从
  * 第一次进入算起，每次时间片醒来重新加一遍的话永远也到不了期。
- * 绝对时刻用 32 位毫秒表示时只保留「从现在起 2^31-1 ms 以内」的部分，
- * 更远的按上限处理；这样到期判定可以用 int32 差值，不受计数回绕影响。 */
+ * T148：绝对时刻（尤其 FUTEX_CLOCK_REALTIME 的墙钟时刻）在 64 位毫秒上
+ * 算「还差多少」，再夹进 32 位单调截止点（上限约 24.8 天）。T123 里
+ * 「减纪元偏移」的 32 位算法在墙钟为真实时间（1.79e12 ms）时会溢出。 */
 static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
                              uint32 rt, uint32 *p_dl)
 {
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 3u);
     long long     sec;
     long long     nsec;
-    uint32        ms;
+    long long     tgt_ms;
+    long long     delta;
     uint32        now;
     int32         rc;
 
@@ -33151,34 +33511,42 @@ static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
     {
         return -LX_EINVAL;
     }
-    if(sec > 2147483LL)
+    if(sec > (0x7FFFFFFFFFFFLL / 1000LL))
     {
-        /* 2^31-1 ms 约 24.8 天；再长的时长按上限算，避免 32 位乘加溢出。 */
-        ms = 0x7FFFFFFFu;
+        tgt_ms = 0x7FFFFFFFFFFFLL;              /* 上界 2^47-1 ms ≈ 4460 年 */
     }
     else
     {
-        ms = ((uint32)sec * 1000u) + (uint32)(nsec / 1000000LL);
+        tgt_ms = (sec * 1000LL) + (nsec / 1000000LL);
     }
     now = arkrtos_kernel_get_time();
     if(abs_flag != 0u)
     {
         if(rt != 0u)
         {
-            ms -= s_wall_epoch_ms;              /* T123：墙钟绝对时刻 → 单调坐标 */
+            delta = tgt_ms - lx_wall_now_ms();  /* T148：64 位墙钟绝对时刻 */
         }
-        if((int32)(ms - now) <= 0)
+        else
+        {
+            delta = tgt_ms - (long long)now;    /* 单调绝对时刻（32 位坐标） */
+        }
+        if(delta <= 0)
         {
             *p_dl = now;                        /* 已经过去：立刻到期 */
             return 1;
         }
-        ms -= now;
+        if(delta > 0x7FFFFFFFLL)
+        {
+            delta = 0x7FFFFFFFLL;               /* 上限约 24.8 天 */
+        }
+        *p_dl = now + (uint32)delta;
+        return 1;
     }
-    if(ms > 0x7FFFFFFFu)
+    if(tgt_ms > 0x7FFFFFFFLL)
     {
-        ms = 0x7FFFFFFFu;                       /* 上限约 24.8 天 */
+        tgt_ms = 0x7FFFFFFFLL;                  /* 上限约 24.8 天 */
     }
-    *p_dl = now + ms;
+    *p_dl = now + (uint32)tgt_ms;
     return 1;
 }
 
@@ -33210,10 +33578,11 @@ static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
 *            - T123 起墙钟 = 开机时长 + 纪元偏移（初值 0），
 *              FUTEX_CLOCK_REALTIME + WAIT_BITSET 的 timeout 按墙钟绝对时刻
 *              走；其它 op 配 FUTEX_CLOCK_REALTIME 仍 -ENOSYS；
-*            - 本内核没有无限睡眠：等待按 LX_WAIT_SLICE_MS 时间片重放，没
-*              给 timeout 时重放醒来只要值没变就继续睡（Linux 语义一致）；
+*            - T148 起等待睡到截止点或无限等（不再按时间片轮询）：没给
+*              timeout 时传 0（无限等），由 WAKE / 信号唤醒，醒来重放时只要
+*              值没变就继续睡（Linux 语义一致）；
 *            - 被 requeue 的等待者把「期望值」更新为 uaddr2 上的当前字：
-*              requeue 本身不唤醒它（与 Linux 一致），但它下次时间片醒来
+*              requeue 本身不唤醒它（与 Linux 一致），但它下次醒来时
 *              不会因为两个地址的字不同而被误判成「已唤醒」；
 *            - 重放识别按「任务自己那一槽还在用」判定，不按地址比对：键在
 *              requeue 时已经搬到 uaddr2，按地址会比不出自己。
@@ -33421,7 +33790,8 @@ static int32 lx_futex_pi_unlock(unsigned long key, unsigned long uaddr,
  * 没有对象）；被搬走的排头由 CMP_REQUEUE_PI 把字写成它的 tid，这里重放时
  * 只确认所有权，不再读字（用户可能已经改了它）。
  * 与 Linux 不同的边界：timeout 按相对时长解释（与 WAIT/LOCK_PI 同口径），
- * 不是绝对时刻；本内核没有无限睡眠，等待按 LX_WAIT_SLICE_MS 时间片重放。 */
+ * 不是绝对时刻；T148 起等待在登记同一临界区内睡到截止点或无限等（不再按
+ * 时间片轮询）。 */
 static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
                                       unsigned long uaddr, uint32 val, int32 me)
 {
@@ -33529,9 +33899,9 @@ static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
         s_futex_pi[me - 1]       = 1u;
         s_futex_rqpi[me - 1]     = 1u;
         s_futex_pi_owner[me - 1] = (int32)tid2;
-        ARKRTOS_EXIT_CRITICAL(crit);
         lx_pi_recalc_owner((int32)tid2);
-        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+        (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));   /* T148：登记与睡下同一临界区 */
+        ARKRTOS_EXIT_CRITICAL(crit);
         /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
          * 醒来后从用户态重放同一次调用。 */
         return LX_RET_RETRY;
@@ -33560,9 +33930,12 @@ static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
         lx_futex_forget(me);
         return -LX_ENOSYS;
     }
-    /* 没被搬走也没超时：继续睡一个时间片（值有没有变不该在这里判 ——
-     * Linux 的 requeue 等待者只在被搬走时才醒来）。 */
-    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    /* 没被搬走也没超时：继续睡到截止（值有没有变不该在这里判 ——
+     * Linux 的 requeue 等待者只在被搬走时才醒来）。T148：登记槽还在，
+     * 同一临界区内睡满，不再靠 100 ms 时间片反复醒。 */
+    crit = ARKRTOS_ENTER_CRITICAL();
+    (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));
+    ARKRTOS_EXIT_CRITICAL(crit);
     /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
      * 醒来后从用户态重放同一次调用。 */
     return LX_RET_RETRY;
@@ -33833,9 +34206,9 @@ static int32 lx_futex_pi(void *p_ctx, uint8 layout, uint32 op,
         s_futex_timed[me - 1]    = timed;
         s_futex_pi[me - 1]       = 1u;
         s_futex_pi_owner[me - 1] = (int32)tid;
-        ARKRTOS_EXIT_CRITICAL(crit);
         lx_pi_recalc_owner((int32)tid);
-        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+        (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));   /* T148：登记与睡下同一临界区 */
+        ARKRTOS_EXIT_CRITICAL(crit);
         /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
          * 醒来后从用户态重放同一次调用。 */
         return LX_RET_RETRY;
@@ -33891,16 +34264,17 @@ static int32 lx_futex_pi(void *p_ctx, uint8 layout, uint32 op,
         return -LX_ENOSYS;
     }
     /* 继续睡。持有者可能换了人（交接后的重排 / 上一个持有者死掉），把登记里
-     * 的持有者改成当前字里的那一个，两边的优先级都要重算。 */
+     * 的持有者改成当前字里的那一个，两边的优先级都要重算。T148：改登记与
+     * 睡到截止放进同一个临界区，不再留醒来窗口。 */
+    crit = ARKRTOS_ENTER_CRITICAL();
     if((int32)tid != owner0)
     {
-        crit = ARKRTOS_ENTER_CRITICAL();
         s_futex_pi_owner[me - 1] = (int32)tid;
-        ARKRTOS_EXIT_CRITICAL(crit);
         lx_pi_recalc_owner(owner0);
         lx_pi_recalc_owner((int32)tid);
     }
-    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));
+    ARKRTOS_EXIT_CRITICAL(crit);
     /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
      * 醒来后从用户态重放同一次调用。 */
     return LX_RET_RETRY;
@@ -34176,8 +34550,8 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
                 lx_futex_forget(me);
                 return -LX_ETIMEDOUT;
             }
-            /* 时间片到了（本内核的兜底唤醒）：值变了就当被叫醒，交给调用方
-             * 重新判断；值没变就继续睡一个时间片。 */
+            /* 醒来重放（被唤醒/信号/定时器）：值变了就当被叫醒，交给调用方
+             * 重新判断；值没变就继续睡到截止点（或无限等，T148）。 */
             if(arkrtos_copy_from_user(&word, (const void *)saddr, 4u) != 0)
             {
                 lx_futex_forget(me);
@@ -34198,7 +34572,12 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
                 lx_futex_forget(me);
                 return -LX_ENOSYS;
             }
-            (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+            {
+                uint32 crit2 = ARKRTOS_ENTER_CRITICAL();
+
+                (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));   /* T148：重放续睡到截止 */
+                ARKRTOS_EXIT_CRITICAL(crit2);
+            }
             /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
              * 醒来后从用户态重放同一次调用。 */
             return LX_RET_RETRY;
@@ -34263,9 +34642,9 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
             s_futex_bitset[me - 1]   = bits;
             s_futex_deadline[me - 1] = dl;
             s_futex_timed[me - 1]    = timed;
+            (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));   /* T148：登记与睡下同一临界区 */
             ARKRTOS_EXIT_CRITICAL(crit);
         }
-        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
         /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
          * 醒来后从用户态重放同一次调用。 */
         return LX_RET_RETRY;
@@ -34281,8 +34660,8 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
  *   4) 键无效（窗口外 / 未驻留）如实 -EFAULT（T88，Linux 实测）—— 不拿 VA 当键；
  *   5) 槽满 -ENOMEM；到点 -ETIMEDOUT；有未屏蔽信号 -EINTR。
  * 与 Linux 不同的边界（写进文档）：REQUEUE 不搬 waitv 的等待者（它们等的
- * 是一组键而不是单键队列）；本机没有无限睡眠，按 LX_WAIT_SLICE_MS 时间片
- * 重放，任一地址上的值变了就按「被叫醒」交回用户态重判。 */
+ * 是一组键而不是单键队列）；T148 起按截止点/无限等直接睡（不再按时间片
+ * 轮询），醒来重放时任一地址上的值变了就按「被叫醒」交回用户态重判。 */
 static int32 lx_futex_waitv(void *p_ctx)
 {
     unsigned long uwaiters = ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -34332,7 +34711,7 @@ static int32 lx_futex_waitv(void *p_ctx)
             lx_fw_release(slot);
             return -LX_ETIMEDOUT;
         }
-        /* 时间片兜底：任一地址上的字变了就当被叫醒，交回用户态重判。 */
+        /* 醒来重放：任一地址上的字变了就当被叫醒，交回用户态重判。 */
         for(j = 0u; j < s_fw[slot].num; j++)
         {
             if(arkrtos_copy_from_user(&word,
@@ -34357,7 +34736,9 @@ static int32 lx_futex_waitv(void *p_ctx)
             lx_fw_release(slot);
             return -LX_ENOSYS;
         }
-        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+        crit = ARKRTOS_ENTER_CRITICAL();
+        (void)arkrtos_task_block_in_critical(lx_block_ms(timed0, dl0));     /* T148：重放续睡到截止 */
+        ARKRTOS_EXIT_CRITICAL(crit);
         /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
          * 醒来后从用户态重放同一次调用。 */
         return LX_RET_RETRY;
@@ -34377,6 +34758,10 @@ static int32 lx_futex_waitv(void *p_ctx)
     }
     if(utimeout != 0ul)
     {
+        long long tgt_ms;
+        long long delta;
+        uint32    now = arkrtos_kernel_get_time();
+
         if(lx_tspec_read(utimeout, (uint8)LX_TS_W64, &sec, &nsec) != 0)
         {
             return -LX_EFAULT;
@@ -34385,23 +34770,32 @@ static int32 lx_futex_waitv(void *p_ctx)
         {
             return -LX_EINVAL;
         }
-        if(sec > 2147483LL)
+        if(sec > (0x7FFFFFFFFFFFLL / 1000LL))
         {
-            dl = 0x7FFFFFFFu;       /* 2^31-1 ms 上限，约 24.8 天 */
+            tgt_ms = 0x7FFFFFFFFFFFLL;      /* 上界 2^47-1 ms ≈ 4460 年 */
         }
         else
         {
-            dl = ((uint32)sec * 1000u) + (uint32)(nsec / 1000000LL);
+            tgt_ms = (sec * 1000LL) + (nsec / 1000000LL);
         }
         if(clockid == (uint32)LX_CLOCK_REALTIME)
         {
-            dl -= s_wall_epoch_ms;  /* T123：墙钟绝对时刻 → 单调坐标（偏移初值 0） */
+            delta = tgt_ms - lx_wall_now_ms();   /* T148：64 位墙钟绝对时刻 */
+        }
+        else
+        {
+            delta = tgt_ms - (long long)now;     /* 单调绝对时刻 */
         }
         /* timeout 是**绝对**时刻；已经过去就当场 -ETIMEDOUT，不白睡一个片。 */
-        if((int32)(dl - arkrtos_kernel_get_time()) <= 0)
+        if(delta <= 0)
         {
             return -LX_ETIMEDOUT;
         }
+        if(delta > 0x7FFFFFFFLL)
+        {
+            delta = 0x7FFFFFFFLL;           /* 2^31-1 ms 上限，约 24.8 天 */
+        }
+        dl = now + (uint32)delta;
         timed = 1u;
     }
 
@@ -34504,8 +34898,8 @@ static int32 lx_futex_waitv(void *p_ctx)
     s_fw[slot].woke     = 0u;
     s_fw[slot].timed    = timed;
     s_fw[slot].deadline = dl;
+    (void)arkrtos_task_block_in_critical(lx_block_ms(timed, dl));       /* T148：登记与睡下同一临界区 */
     ARKRTOS_EXIT_CRITICAL(crit);
-    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
     /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
      * 醒来后从用户态重放同一次调用。 */
     return LX_RET_RETRY;
@@ -60574,8 +60968,10 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_fsync(p_svc_ctx);
         break;
     case LX_SYS_CLOCK_SETTIME:
+        rc = lx_clock_settime(p_svc_ctx, LX_TS_NATIVE);
+        break;
     case LX_SYS_CLOCK_SETTIME64:
-        rc = lx_clock_settime(p_svc_ctx);
+        rc = lx_clock_settime(p_svc_ctx, LX_TS_W64);
         break;
     case LX_SYS_ADJTIMEX:
         rc = lx_adjtimex(p_svc_ctx);
@@ -61788,6 +62184,14 @@ void arkrtos_linux_abi_reset(void)
         s_sleep[i].used        = 0u;
         s_sleep[i].deadline_ms = 0u;
     }
+
+#if defined(ARKRTOS_HOST_RTC_VAR)
+    /* T148 宿主档：fresh() 靠 reset 把墙钟恢复到「未解析」状态，用例之间
+     * 互不影响。真机构建不走这里 —— exec 的 reset 不清墙钟（设过的时间
+     * 要跨 exec 保留，RTC 也只读一次）。 */
+    s_wall_epoch_ms = 0;
+    s_wall_src = 0u;
+#endif
 
     /* 信号：动作表、pending、屏蔽字已在上面逐槽清过，这里只归零计数器。
      * 新程序不该继承上一个程序的信号处理函数（那是一个已经不存在的代码地址）。 */

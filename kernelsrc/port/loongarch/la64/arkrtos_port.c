@@ -631,6 +631,12 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
 #ifndef ARKRTOS_QEMU_APP_UART
 #define ARKRTOS_QEMU_APP_UART       0x022001E0u
 #endif
+/* T148：LS7A RTC 的寄存器地址（QEMU loongarch virt：rtc@100d0100，
+ * compatible "loongson,ls7a-rtc"）。和 UART 一样是 QEMU virt 的固定 MMIO
+ * 设备；换板只改这个默认值（或由板级头覆盖）。 */
+#ifndef ARKRTOS_QEMU_RTC_BASE
+#define ARKRTOS_QEMU_RTC_BASE       0x100D0100u
+#endif
 
 /* App 窗口的**虚拟**地址。历史上 APP_BASE 同时当两件事：窗口 VA 和
  * space 0 的物理帧基址。页级窗口（PAGING_PAGES=1）之后帧一律由帧池给出，
@@ -1126,6 +1132,15 @@ static void la_mmu_fill_static(void)
                 LA_PTE_MMIO(ARKRTOS_QEMU_UART_BASE & ~0xFFFu),
                 LA_PTE_MMIO((ARKRTOS_QEMU_UART_BASE & ~0xFFFu) + 0x1000u));
 #endif
+
+    /* T148：LS7A RTC 的 4 KB MMIO 页（PLV0、RW）。和 UART 同一个理由：
+     * 设备页要在静态映射里铺好，墙钟（RTC）第一次被读时就能直接取寄存器。
+     * 槽位用 MTLB +28：+0..+27 已由内核大页、动态 alias、UART、帧池与
+     * PCIe 用掉（满帧池档到 +27），+28..+63 空闲。 */
+    la_tlb_write(ARKRTOS_QEMU_RTC_BASE & ~0xFFFu, 12u,
+                 LA_MTLB_INDEX + 28u,
+                 LA_PTE_MMIO(ARKRTOS_QEMU_RTC_BASE & ~0xFFFu),
+                 LA_PTE_MMIO((ARKRTOS_QEMU_RTC_BASE & ~0xFFFu) + 0x1000u));
 
     /* App 页（PLV3、RWX）：App 的代码、数据、栈全在这 2 MB 里。
      * **必须用 tlbwr 写固定索引**：这是唯一一条会在运行期被换掉的条目
@@ -6878,6 +6893,102 @@ uint32 arkrtos_port_get_time_ms(void)
                     (unsigned long long)(ARKRTOS_PORT_RDTIME_HZ / 1000u));
 }
 #endif /* ARKRTOS_USE_RDTIME_MS */
+
+/* ============================================================
+ * LS7A RTC（T148）：板载实时时钟 → Unix 纪元毫秒
+ * ------------------------------------------------------------
+ * QEMU loongarch virt 的 rtc@100d0100（compatible "loongson,ls7a-rtc"）。
+ * 寄存器（QEMU hw/rtc/ls7a_rtc.c：4 字节 MMIO、小端；页由
+ * la_mmu_fill_static 的 MTLB +28 映射）：
+ *   0x40 SYS_RTCCTRL  —— bit13 RTCEN、bit11 TOYEN、bit8 EO
+ *   0x2C SYS_TOYREAD0 —— [31:26] 月(1..12) [25:21] 日 [20:16] 时
+ *                         [15:10] 分 [9:4] 秒 [3:0] 毫秒（QEMU 不填）
+ *   0x30 SYS_TOYREAD1 —— 自 1900 起的年数（2027 → 127）
+ * 只读 TOY（墙钟），不碰匹配/闹钟寄存器。TOY 是 UTC（QEMU 默认 base=utc；
+ * 这里没有时区库，不做本地时换算 —— 边界记在文档里）。
+ * 返回 0 = 读到合法时刻并换算成 Unix 毫秒；-1 = 读数不合法（没开 TOY、
+ * 月份/日期越界、年份不合理）—— 调用方据此保持「无 RTC」口径，绝不把
+ * 垃圾值当成墙钟。
+ * ============================================================ */
+#define LA_RTC_OFF_CTRL         (0x40u)
+#define LA_RTC_OFF_TOYREAD0     (0x2Cu)
+#define LA_RTC_OFF_TOYREAD1     (0x30u)
+/* RTCEN(bit13) | TOYEN(bit11) | EO(bit8)：QEMU 里 toy_enabled = TOYEN && EO，
+ * 只置 TOYEN 不置 EO 读数恒为 0。 */
+#define LA_RTC_CTRL_EN          ((1u << 13) | (1u << 11) | (1u << 8))
+
+static uint32 la_rtc_rd32(unsigned long off)
+{
+    return *(volatile uint32 *)(unsigned long)(ARKRTOS_QEMU_RTC_BASE + off);
+}
+
+static void la_rtc_wr32(unsigned long off, uint32 v)
+{
+    *(volatile uint32 *)(unsigned long)(ARKRTOS_QEMU_RTC_BASE + off) = v;
+}
+
+/* 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil
+ * 纯算术版本；内核里没有 libc 的 timegm）。 */
+static long long la_days_from_civil(long long y, long long m, long long d)
+{
+    long long era;
+    long long yoe;
+    long long doy;
+    long long doe;
+
+    y -= (m <= 2) ? 1 : 0;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + ((m > 2) ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+int32 arkrtos_port_rtc_epoch_ms(unsigned long long *p_utc_ms)
+{
+    uint32 ctl;
+    uint32 r0;
+    uint32 r1;
+    uint32 mon;
+    uint32 day;
+    uint32 hour;
+    uint32 min;
+    uint32 sec;
+    long long year;
+    long long days;
+    unsigned long long ms;
+
+    if(p_utc_ms == 0)
+    {
+        return -1;
+    }
+    ctl = la_rtc_rd32(LA_RTC_OFF_CTRL);
+    la_rtc_wr32(LA_RTC_OFF_CTRL, ctl | LA_RTC_CTRL_EN);
+    r0 = la_rtc_rd32(LA_RTC_OFF_TOYREAD0);
+    r1 = la_rtc_rd32(LA_RTC_OFF_TOYREAD1);
+
+    mon  = (r0 >> 26) & 0x3Fu;
+    day  = (r0 >> 21) & 0x1Fu;
+    hour = (r0 >> 16) & 0x1Fu;
+    min  = (r0 >> 10) & 0x3Fu;
+    sec  = (r0 >> 4)  & 0x3Fu;
+
+    if((mon == 0u) || (mon > 12u) || (day == 0u) || (day > 31u) ||
+       (hour > 23u) || (min > 59u) || (sec > 59u) || (r1 > 1000u))
+    {
+        return -1;
+    }
+    year = 1900LL + (long long)r1;
+    days = la_days_from_civil(year, (long long)mon, (long long)day);
+    if(days < 0)
+    {
+        return -1;
+    }
+    ms = (unsigned long long)days * 86400000ull
+       + (unsigned long long)(hour * 3600u + min * 60u + sec) * 1000ull;
+    *p_utc_ms = ms;
+    return 0;
+}
 
 /* ============================================================
  * 周期级时间基准（rdtime）

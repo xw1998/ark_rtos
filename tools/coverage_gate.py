@@ -1090,6 +1090,7 @@ CASES = [
      [BOARD_QEMU_LA64_DEFS[0], "-include", "arkrtos_board_config.h",
       SIGN_KEY_DEF, "-DARKRTOS_LINUX_ABI_SYSSTAT=1",
       "-DARKRTOS_HOST_WEAK_PORT=0", "-DARKRTOS_USE_LINUX_SIGIO=1",
+      "-DARKRTOS_HOST_RTC_VAR=1",
       "-fno-asynchronous-unwind-tables", "-ffunction-sections"],
      "LINUX-ABI HOST OK",
      {"incs": ["-Iboard/qemu_loongarch64",

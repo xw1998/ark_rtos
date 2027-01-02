@@ -261,6 +261,10 @@ void linux_main(unsigned long sp)
     check("REALTIME sec>=monotonic",
           (ts[0] > mono_sec || (ts[0] == mono_sec && ts[1] >= mono_nsec)) ? 1 : 0, 1);
     check("REALTIME nsec in range", (ts[1] >= 0 && ts[1] < 1000000000L) ? 1 : 0, 1);
+    /* T148：墙钟现在从 ls7a-rtc 的 TOY 起步（≥ 2023-11-14 的 Unix 秒），
+     * 不再是从 1970 年起按开机时长走时的「偏移 0」口径 —— 这一条在
+     * 「没有 RTC / RTC 没读出」时必红（读数会退回开机毫秒）。 */
+    check("REALTIME sec>=1700000000 (RTC)", (ts[0] >= 1700000000L) ? 1 : 0, 1);
     out("[linux] realtime sec=");
     out_num(ts[0]);
     out(" nsec=");

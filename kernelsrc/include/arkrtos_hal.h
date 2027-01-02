@@ -458,6 +458,18 @@ uint32 arkrtos_port_get_timer_counter(void);
 uint32 arkrtos_port_get_time_ms(void);
 #endif
 
+/**
+* @brief 读取板载实时时钟（RTC）的 UTC 纪元时刻（T148）
+* @param p_utc_ms 出参：Unix 纪元毫秒（自 1970-01-01T00:00:00Z 起的 64 位毫秒）
+* @return 0 = 读到合法时刻并写入 *p_utc_ms；-1 = 本 port 没有 RTC 或读数不可用
+* @details 由 arkrtos_linux_abi.c 的墙钟首次读数路径惰性调用一次：成功则墙钟
+*          = 开机时长 + (RTC - 当时开机时长)，之后按单调时钟走时；失败（含
+*          没有提供这条符号的 port，由 ABI 层的弱定义顶住）保持 T123 的
+*          「纪元偏移 0」口径。LA64（QEMU virt）读 ls7a-rtc 的 TOY 寄存器，
+*          按 UTC 解释（没有时区库，不做本地时换算）。
+*/
+int32  arkrtos_port_rtc_epoch_ms(unsigned long long *p_utc_ms);
+
 /* Free-running CPU cycle counter (DWT CYCCNT), for latency measurement.
  * arkrtos_port_cyccnt_init() returns 0 when the core can serve it, -1 when
  * it cannot (then arkrtos_port_get_cyccnt() returns 0 forever and callers

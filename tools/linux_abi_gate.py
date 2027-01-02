@@ -163,8 +163,9 @@ EXPECT_SYS = {
 
 # 程序自己打印的检查条数（linux_hello.c 里每一个 check() 一行）。
 # T123：clock_gettime(REALTIME) 从「明确回 -ENOSYS」改成同口径有读数，
-# 并追加「墙钟不早于单调钟」「nsec 在 [0,1e9)」两条 → 15 + 2 = 17 条。
-EXPECT_CHECKS = 17
+# 并追加「墙钟不早于单调钟」「nsec 在 [0,1e9)」两条 → 15 + 2 = 17 条；
+# T148 再追加「墙钟秒 >= 1700000000（真的读了 RTC，不是偏移 0 的开机时长）」→ 18 条。
+EXPECT_CHECKS = 18
 # 管道夹具（linux_pipe.c）的 check 条数：O_NONBLOCK 档 16 条（pipe2 rc /
 # 两个 fd / 写 5 字节 / 读 5 字节 / 内容逐字节 / 空读 -EAGAIN / 关写端 /
 # 读回 EOF / O_CLOEXEC 被接受的两条 / 第二条 pipe2 / 满时短写 / 读回 256 /

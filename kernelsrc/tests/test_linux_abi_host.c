@@ -586,6 +586,7 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
  * time64 的含义只有「timespec 是两个 int64」，与目标字长无关，所以这些号
  * 在 LA64 档也要验——它们不是 ARM 专属。 */
 #define T_NR_CLOCK_GETTIME64   (403u)
+#define T_NR_CLOCK_SETTIME64   (404u)
 #define T_NR_CLOCK_NANOSLEEP64 (407u)
 #define T_NR_UTIMENSAT64       (412u)
 #define T_NR_PSELECT6_TIME64   (413u)
@@ -2097,6 +2098,13 @@ int32 arkrtos_current_task_id = 7;
 
 static uint32 g_ms = 1234567u;
 static uint32 g_ms_step = 0u;   /* T89：每次取时自增（默认 0，旧断言不变） */
+#if defined(ARKRTOS_HOST_RTC_VAR)
+/* T148：RTC 模拟（linux_abi.c 的 lx_rtc_read_ms 读这两个全局）。默认
+ * g_rtc_rc = -1 = 这块板没有 RTC，与其它用例的「纪元偏移 0」口径一致；
+ * 只有带 -DARKRTOS_HOST_RTC_VAR 的宿主档编这一组。 */
+int32 g_rtc_rc = -1;
+unsigned long long g_rtc_epoch_ms = 0ull;
+#endif
 static int32  g_exit_code = -1;
 static int    g_exit_calls;
 static char   g_putc[512];
@@ -4170,7 +4178,8 @@ static void t_pipe_block(t_ctx *c)
     (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 5UL, 0UL);
     ck_pending(c, "阻塞读登记重放（不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "阻塞读睡一次");
-    ck_u((unsigned long)g_block_ms, 100u, "等待粒度是一个时间片（100 ms）");
+    ck_u((unsigned long)g_block_ms, 0u,
+         "T148：无超时的管道阻塞是无限等（0），靠对侧写/信号唤醒");
     ck_u((unsigned long)g_wake_calls, 0u, "管道没人动时不会被唤醒");
 
     arkrtos_current_task_id = 5;
@@ -5538,11 +5547,12 @@ static void t_compat_t2(t_ctx *c)
     (void)call(c, T_NR_FDATASYNC, (unsigned long)fd, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "fdatasync 真文件回 0");
 
-    /* ---- clock_settime：有墙钟但设置要特权，本内核没有特权模型 ---- */
+    /* ---- clock_settime：T148 起 CLOCK_REALTIME 可设（单身份按 Linux 特权
+     *      语义）；其它 clockid 按 Linux 实测回 -EINVAL（不是 -EPERM） ---- */
     u_put64(T_DATA_OFF + 0u, 5ull);
     u_put64(T_DATA_OFF + 8u, 0ull);
     (void)call(c, T_NR_CLOCK_SETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "clock_settime -EPERM（Linux 上无特权同义）");
+    ck_ret(c, -T_EINVAL, "clock_settime(MONOTONIC) -EINVAL（Linux 同义）");
 
     /* ---- times：返回 tick（100 Hz），tms.utime 是同一份墙钟 ---- */
     (void)call(c, T_NR_TIMES, 0UL, 0UL, 0UL, 0UL);
@@ -7551,7 +7561,8 @@ static void t_futex(t_ctx *c)
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
     ck_pending(c, "futex WAIT 登记后挂起（不写 a0）");
     ck(g_block_calls == 1, "futex WAIT 真的阻塞了一次");
-    ck_u((unsigned long)g_block_ms, 100UL, "futex 用的是 wait4 同一个时间片");
+    ck_u((unsigned long)g_block_ms, 0UL,
+         "T148：futex WAIT 无超时是无限等（0），由 WAKE/信号唤醒");
 
     /* 重放同一次：值没变 ⇒ 继续睡，不销账 */
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
@@ -13069,14 +13080,28 @@ static void t_seek_ioctl_rand(t_ctx *c)
     g_ms = 1234567u;
     (void)call(c, T_NR_GETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "gettimeofday 成功（T123：与 clock_gettime(REALTIME) 同一口径）");
+#if (T_ABI_ILP32 == 1)
     ck_u(u_get32(T_DATA_OFF), 1234u, "gettimeofday tv_sec = 毫秒 / 1000");
     ck_u(u_get32(T_DATA_OFF + 4u), 567000u, "gettimeofday tv_usec = 余数 × 1000");
+#else
+    /* T148：LP64 的 struct timeval 是两个 8 字节 long（16 字节），落点按
+     * 8 字节格断言 —— 旧实现在 mingw32 宿主上按 sizeof(long) 只写 8 字节。 */
+    ck(u_get64(T_DATA_OFF) == 1234ull, "gettimeofday LP64 tv_sec 落在 8 字节格");
+    ck(u_get64(T_DATA_OFF + 8u) == 567000ull, "gettimeofday LP64 tv_usec 落在 8 字节格");
+#endif
     (void)call(c, T_NR_GETTIMEOFDAY, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "gettimeofday(NULL) 回 0：不读缓冲、不写时间");
     (void)call(c, T_NR_GETTIMEOFDAY, U_BASE + U_SIZE, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "gettimeofday 窗口外指针 -EFAULT");
+    /* T148：settimeofday 现在真的设墙钟（单身份按 Linux 特权语义），完整
+     * 往返与错误面在 t_t148；这里验「NULL 是 no-op 成功」与「tv_usec 越界
+     * 回 -EINVAL」（Linux 特权口径实测）。 */
+    (void)call(c, T_NR_SETTIMEOFDAY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "settimeofday(NULL) 回 0：不读缓冲、不改时间（Linux 特权同义）");
+    t_lnat_put(T_DATA_OFF, 1234LL);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, 1000000LL);
     (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "settimeofday -EPERM（与 clock_settime 一致）");
+    ck_ret(c, -T_EINVAL, "settimeofday tv_usec = 1e6 回 -EINVAL（Linux 同义）");
 
     /* --------------------------------------------- mlock 族（常驻内存语义） */
     fresh(c);
@@ -14645,20 +14670,21 @@ static void t_nanosleep(t_ctx *c)
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "时间推进后重放称睡够，回 0");
 
-    /* ---- 4) 跨多个时间片：250 ms 分三段睡完，截止点不因重放而顺延 ---- */
+    /* ---- 4) 一次睡满 250 ms；被提前叫醒后按截止点续睡，不以重放顺延 ---- */
     fresh(c);
     g_ms = 2000000u;
     t_lnat_put(T_DATA_OFF, (long long)(int32)(0u));
     t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, (long long)(int32)(250000000u));
     g_block_ms = 0u;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
-    ck_pending(c, "250 ms 的睡眠先睡一个时间片");
-    ck_u((unsigned long)g_block_ms, 100u, "第一段按时间片上限 100 ms 睡");
+    ck_pending(c, "250 ms 的睡眠登记后直接睡下");
+    ck_u((unsigned long)g_block_ms, 250u,
+         "T148：没有更近的定时器就一次睡满 250 ms（不再按 100 ms 切片）");
     g_ms += 100u;
     g_block_ms = 0u;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
-    ck_pending(c, "第二段仍是重放（累计 100/250 ms）");
-    ck_u((unsigned long)g_block_ms, 100u, "第二段还是 100 ms");
+    ck_pending(c, "重放仍是同一次睡眠（累计 100/250 ms）");
+    ck_u((unsigned long)g_block_ms, 150u, "T148：按截止点续睡剩余 150 ms");
     g_ms += 100u;
     g_block_ms = 0u;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
@@ -14826,7 +14852,8 @@ static void t_nanosleep(t_ctx *c)
     g_block_ms = 0u;
     (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_pending(c, "2147483 s 的睡眠登记重放（不是变成 0 ns 立刻成功）");
-    ck_u((unsigned long)g_block_ms, 100u, "上限时长按时间片睡");
+    ck_u((unsigned long)g_block_ms, 0x3FFFFFu,
+         "T148：超长睡眠按 LX_BLOCK_MS_MAX（0x3FFFFF ms）一段睡");
     g_restart_rc = -1;
     (void)call(c, T_NR_CLOCK_NANOSLEEP, 2UL, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
@@ -28051,7 +28078,8 @@ static void t_t15f(t_ctx *c)
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
     ck_pending(c, "T15f: waitv 登记两个键后挂起（不写 a0）");
     ck(g_block_calls == 1, "T15f: waitv 真的阻塞了一次");
-    ck_u((unsigned long)g_block_ms, 100UL, "T15f: 用的是同一个时间片");
+    ck_u((unsigned long)g_block_ms, 0UL,
+         "T15f: T148 起 waitv 无超时是无限等（0）");
 
     /* 重放：值都没变 ⇒ 继续睡 */
     (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
@@ -74106,8 +74134,8 @@ static void t_t90(t_ctx *c)
             g_wake_last = 0;
             (void)call(c, T_NR_KILL, 2UL, 10UL, 0UL, 0UL);
             ck_ret(c, 0, "T90 job: 停住时发非 CONT/KILL 信号返回 0");
-            ck_u((unsigned long)g_wake_calls, 1u,
-                 "T90 job: 停住且有 wait4 登记时唤醒一次");
+            ck_u((unsigned long)g_wake_calls, 2u,
+                 "T90 job: 停住且有 wait4 登记时唤醒（T148：kill 的 wait4 唤醒 + sig_post 统一唤醒各一次）");
             ck_u((unsigned long)g_wake_last, 2u, "T90 job: 唤醒目标是任务 2");
             g_elf_fork_child = 2;
         }
@@ -76445,7 +76473,7 @@ static void t_t93(t_ctx *c)
                    16UL, 0UL);
         t93_pend(c, "T93 A2 S1: 3<lowat5 第一次读挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T93 A2 S1: 挂起睡一次");
-        ck_u((unsigned long)g_block_ms, 100u, "T93 A2 S1: 睡眠片 100ms");
+        ck_u((unsigned long)g_block_ms, 150u, "T93 A2 S1: 睡满 RCVTIMEO 150ms（T148 不再切 100ms 片）");
         g_ms += 100u;
         (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
                    16UL, 0UL);
@@ -76699,7 +76727,7 @@ static void t_t93(t_ctx *c)
                    16UL, 0UL);
         t93_pend(c, "T93 A2 S9: DGRAM 空读挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T93 A2 S9: 挂起睡一次");
-        ck_u((unsigned long)g_block_ms, 100u, "T93 A2 S9: 睡眠片 100ms");
+        ck_u((unsigned long)g_block_ms, 150u, "T93 A2 S9: 睡满 RCVTIMEO 150ms（T148）");
         g_ms += 160u;
         (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
                    16UL, 0UL);
@@ -76752,7 +76780,7 @@ static void t_t93(t_ctx *c)
                    1UL, 0UL);
         t93_pend(c, "T93 A3 W1: 满缓冲写挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T93 A3 W1: 挂起睡一次");
-        ck_u((unsigned long)g_block_ms, 100u, "T93 A3 W1: 睡眠片 100ms");
+        ck_u((unsigned long)g_block_ms, 150u, "T93 A3 W1: 睡满 SNDTIMEO 150ms（T148）");
         g_ms += 160u;
         (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
                    1UL, 0UL);
@@ -76798,7 +76826,7 @@ static void t_t93(t_ctx *c)
                    200UL, 0UL);
         t93_pend(c, "T93 A3 W2: 写 200 只容 100 后挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T93 A3 W2: 挂起睡一次");
-        ck_u((unsigned long)g_block_ms, 100u, "T93 A3 W2: 睡眠片 100ms");
+        ck_u((unsigned long)g_block_ms, 150u, "T93 A3 W2: 睡满 SNDTIMEO 150ms（T148）");
         g_ms += 160u;
         (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
                    200UL, 0UL);
@@ -76841,7 +76869,7 @@ static void t_t93(t_ctx *c)
                    1UL, 0UL);
         t93_pend(c, "T93 A3 W3: DGRAM 满队列写挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T93 A3 W3: 挂起睡一次");
-        ck_u((unsigned long)g_block_ms, 100u, "T93 A3 W3: 睡眠片 100ms");
+        ck_u((unsigned long)g_block_ms, 150u, "T93 A3 W3: 睡满 SNDTIMEO 150ms（T148）");
         g_ms += 160u;
         (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
                    1UL, 0UL);
@@ -78676,7 +78704,7 @@ static void t_t95(t_ctx *c)
                    16UL, 0UL);
         t93_pend(c, "T95 A3: STREAM 3<lowat5 第一次读挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T95 A3: 挂起睡一次");
-        ck_u((unsigned long)g_block_ms, 100u, "T95 A3: 睡眠片 100ms");
+        ck_u((unsigned long)g_block_ms, 150u, "T95 A3: 睡满 RCVTIMEO 150ms（T148）");
         g_ms += 160u;
         memset(&g_user[T93_DBUF_OFF], 0, 16u);
         (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
@@ -80135,7 +80163,7 @@ static void t96_blk_peek(t_ctx *c)
                 u_ptr(T96_RDATA_OFF), 5UL, (unsigned long)T96_MSG_PEEK, 0UL);
     t93_pend(c, "T96 BLK: STREAM peek 空队列挂起");
     ck_u((unsigned long)g_block_calls, 1u, "T96 BLK: STREAM peek 睡一次");
-    ck_u((unsigned long)g_block_ms, 100u, "T96 BLK: STREAM peek 睡眠片 100ms");
+    ck_u((unsigned long)g_block_ms, 150u, "T96 BLK: STREAM peek 睡满 RCVTIMEO 150ms（T148）");
     g_ms += 160u;
     (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
                 u_ptr(T96_RDATA_OFF), 5UL, (unsigned long)T96_MSG_PEEK, 0UL);
@@ -80171,7 +80199,7 @@ static void t96_blk_peek(t_ctx *c)
                 u_ptr(T96_RDATA_OFF), 63UL, (unsigned long)T96_MSG_PEEK, 0UL);
     t93_pend(c, "T96 BLK: SEQPACKET 越界 peek 挂起");
     ck_u((unsigned long)g_block_calls, 1u, "T96 BLK: SEQPACKET 越界 peek 睡一次");
-    ck_u((unsigned long)g_block_ms, 100u, "T96 BLK: SEQPACKET 越界 peek 睡眠片 100ms");
+    ck_u((unsigned long)g_block_ms, 150u, "T96 BLK: SEQPACKET 越界 peek 睡满 RCVTIMEO 150ms（T148）");
     g_ms += 160u;
     (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
                 u_ptr(T96_RDATA_OFF), 63UL, (unsigned long)T96_MSG_PEEK, 0UL);
@@ -89241,7 +89269,8 @@ static void t_t142(t_ctx *c)
              (unsigned long)T_O_RDONLY, 0UL);
         ck(c->ret_written == 0, "T142 阻塞读端 open 挂起");
         ck(g_block_calls == 1, "T142 阻塞读端 open block 一次");
-        ck_u((unsigned long)g_block_ms, 100UL, "T142 阻塞读端 open block 时间片 100ms");
+        ck_u((unsigned long)g_block_ms, 0UL,
+             "T142 阻塞读端 open 是无限等（0），靠对侧 open/信号唤醒");
         ck(g_wake_calls == 0, "T142 阻塞读端 open 未被唤醒");
 
         arkrtos_current_task_id = 5;
@@ -89299,7 +89328,8 @@ static void t_t142(t_ctx *c)
              (unsigned long)T_O_WRONLY, 0UL);
         ck(c->ret_written == 0, "T142 阻塞写端 open 挂起");
         ck(g_block_calls == 1, "T142 阻塞写端 open block 一次");
-        ck_u((unsigned long)g_block_ms, 100UL, "T142 阻塞写端 open block 时间片 100ms");
+        ck_u((unsigned long)g_block_ms, 0UL,
+             "T142 阻塞写端 open 是无限等（0），靠对侧 open/信号唤醒");
         ck(g_wake_calls == 0, "T142 阻塞写端 open 未被唤醒");
 
         arkrtos_current_task_id = 5;
@@ -91976,6 +92006,530 @@ static void t_t147(t_ctx *c)
     g_restart_rc = -1;
 }
 
+/* 分组 T148：墙钟可设 + 64 位墙钟 + RTC 惰性初始化 + 阻塞等待不再按 100 ms
+ * 切片（sleep / 管道 / futex 全族睡到截止点或无限等）。
+ *
+ * 判据落在「程序看到什么」：clock_settime64 / settimeofday 设值后的回读、
+ * gettimeofday 的 ILP32/LP64 落点、超出 2^31 秒的 64 位墙钟、错误面次序
+ * （先钟号、再指针、再数值）、RTC 只在第一次读墙钟时问一次、设时后不再问；
+ * 阻塞一侧：无超时的管道/futex 传 0（内核约定 <=0 = 无限等）、带截止时刻的
+ * sleep/futex/socket 超时一次睡满「还差多少」、超长睡眠按 LX_BLOCK_MS_MAX
+ * 分段。收尾必须把纪元偏移恢复 0（非 RTC 宿主档 reset 不清墙钟）。 */
+static void t_t148(t_ctx *c)
+{
+    int32  i;
+
+    for(i = 1; i <= (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i - 1].status     = ARKRTOS_TASK_INVALID;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i - 1].generation = 0u;
+#endif
+    }
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+
+    /* ---------- A：clock_settime64 设墙钟 → 各读数回读（全档） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_ms = 5000u;
+    u_put64(T_DATA_OFF, 1700000000ull);
+    u_put64(T_DATA_OFF + 8u, 123000000ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: clock_settime64(REALTIME) 1700000000.123 -> 0");
+
+    u_put64(T_DATA_OFF, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put32(T_DATA_OFF + 16u, 0x5A5A5A5Au);
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: clock_gettime64(REALTIME) 回 0");
+    ck(u_get64(T_DATA_OFF) == 1700000000ull,
+       "T148 A: clock_gettime64 sec 回读 1700000000");
+    ck(u_get64(T_DATA_OFF + 8u) == 123000000ull,
+       "T148 A: clock_gettime64 nsec 回读 123000000（毫秒截断保真）");
+    ck_u(u_get32(T_DATA_OFF + 16u), 0x5A5A5A5Au,
+         "T148 A: time64 只写 16 字节，不越界");
+
+    /* gettimeofday：ILP32 两个 4 字节 int，LP64 两个 8 字节 long */
+    u_put64(T_DATA_OFF, 0xFFFFFFFFFFFFFFFFull);
+    u_put64(T_DATA_OFF + 8u, 0xFFFFFFFFFFFFFFFFull);
+    (void)call(c, T_NR_GETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: 设时后 gettimeofday 成功");
+#if (T_ABI_ILP32 == 1)
+    ck_u(u_get32(T_DATA_OFF), 1700000000u, "T148 A: gettimeofday ILP32 tv_sec");
+    ck_u(u_get32(T_DATA_OFF + 4u), 123000u, "T148 A: gettimeofday ILP32 tv_usec");
+#else
+    ck(u_get64(T_DATA_OFF) == 1700000000ull,
+       "T148 A: gettimeofday LP64 tv_sec 落在 8 字节格");
+    ck(u_get64(T_DATA_OFF + 8u) == 123000ull,
+       "T148 A: gettimeofday LP64 tv_usec 落在 8 字节格");
+#endif
+
+    /* 墙钟跟着开机时长走：g_ms 前进 1 s，读数 +1 s（偏移不变） */
+    g_ms += 1000u;
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: 推进 g_ms 后 clock_gettime64 仍成功");
+    ck(u_get64(T_DATA_OFF) == 1700000001ull,
+       "T148 A: 墙钟跟随开机时长 +1 s");
+    ck(u_get64(T_DATA_OFF + 8u) == 123000000ull,
+       "T148 A: 墙钟亚秒部分不随开机时长漂移");
+
+    /* 原生 clock_gettime(113)：自然宽度（ILP32 两个 int32、LP64 两个 8 字节） */
+    u_put64(T_DATA_OFF, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_GETTIME, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: clock_gettime(113) REALTIME 回 0");
+#if (T_ABI_ILP32 == 1)
+    ck_u(u_get32(T_DATA_OFF), 1700000001u, "T148 A: time32 sec 回读");
+    ck_u(u_get32(T_DATA_OFF + 4u), 123000000u, "T148 A: time32 nsec 回读");
+#else
+    ck(u_get64(T_DATA_OFF) == 1700000001ull, "T148 A: LP64 sec 回读");
+    ck(u_get64(T_DATA_OFF + 8u) == 123000000ull, "T148 A: LP64 nsec 回读");
+#endif
+
+    /* 原生 clock_settime(112)：按目标 ABI 的自然宽度铺 timespec */
+    t_ts_put(T_DATA_OFF, 1700000005LL, 600000000LL);
+    (void)call(c, T_NR_CLOCK_SETTIME, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: clock_settime(112) 1700000005.6 -> 0");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: 112 设时后 clock_gettime64 回 0");
+    ck(u_get64(T_DATA_OFF) == 1700000005ull, "T148 A: 112 设的 sec 回读");
+    ck(u_get64(T_DATA_OFF + 8u) == 600000000ull, "T148 A: 112 设的 nsec 回读");
+
+    /* settimeofday：按目标 ABI 的 timeval 铺（ILP32 两个 int32、LP64 两个 8 字节） */
+    t_lnat_put(T_DATA_OFF, 1700000100LL);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, 250000LL);
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: settimeofday 1700000100.25 -> 0");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A: settimeofday 后 clock_gettime64 回 0");
+    ck(u_get64(T_DATA_OFF) == 1700000100ull, "T148 A: settimeofday sec 回读");
+    ck(u_get64(T_DATA_OFF + 8u) == 250000000ull, "T148 A: settimeofday 的 usec→nsec 换算");
+
+    /* ---------- A2：超出 2^31 秒的 64 位墙钟（2038 之后） ---------- */
+    u_put64(T_DATA_OFF, 3000000000ull);
+    u_put64(T_DATA_OFF + 8u, 500000000ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A2: clock_settime64 设 3000000000.5（超 2^31 秒）-> 0");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A2: clock_gettime64 读回 64 位墙钟");
+    ck(u_get64(T_DATA_OFF) == 3000000000ull,
+       "T148 A2: 64 位 sec 不回绕（3000000000 > 2^31-1）");
+    ck(u_get64(T_DATA_OFF + 8u) == 500000000ull, "T148 A2: nsec 500000000");
+    (void)call(c, T_NR_GETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 A2: 64 位墙钟下 gettimeofday 成功");
+#if (T_ABI_ILP32 == 1)
+    ck_u(u_get32(T_DATA_OFF), (uint32)3000000000u,
+         "T148 A2: time32 timeval 的 tv_sec 如实截低 32 位（2038 边界）");
+    ck_u(u_get32(T_DATA_OFF + 4u), 500000u, "T148 A2: ILP32 tv_usec 500000");
+#else
+    ck(u_get64(T_DATA_OFF) == 3000000000ull, "T148 A2: LP64 timeval tv_sec 64 位");
+    ck(u_get64(T_DATA_OFF + 8u) == 500000ull, "T148 A2: LP64 tv_usec 500000");
+#endif
+    /* settimeofday 的 timeval 是 time32 接口：ILP32 下 3000000000 读成负数 → -EINVAL；
+     * LP64 下是 64 位 long，可设并回读。 */
+    t_lnat_put(T_DATA_OFF, 3000000000LL);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, 500000LL);
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+#if (T_ABI_ILP32 == 1)
+    ck_ret(c, -T_EINVAL,
+           "T148 A2: ILP32 settimeofday 的 tv_sec 装不下 2^31 之后（负）-> -EINVAL");
+#else
+    ck_ret(c, 0, "T148 A2: LP64 settimeofday 可设 3000000000.5");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 A2: LP64 settimeofday 后读回成功");
+    ck(u_get64(T_DATA_OFF) == 3000000000ull, "T148 A2: LP64 settimeofday sec 回读");
+    ck(u_get64(T_DATA_OFF + 8u) == 500000000ull, "T148 A2: LP64 settimeofday nsec 回读");
+#endif
+
+    /* ---------- B：设时错误面（次序：clockid → 指针 → 数值） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_ms = 5000u;
+    t_ts_put(T_DATA_OFF, 1700000000LL, 0LL);
+    (void)call(c, T_NR_CLOCK_SETTIME, (unsigned long)T_CLOCK_MONOTONIC,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: clock_settime(MONOTONIC=1) -> -EINVAL");
+    (void)call(c, T_NR_CLOCK_SETTIME64, 6UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: clock_settime64(6=MONOTONIC_COARSE) -> -EINVAL");
+    (void)call(c, T_NR_CLOCK_SETTIME, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: clock_settime(1, NULL) 先判钟号 -> -EINVAL");
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T148 B: clock_settime64(REALTIME, NULL) -> -EFAULT");
+    (void)call(c, T_NR_CLOCK_SETTIME, (unsigned long)T_CLOCK_REALTIME,
+               0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T148 B: clock_settime(112, REALTIME, NULL) -> -EFAULT");
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T148 B: clock_settime64 窗口外指针 -> -EFAULT");
+
+    /* W64 数值面 */
+    u_put64(T_DATA_OFF, 1700000000ull);
+    u_put64(T_DATA_OFF + 8u, 1000000000ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: nsec == 1e9 -> -EINVAL");
+    u_put64(T_DATA_OFF, 1700000000ull);
+    u_put64(T_DATA_OFF + 8u, 0xFFFFFFFFFFFFFFFFull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: nsec 为负 -> -EINVAL");
+    u_put64(T_DATA_OFF, 0xFFFFFFFFFFFFFFFFull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: sec 为负 -> -EINVAL");
+    u_put64(T_DATA_OFF, 9223372037ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: sec 超 KTIME_SEC_MAX（9223372036）-> -EINVAL");
+    u_put64(T_DATA_OFF, 9223372036ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 B: sec == KTIME_SEC_MAX 边界接受 -> 0");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 B: 上界设时后读回成功");
+    ck(u_get64(T_DATA_OFF) == 9223372036ull, "T148 B: 上界 sec 回读保真");
+
+    /* settimeofday 数值面（自然宽度 timeval）与 NULL 语义 */
+    t_lnat_put(T_DATA_OFF, 1700000000LL);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, 1000000LL);
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: settimeofday tv_usec == 1e6 -> -EINVAL");
+    t_lnat_put(T_DATA_OFF, 1700000000LL);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, -1LL);
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: settimeofday tv_usec 为负 -> -EINVAL");
+    t_lnat_put(T_DATA_OFF, -1LL);
+    t_lnat_put(T_DATA_OFF + (uint32)T_LXLONG, 0LL);
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T148 B: settimeofday tv_sec 为负 -> -EINVAL");
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr((uint32)U_SIZE + 0x1000u),
+               0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T148 B: settimeofday 窗口外指针 -> -EFAULT");
+    (void)call(c, T_NR_SETTIMEOFDAY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 B: settimeofday(NULL) 是 no-op 成功");
+
+    /* ---------- C：阻塞等待睡到截止点（T148，不再按 100 ms 切片） ---------- */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    /* C1：clock_nanosleep64(REALTIME, ABSTIME) 按 64 位墙钟算「还差多少」 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 5000u;
+    g_restart_rc = 0;
+    u_put64(T_DATA_OFF, 3000000000ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 C1: 墙钟先设到 3000000000.000");
+    u_put64(T_DATA_OFF, 3000000003ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_REALTIME,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_pending(c, "T148 C1: 64 位墙钟绝对时刻登记挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T148 C1: 睡一次");
+    ck_u((unsigned long)g_block_ms, 3000u,
+         "T148 C1: 还差 3000 ms 就一次睡满 3000 ms（不按 100 ms 切片）");
+    g_ms += 3000u;
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_REALTIME,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "T148 C1: 到点重放回 0（靠槽里的截止点，不重算）");
+    g_block_calls = 0;
+    u_put64(T_DATA_OFF, 3000000001ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_REALTIME,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "T148 C1: 已经过去的墙钟绝对时刻立刻成功");
+    ck_u((unsigned long)g_block_calls, 0u, "T148 C1: 过去时刻不睡");
+
+    /* C2：相对睡眠一次睡满（不切片）；超长按 LX_BLOCK_MS_MAX 分段 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 8000u;
+    g_restart_rc = 0;
+    t_ts_put(T_DATA_OFF, 0LL, 20000000LL);   /* 20 ms */
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "T148 C2: 20 ms 的相对睡眠登记挂起");
+    ck_u((unsigned long)g_block_ms, 20u, "T148 C2: 20 ms 就睡 20 ms");
+    g_ms += 20u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 C2: 到点重放回 0");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 9000u;
+    g_restart_rc = 0;
+    t_ts_put(T_DATA_OFF, 0LL, 250000000LL);  /* 250 ms */
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "T148 C2: 250 ms 睡眠登记挂起");
+    ck_u((unsigned long)g_block_ms, 250u, "T148 C2: 250 ms 一次睡满");
+    g_ms += 0x20000000u;                     /* 远超截止时刻（32 位坐标回绕安全） */
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 C2: 时间越过截止点（32 位差值有符号）后回 0");
+    g_restart_rc = -1;
+#endif /* NO_PORT_RESTART || PORT_RESTART_VAR */
+
+    /* ---------- D：RTC 惰性初始化（只有带 RTC 模拟的宿主档） ---------- */
+#if defined(ARKRTOS_HOST_RTC_VAR)
+    g_rtc_rc = -1;
+    g_rtc_epoch_ms = 0ull;
+    fresh(c);                               /* reset 清墙钟来源（宿主 RTC 档） */
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_ms = 2000u;
+    g_rtc_rc = 0;
+    g_rtc_epoch_ms = 1700000000500ull;
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 D: 第一次读墙钟向 RTC 取时刻成功");
+    ck(u_get64(T_DATA_OFF) == 1700000000ull, "T148 D: RTC 时刻 sec 1700000000");
+    ck(u_get64(T_DATA_OFF + 8u) == 500000000ull, "T148 D: RTC 时刻 nsec 500000000");
+    g_ms += 1000u;
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 D: RTC 初始化后第二次读墙钟成功");
+    ck(u_get64(T_DATA_OFF) == 1700000001ull,
+       "T148 D: 墙钟在 RTC 初值上跟随开机时长（+1 s）");
+    ck(u_get64(T_DATA_OFF + 8u) == 500000000ull,
+       "T148 D: RTC 初值的亚秒部分保留");
+    /* 只问一次：再改 RTC 模拟读数不影响墙钟 */
+    g_rtc_epoch_ms = 1600000000000ull;
+    g_ms += 500u;
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 D: 换 RTC 模拟读数后读墙钟成功");
+    ck(u_get64(T_DATA_OFF) == 1700000002ull,
+       "T148 D: RTC 只读一次（s_wall_src 已定，不再被 RTC 新读数拉走）");
+    ck(u_get64(T_DATA_OFF + 8u) == 0ull, "T148 D: g_ms 推进 500 ms 后跨整秒");
+
+    /* 设时之后也不再回头问 RTC */
+    u_put64(T_DATA_OFF, 1600000000ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 D: RTC 档里 clock_settime64 设 1600000000 -> 0");
+    g_rtc_epoch_ms = 1800000000000ull;
+    g_ms += 1000u;
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 D: 设时后读墙钟成功");
+    ck(u_get64(T_DATA_OFF) == 1600000001ull,
+       "T148 D: 设时优先于 RTC（之后不再读 RTC）");
+    ck(u_get64(T_DATA_OFF + 8u) == 0ull, "T148 D: 设时后亚秒为 0");
+
+    /* RTC 读失败：reset 后恢复惰性探测，退回纪元偏移 0（读数 = 开机时长） */
+    g_rtc_rc = -1;
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_ms = 4000u;
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 D: 无 RTC 时读墙钟回 0");
+    ck(u_get64(T_DATA_OFF) == 4ull, "T148 D: 无 RTC 墙钟退回 epoch 0（=开机 4 s）");
+    ck(u_get64(T_DATA_OFF + 8u) == 0ull, "T148 D: 无 RTC nsec 0");
+    g_rtc_rc = -1;
+    g_rtc_epoch_ms = 0ull;
+#endif /* ARKRTOS_HOST_RTC_VAR */
+
+    /* ---------- E：futex REALTIME 绝对超时按 64 位墙钟算（futex 档） ---------- */
+#if (ARKRTOS_USE_LINUX_FUTEX == 1) && \
+    (defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR))
+    {
+        unsigned long w0 = u_ptr(0x10u);
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        g_restart_rc = 0;
+        u_put32(0x10u, 5u);
+        u_put64(T_DATA_OFF, 3000000000ull);
+        u_put64(T_DATA_OFF + 8u, 0ull);
+        (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+                   u_ptr(T_DATA_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "T148 E: 墙钟设到 3000000000.000");
+        u_put64(T_DATA_OFF, 3000000001ull);
+        u_put64(T_DATA_OFF + 8u, 0ull);
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        (void)call6(c, T_NR_FUTEX64, w0,
+                    (unsigned long)(T_FUTEX_WAIT_BITSET | T_FUTEX_CLOCK_REALTIME),
+                    5UL, u_ptr(T_DATA_OFF), 0UL, 1UL);
+        ck_pending(c, "T148 E: futex_time64 WAIT_BITSET|REALTIME 登记挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T148 E: futex 睡一次");
+        ck_u((unsigned long)g_block_ms, 1000u,
+             "T148 E: 64 位墙钟还差 1000 ms → 睡满 1000 ms");
+        g_ms = 6000u;
+        (void)call6(c, T_NR_FUTEX64, 0UL,
+                    (unsigned long)(T_FUTEX_WAIT_BITSET | T_FUTEX_CLOCK_REALTIME),
+                    5UL, u_ptr(T_DATA_OFF), 0UL, 1UL);
+        ck_ret(c, -T_ETIMEDOUT, "T148 E: 墙钟到点重放回 -ETIMEDOUT");
+        (void)call(c, T_NR_FUTEX64, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+        ck_ret(c, 0, "T148 E: 超时之后没有留下等待登记");
+        g_restart_rc = -1;
+    }
+#endif
+
+    /* ---------- G：近期定时器把睡眠收紧到到期时刻 ---------- */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    {
+    uint32 fds[2];
+
+    /* G1：itimer（30 ms）早于 nanosleep（250 ms）→ 第一段只睡 30 ms；到点
+     * 信号被屏蔽（SIGALRM 在屏蔽字里），重放继续按剩余 220 ms 睡 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 10000u;
+    g_restart_rc = 0;
+    u_put32(T_SET_OFF, 0x2000u);            /* SIGALRM = 13 -> bit 13 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T148 G1: 屏蔽 SIGALRM");
+    t_lnat_put(T_TMS_OFF, 0LL);             /* it_interval = 0 */
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, 0LL);
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, 0LL);          /* it_value 0 s */
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), 30000LL);
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 G1: setitimer 30 ms");
+    t_ts_put(T_DATA_OFF, 0LL, 250000000LL); /* nanosleep 250 ms */
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "T148 G1: 250 ms 睡眠登记挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T148 G1: 睡一次");
+    ck_u((unsigned long)g_block_ms, 30u,
+         "T148 G1: 更近的 itimer（30 ms）把长睡收紧到 30 ms");
+    g_ms += 30u;                            /* itimer 到点（信号已屏蔽） */
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "T148 G1: 被定时器叫醒后重放仍在同一次睡眠里");
+    ck_u((unsigned long)g_block_ms, 220u,
+         "T148 G1: itimer 已到期（disarm），重放按剩余 220 ms 续睡");
+    g_ms += 220u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 G1: 累计 250 ms 后回 0");
+
+    /* G2：POSIX timer（40 ms）早于 nanosleep（200 ms），SIGUSR1 屏蔽 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 20000u;
+    g_restart_rc = 0;
+    u_put32(T_SET_OFF, 0x200u);             /* SIGUSR1 = 10 -> bit 9 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T148 G2: 屏蔽 SIGUSR1");
+    t_sev_put(T_SEV_OFF, 10u, 0u);          /* SIGUSR1, SIGEV_SIGNAL */
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF), u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, 0, "T148 G2: timer_create 成功");
+    t_lnat_put(T_TMS_OFF, 0LL);
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, 0LL);
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, 0LL);
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), 40000000LL);
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "T148 G2: timer_settime 40 ms");
+    t_ts_put(T_DATA_OFF, 0LL, 200000000LL); /* nanosleep 200 ms */
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "T148 G2: 200 ms 睡眠登记挂起");
+    ck_u((unsigned long)g_block_ms, 40u,
+         "T148 G2: 更近的 POSIX timer（40 ms）把睡眠收紧到 40 ms");
+    g_ms += 40u;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "T148 G2: POSIX timer 到点后重放");
+    ck_u((unsigned long)g_block_ms, 160u, "T148 G2: 按剩余 160 ms 续睡");
+    g_ms += 160u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 G2: 累计 200 ms 后回 0");
+    (void)call(c, T_NR_TIMER_DELETE, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 G2: timer_delete -> 0");
+
+    /* G3：远超 LX_BLOCK_MS_MAX 的定时器（5000 s）把无限等收紧并夹到上限 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 30000u;
+    g_restart_rc = 0;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T148 G3: pipe2 建空管道");
+    fds[0] = u_get32(T_DATA_OFF);
+    fds[1] = u_get32(T_DATA_OFF + 4u);
+    t_lnat_put(T_TMS_OFF, 0LL);
+    t_lnat_put(T_TMS_OFF + (uint32)T_LXLONG, 0LL);
+    t_lnat_put(T_TMS_OFF + (uint32)T_TS_NAT, 5000LL);       /* 5000 s */
+    t_lnat_put(T_TMS_OFF + (uint32)(T_TS_NAT + (uint32)T_LXLONG), 0LL);
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 G3: setitimer 5000 s");
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_pending(c, "T148 G3: 空管道阻塞读挂起");
+    ck_u((unsigned long)g_block_ms, 0x3FFFFFu,
+         "T148 G3: 无限等被 5000 s 定时器收紧后再夹到 LX_BLOCK_MS_MAX");
+    ck_u((unsigned long)g_block_calls, 1u, "T148 G3: 睡一次");
+    (void)call(c, T_NR_SETITIMER, 0UL, 0UL, 0UL, 0UL);      /* 撤掉定时器 */
+    ck_ret(c, 0, "T148 G3: setitimer 0 撤掉定时器");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+
+    /* G4：超出 2^47-1 ms 的绝对时刻在上界夹住，再按 LX_BLOCK_MS_MAX 分段 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 40000u;
+    g_restart_rc = 0;
+    u_put64(T_DATA_OFF, 140737488356ull);   /* > 2^47-1 ms 对应的秒数 */
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    g_block_ms = 0u;
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_pending(c, "T148 G4: 超大绝对时刻登记挂起");
+    ck_u((unsigned long)g_block_ms, 0x3FFFFFu,
+         "T148 G4: 绝对时刻先夹到 2^47-1 ms，再夹到 LX_BLOCK_MS_MAX 一段睡");
+    g_restart_rc = -1;
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    }
+#endif /* NO_PORT_RESTART || PORT_RESTART_VAR */
+
+    /* ---------- F：收尾把墙钟偏移恢复 0（非 RTC 档 reset 不清墙钟） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_ms = 0u;
+    u_put64(T_DATA_OFF, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 F: 收尾把墙钟设回 0（纪元偏移归 0）");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T148 F: 收尾后读墙钟成功");
+    ck(u_get64(T_DATA_OFF) == 0ull, "T148 F: 墙钟读数 0（偏移已归 0）");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+}
+
 int main(void)
 {
     t_ctx c;
@@ -92189,6 +92743,7 @@ int main(void)
 #endif
     t_t146(&c);
     t_t147(&c);
+    t_t148(&c);
 
     if(g_fails != 0)
     {
