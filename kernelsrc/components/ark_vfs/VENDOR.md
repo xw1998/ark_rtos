@@ -6,9 +6,9 @@
 | 项 | 值 |
 |---|---|
 | 来源 | `D:/工作/git_project/ark_vfs` |
-| 源 commit | `6ac4fffef68bdcfa0f6f2623a4495adb1ba7c26c` |
+| 源 commit | `8a028b961214ec8e1a0310558a871b8eb5c81e3c` |
 | 工作区 | 干净 |
-| 同步日期 | 2027-01-01 |
+| 同步日期 | 2027-01-02 |
 | 文件数 | 16 |
 
 复制范围：`include/` → `include/`、`src/` → `src/`、

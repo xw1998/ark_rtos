@@ -10,10 +10,20 @@
 * Shape (relative to the mount point):
 *   /proc/version /proc/uptime /proc/meminfo /proc/cpuinfo /proc/tasks
 *   /proc/stat /proc/loadavg /proc/vmstat /proc/filesystems /proc/mounts
-*   /proc/self/{stat,status,comm,cmdline,maps}
-*   /proc/<pid>/{stat,status,comm,cmdline,maps}
+*   /proc/mountinfo /proc/swaps /proc/partitions /proc/devices /proc/modules
+*   /proc/cmdline
+*   /proc/self/{stat,status,comm,cmdline,maps,statm,environ,mountinfo,mounts}
+*   /proc/<pid>/{stat,status,comm,cmdline,maps,statm,environ,mountinfo,mounts}
 *   /proc/net/{dev,route,tcp,udp}
 *   /proc/sys/kernel/{osrelease,ostype,version,hostname,pid_max}
+*
+*   Files that read a kernel registry report that registry live: partitions
+*   walks arkrtos_blk, devices walks the arkrtos_dev table (first column is
+*   the device-table slot, this kernel has no Linux major numbers), modules
+*   walks the loadable-module registry (only with ARKRTOS_USE_MODLOAD), and
+*   cmdline reads /chosen/bootargs from the FDT when the tier has one.
+*   Where the kernel keeps no such fact the file is absent (no /proc/misc,
+*   no /proc/sys/vm; per-fd/exe/cwd views have no source here).
 *
 *   - no storage, no cached state.  Content is produced from the live kernel
 *     on every read, so what you cat is what is true at that instant.
@@ -56,6 +66,20 @@ typedef int ark_vfs_procfs_disabled_tu;
 #include "arkrtos_version.h"
 #include "arkrtos_arch.h"     /* ARKRTOS_CPU_ARCH for /proc/cpuinfo */
 #include "arkrtos_config.h"
+#include "arkrtos_blk.h"      /* /proc/partitions */
+#include "arkrtos_dev.h"      /* /proc/devices */
+#include "arkrtos_modld.h"    /* /proc/modules (empty unless MODLOAD) */
+#if defined(ARKRTOS_USE_FDT) && (ARKRTOS_USE_FDT == 1)
+#include "arkrtos_fdt.h"      /* /proc/cmdline */
+#define PROC_HAVE_FDT 1
+#else
+#define PROC_HAVE_FDT 0
+#endif
+#if defined(ARKRTOS_USE_BLK) && (ARKRTOS_USE_BLK == 1)
+#define PROC_HAVE_BLK 1
+#else
+#define PROC_HAVE_BLK 0
+#endif
 
 /* ------------------------------------------------------------------
  * Process source hook
@@ -284,7 +308,15 @@ enum {
     PF_SYS_OSTYPE,
     PF_SYS_VERSION,
     PF_SYS_HOSTNAME,
-    PF_SYS_PID_MAX
+    PF_SYS_PID_MAX,
+    PF_MOUNTINFO,
+    PF_SWAPS,
+    PF_PARTITIONS,
+    PF_DEVICES,
+    PF_MODULES,
+    PF_CMDLINE,
+    PF_PID_STATM,
+    PF_PID_ENVIRON
 };
 
 enum {
@@ -312,7 +344,7 @@ typedef struct proc_file {
  * (52 fields, well under 200 bytes for realistic pids).  512 leaves slack so
  * a record is never truncated; t_* stop at the cap anyway, but a truncated
  * stat line would silently lose fields. */
-#define PROC_ROOT_FIXED (13u)
+#define PROC_ROOT_FIXED (19u)
 
 struct proc_name_ent {
     const char *name;
@@ -331,18 +363,30 @@ static const struct proc_name_ent g_root_entries[PROC_ROOT_FIXED] = {
     { "vmstat",      0u, PF_VMSTAT },
     { "filesystems", 0u, PF_FILESYSTEMS },
     { "mounts",      0u, PF_MOUNTS },
+    { "mountinfo",   0u, PF_MOUNTINFO },
+    { "swaps",       0u, PF_SWAPS },
+    { "partitions",  0u, PF_PARTITIONS },
+    { "devices",     0u, PF_DEVICES },
+    { "modules",     0u, PF_MODULES },
+    { "cmdline",     0u, PF_CMDLINE },
     { "self",        1u, PD_PID },
     { "net",         1u, PD_NET },
     { "sys",         1u, PD_SYS }
 };
 
-static const struct proc_name_ent g_pid_entries[5] = {
-    { "stat",    0u, PF_PID_STAT },
-    { "status",  0u, PF_PID_STATUS },
-    { "comm",    0u, PF_PID_COMM },
-    { "cmdline", 0u, PF_PID_CMDLINE },
-    { "maps",    0u, PF_PID_MAPS }
+static const struct proc_name_ent g_pid_entries[9] = {
+    { "stat",      0u, PF_PID_STAT },
+    { "status",    0u, PF_PID_STATUS },
+    { "comm",      0u, PF_PID_COMM },
+    { "cmdline",   0u, PF_PID_CMDLINE },
+    { "maps",      0u, PF_PID_MAPS },
+    { "statm",     0u, PF_PID_STATM },
+    { "environ",   0u, PF_PID_ENVIRON },
+    { "mountinfo", 0u, PF_MOUNTINFO },
+    { "mounts",    0u, PF_MOUNTS }
 };
+
+#define PROC_PID_FIXED ((uint32_t)(sizeof(g_pid_entries) / sizeof(g_pid_entries[0])))
 
 static const struct proc_name_ent g_net_entries[4] = {
     { "dev",   0u, PF_NET_DEV },
@@ -640,7 +684,7 @@ static int32_t proc_resolve(const char *rel, proc_node_t *node)
         if ((parent.type == PD_PID) && (parent.is_dir != 0u)) {
             uint32_t i;
 
-            for (i = 0u; i < 5u; i++) {
+            for (i = 0u; i < PROC_PID_FIXED; i++) {
                 if (seg_eq(seg[1], slen[1], g_pid_entries[i].name) != 0) {
                     node->is_dir = 0u;
                     node->type   = g_pid_entries[i].type;
@@ -1005,6 +1049,15 @@ static struct ark_vfs_mnt *mount_at(uint32_t idx)
     return NULL;
 }
 
+static uint32_t mount_count(void)
+{
+    uint32_t n = 0u;
+    struct ark_vfs_mnt *m = NULL;
+
+    while ((m = ark_vfs_next_mount(m)) != NULL) { (void)m; n++; }
+    return n;
+}
+
 static uint32_t fmt_mounts(uint32_t idx, char *o, uint32_t cap)
 {
     uint32_t at = 0u;
@@ -1020,6 +1073,208 @@ static uint32_t fmt_mounts(uint32_t idx, char *o, uint32_t cap)
     at = t_s(o, cap, at, fsname);
     at = t_s(o, cap, at, ((m->flags & ARK_MNT_RO) != 0u) ? " ro 0 0\n" : " rw 0 0\n");
     return at;
+}
+
+/* ---- /proc/mountinfo: the extended Linux mount table.  This VFS keeps a
+ * flat mount list (no parent links, no block-device major:minor), so the
+ * parent ID and major:minor are reported as 0 and the root is "/". ---- */
+static uint32_t fmt_mountinfo(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+    struct ark_vfs_mnt *m = mount_at(idx);
+    const char *fsname;
+    const char *source;
+    const char *opts;
+
+    if (m == NULL) { return 0u; }
+    fsname = (m->fs != NULL) ? m->fs->name : "none";
+    source = (m->be != NULL) ? "vol" : fsname;
+    opts   = ((m->flags & ARK_MNT_RO) != 0u) ? "ro" : "rw";
+    at = t_u(o, cap, at, idx + 1u);       /* mount ID */
+    at = t_s(o, cap, at, " 0 0:0 / ");    /* parent, major:minor, root */
+    at = t_s(o, cap, at, m->target);
+    at = t_ch(o, cap, at, ' ');
+    at = t_s(o, cap, at, opts);
+    at = t_s(o, cap, at, " - ");
+    at = t_s(o, cap, at, fsname);
+    at = t_ch(o, cap, at, ' ');
+    at = t_s(o, cap, at, source);
+    at = t_ch(o, cap, at, ' ');
+    at = t_s(o, cap, at, opts);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+/* ---- /proc/swaps: no swap area exists in this kernel; header only ---- */
+static uint32_t fmt_swaps(uint32_t idx, char *o, uint32_t cap)
+{
+    if (idx != 0u) { return 0u; }
+    return t_s(o, cap, 0u,
+               "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+}
+
+/* ---- /proc/partitions: the block registry, 1 KiB blocks ---- */
+static uint32_t proc_blk_total(void)
+{
+#if PROC_HAVE_BLK
+    return arkrtos_blk_count();
+#else
+    return 0u;
+#endif
+}
+
+static const char *proc_blk_name(uint32_t i)
+{
+#if PROC_HAVE_BLK
+    const arkrtos_blk_dev_t *d = arkrtos_blk_at(i);
+
+    return (d != NULL) ? d->name : NULL;
+#else
+    (void)i;
+    return NULL;
+#endif
+}
+
+static uint32_t proc_blk_blocks(uint32_t i)
+{
+#if PROC_HAVE_BLK
+    const arkrtos_blk_dev_t *d = arkrtos_blk_at(i);
+    uint32_t bytes;
+
+    if (d == NULL) { return 0u; }
+    bytes = (d->size != 0u) ? d->size
+                            : ((d->size_fn != NULL) ? d->size_fn() : 0u);
+    return bytes / 1024u;
+#else
+    (void)i;
+    return 0u;
+#endif
+}
+
+static uint32_t fmt_partitions(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+    uint32_t n = proc_blk_total();
+    const char *name;
+
+    if (idx == 0u) {
+        return t_s(o, cap, 0u, "major minor  #blocks  name\n\n");
+    }
+    if ((idx - 1u) >= n) { return 0u; }
+    name = proc_blk_name(idx - 1u);
+    if (name == NULL) { return 0u; }
+    at = t_upad(o, cap, at, 0u, 5u);     /* no major in the blk registry */
+    at = t_ch(o, cap, at, ' ');
+    at = t_upad(o, cap, at, 0u, 5u);     /* no minor either               */
+    at = t_ch(o, cap, at, ' ');
+    at = t_upad(o, cap, at, proc_blk_blocks(idx - 1u), 10u);
+    at = t_ch(o, cap, at, ' ');
+    at = t_s(o, cap, at, name);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+}
+
+/* ---- /proc/devices: the character-device registry.  The first column is
+ * the device-table slot (the same number open/close use); this kernel has
+ * no Linux major numbers.  Block devices live in arkrtos_blk, not here. ---- */
+static uint32_t proc_dev_count(void)
+{
+    int32_t c = arkrtos_dev_get_count();
+
+    return (c > 0) ? (uint32_t)c : 0u;
+}
+
+static int proc_dev_slot(uint32_t want, uint32_t *slot, char *name,
+                         uint32_t max)
+{
+    uint32_t i;
+    uint32_t seen = 0u;
+    char nm[16];
+
+    for (i = 0u; i < (uint32_t)ARKRTOS_DEV_MAX_NUM; i++) {
+        if (arkrtos_dev_name_at(i, nm, (uint32_t)sizeof(nm)) == 0) {
+            if (seen == want) {
+                *slot = i;
+                (void)ark_p_strcpy(name, (ark_size_t)max, nm);
+                return 1;
+            }
+            seen++;
+        }
+    }
+    return 0;
+}
+
+static uint32_t fmt_devices(uint32_t idx, char *o, uint32_t cap)
+{
+    uint32_t at = 0u;
+    uint32_t n = proc_dev_count();
+    uint32_t slot = 0u;
+    char     name[16];
+
+    if (idx == 0u) {
+        return t_s(o, cap, 0u, "Character devices:\n");
+    }
+    if (idx <= n) {
+        if (proc_dev_slot(idx - 1u, &slot, name, (uint32_t)sizeof(name)) == 0) {
+            return 0u;
+        }
+        at = t_upad(o, cap, at, slot, 4u);
+        at = t_ch(o, cap, at, ' ');
+        at = t_s(o, cap, at, name);
+        at = t_ch(o, cap, at, '\n');
+        return at;
+    }
+    if (idx == (n + 1u)) {
+        return t_s(o, cap, 0u, "Block devices:\n");
+    }
+    return 0u;
+}
+
+/* ---- /proc/modules: resident loadable modules ---- */
+static uint32_t fmt_modules(uint32_t idx, char *o, uint32_t cap)
+{
+#if (ARKRTOS_USE_MODLOAD == 1)
+    arkrtos_mod_info_t mi;
+    uint32_t at = 0u;
+
+    if (arkrtos_mod_info((int32_t)idx, &mi) != 0) { return 0u; }
+    at = t_s(o, cap, at, mi.name);
+    at = t_ch(o, cap, at, ' ');
+    at = t_u(o, cap, at, mi.size);
+    at = t_s(o, cap, at, " 0 - ");
+    at = t_s(o, cap, at, (mi.state == 1) ? "Live" : "Unloading");
+    at = t_s(o, cap, at, " 0x");
+    at = t_hex8(o, cap, at, mi.base);
+    at = t_ch(o, cap, at, '\n');
+    return at;
+#else
+    (void)idx; (void)o; (void)cap;
+    return 0u;
+#endif
+}
+
+/* ---- /proc/cmdline: /chosen/bootargs from the FDT, when this tier has
+ * one.  No device tree (or no bootargs) -> an empty file, not a guess. ---- */
+static uint32_t fmt_cmdline(uint32_t idx, char *o, uint32_t cap)
+{
+    (void)idx;
+#if PROC_HAVE_FDT
+    {
+        arkrtos_fdt_node_t node;
+        const char *s;
+        uint32_t at = 0u;
+
+        if (arkrtos_fdt_node_by_path("/chosen", &node) != 0) { return 0u; }
+        s = arkrtos_fdt_prop_str(&node, "bootargs");
+        if (s == NULL) { return 0u; }
+        at = t_s(o, cap, at, s);
+        at = t_ch(o, cap, at, '\n');
+        return at;
+    }
+#else
+    (void)o; (void)cap;
+    return 0u;
+#endif
 }
 
 /* ---- /proc/<pid>/stat: Linux's 52-field line ---- */
@@ -1160,6 +1415,25 @@ static uint32_t fmt_pid_cmdline(const proc_file_t *pf, uint32_t idx, char *o,
     return at;
 }
 
+/* ---- /proc/<pid>/statm: seven page counts, same accounting as the
+ * vsize/rss fields of /proc/<pid>/stat (rss_kb KiB = rss_kb/4 pages). ---- */
+static uint32_t fmt_pid_statm(const proc_file_t *pf, uint32_t idx, char *o,
+                              uint32_t cap)
+{
+    ark_vfs_proc_info_t info;
+    uint32_t at = 0u;
+    uint32_t pages;
+
+    if (idx != 0u) { return 0u; }
+    (void)proc_info_get(pf->pid, &info);
+    pages = info.rss_kb / 4u;
+    at = t_u(o, cap, at, pages);       /* size     */
+    at = t_ch(o, cap, at, ' ');
+    at = t_u(o, cap, at, pages);       /* resident */
+    at = t_s(o, cap, at, " 0 0 0 0 0\n");  /* shared text lib data dt */
+    return at;
+}
+
 /* ---- net/dev, net/route and the socket tables ---- */
 static uint32_t fmt_net_dev(uint32_t idx, char *o, uint32_t cap)
 {
@@ -1236,11 +1510,19 @@ static uint32_t fmt_file(const proc_file_t *pf, uint32_t idx, char *o,
     case PF_VMSTAT:     return fmt_vmstat(idx, o, cap);
     case PF_FILESYSTEMS:return fmt_filesystems(idx, o, cap);
     case PF_MOUNTS:     return fmt_mounts(idx, o, cap);
+    case PF_MOUNTINFO:  return fmt_mountinfo(idx, o, cap);
+    case PF_SWAPS:      return fmt_swaps(idx, o, cap);
+    case PF_PARTITIONS: return fmt_partitions(idx, o, cap);
+    case PF_DEVICES:    return fmt_devices(idx, o, cap);
+    case PF_MODULES:    return fmt_modules(idx, o, cap);
+    case PF_CMDLINE:    return fmt_cmdline(idx, o, cap);
     case PF_PID_STAT:   return fmt_pid_stat(pf, idx, o, cap);
     case PF_PID_STATUS: return fmt_pid_status(pf, idx, o, cap);
     case PF_PID_COMM:   return fmt_pid_comm(pf, idx, o, cap);
     case PF_PID_CMDLINE:return fmt_pid_cmdline(pf, idx, o, cap);
     case PF_PID_MAPS:   return 0u;          /* empty: no mappings to report */
+    case PF_PID_STATM:  return fmt_pid_statm(pf, idx, o, cap);
+    case PF_PID_ENVIRON:return 0u;          /* empty: no environment block */
     case PF_NET_DEV:    return fmt_net_dev(idx, o, cap);
     case PF_NET_ROUTE:  return fmt_net_route(idx, o, cap);
     case PF_NET_TCP:
@@ -1267,18 +1549,29 @@ static uint32_t rec_count(const proc_file_t *pf)
     case PF_LOADAVG:    return 1u;
     case PF_VMSTAT:     return 18u;
     case PF_FILESYSTEMS:return 7u;
-    case PF_MOUNTS: {
-        uint32_t n = 0u;
-        struct ark_vfs_mnt *m = NULL;
+    case PF_MOUNTS:
+    case PF_MOUNTINFO:  return mount_count();
+    case PF_SWAPS:      return 1u;
+    case PF_PARTITIONS: return 1u + proc_blk_total();
+    case PF_DEVICES:    return 2u + proc_dev_count();
+    case PF_MODULES:
+#if (ARKRTOS_USE_MODLOAD == 1)
+        {
+            int32_t mc = arkrtos_mod_count();
 
-        while ((m = ark_vfs_next_mount(m)) != NULL) { (void)m; n++; }
-        return n;
-    }
+            return (mc > 0) ? (uint32_t)mc : 0u;
+        }
+#else
+        return 0u;
+#endif
+    case PF_CMDLINE:    return (PROC_HAVE_FDT != 0) ? 1u : 0u;
     case PF_PID_STAT:   return 1u;
     case PF_PID_STATUS: return 8u;
     case PF_PID_COMM:   return 1u;
     case PF_PID_CMDLINE:return 1u;
     case PF_PID_MAPS:   return 0u;
+    case PF_PID_STATM:  return 1u;
+    case PF_PID_ENVIRON:return 0u;
     case PF_NET_DEV:    return 3u;
     case PF_NET_ROUTE:  return 1u;
     case PF_NET_TCP:    return 1u;
@@ -1559,7 +1852,7 @@ static int32_t procfs_readdir(struct ark_vfs_file *d, struct ark_vfs_dirent *ent
         }
     }
     if (d->type == PD_PID) {
-        if (i >= 5u) { return ARK_E_NOENT; }
+        if (i >= PROC_PID_FIXED) { return ARK_E_NOENT; }
         d->pos = (ark_off_t)(i + 1u);
         return fill_dirent(ent, g_pid_entries[i].name, 0u,
                            g_pid_entries[i].type, d->pid);
