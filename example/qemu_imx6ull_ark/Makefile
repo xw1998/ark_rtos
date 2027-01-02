@@ -279,6 +279,14 @@ LXSIG_SRC   := example/qemu_imx6ull_ark/elf/linux_signal_arm.c
 LXSIG_ELF   := $(BUILD)/linux_signal_arm.elf
 LXSIG_H     := $(BUILD)/linux_signal_arm_blob.h
 
+# 第三份夹具：Linux ARM EABI 兼容面（T149）—— 身份/系统信息、时钟与睡眠、
+# brk/mmap2/mprotect、文件与目录（openat/statx/getdents64/dup3/fcntl）、
+# 管道、getrandom、错误面与档位边界（clone/futex/pselect6 关档回 -ENOSYS）。
+# 同样单独一份 ELF：它挂了不遮住前两份的读数。
+LXCOMPAT_SRC := example/qemu_imx6ull_ark/elf/linux_compat_arm.c
+LXCOMPAT_ELF := $(BUILD)/linux_compat_arm.elf
+LXCOMPAT_H   := $(BUILD)/linux_compat_arm_blob.h
+
 $(LXHELLO_ELF): $(LXHELLO_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
@@ -287,6 +295,13 @@ $(LXHELLO_ELF): $(LXHELLO_SRC)
 	      -o $@ $<
 
 $(LXSIG_ELF): $(LXSIG_SRC)
+	@mkdir -p $(BUILD)
+	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+	      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+	      -Wl,-Ttext=$(LXWIN) -Wl,-e,_start -Wl,--strip-all \
+	      -o $@ $<
+
+$(LXCOMPAT_ELF): $(LXCOMPAT_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
 	      -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -302,8 +317,12 @@ $(LXSIG_H): $(LXSIG_ELF) example/qemu_loongarch64/elf_blob.py
 	python example/qemu_loongarch64/elf_blob.py --input $(LXSIG_ELF) \
 	       --output $@ --name ark_example_linux_signal_arm ;
 
+$(LXCOMPAT_H): $(LXCOMPAT_ELF) example/qemu_loongarch64/elf_blob.py
+	python example/qemu_loongarch64/elf_blob.py --input $(LXCOMPAT_ELF) \
+	       --output $@ --name ark_example_linux_compat_arm ;
+
 ifeq ($(LX),1)
-$(BUILD)/example/qemu_imx6ull_ark/main.o: $(LXHELLO_H) $(LXSIG_H)
+$(BUILD)/example/qemu_imx6ull_ark/main.o: $(LXHELLO_H) $(LXSIG_H) $(LXCOMPAT_H)
 endif
 
 $(ELF): $(OBJS) $(LDSCR)

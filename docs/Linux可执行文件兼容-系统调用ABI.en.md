@@ -3066,6 +3066,44 @@ back to `-ENOSYS`; with it on the measured readout is the host socket tier's **9
 returns `-ENOSYS` and the six fixture readouts never appear, which is why
 `example/qemu_loongarch64/Makefile` must mirror DEMAND into `LXFORK_DEFS`.
 
+`ARKRTOS_USE_LINUX_COMPAT` (T149 coarse profile), default **0**, `depends on
+ARKRTOS_USE_LINUX_ABI`, and Kconfig `select`s the 18 sub-switches (FORK / THREAD /
+FUTEX / SELECT / SOCKET / LWIP / SCHED / SCHED_DEADLINE / SIGIO / PAGING_DEMAND /
+COW / SHM / FILEMAP / MPROTECT / DYNLOAD / FRAMES / PAGES / EXIT_CODE). Two paths,
+one meaning:
+
+  - **Kconfig path**: `select` beats an explicit `=n` in the defconfig
+    (`tools/kconfig/kconfig.py` `_compute` now evaluates forced before user);
+    `genboard.py` renders COMPAT into the board header behind an `#ifndef` guard.
+  - **Non-Kconfig path**: `-DARKRTOS_USE_LINUX_COMPAT=1` is expanded by
+    `kernelsrc/include/arkrtos_types.h` **before** `arkrtos_autoconf.h`: all 18
+    sub-switches are forced to 1 with `#undef` + `#define`. It has to happen before
+    autoconf (putting it in features.h is defeated by arch.h -> types.h -> autoconf
+    `#ifndef ... 0`, measured), and it has to use `#undef` rather than `#ifndef`:
+    the board header is included first and pins `PAGING_DEMAND` and `LWIP` to 0 via
+    `#ifndef`, so an `#ifndef` expansion silently skips them and the four `#error`s
+    in features.h fire (caught by the `compat-expansion` static check in
+    `fork_gate`). With COMPAT=1 all 18 are 1 - the same meaning as Kconfig select.
+    To keep one sub-feature off, do not use COMPAT; go back to the fine switches.
+  - **QEMU LA64 Makefile mirror**: when `EXTRA_CFLAGS` contains COMPAT=1 the Makefile
+    appends 14 sub-flags (no DYNLOAD) to `EXTRA_CFLAGS`, so the `findstring`-based
+    source/fixture conditions (LWIP sources, `LXFORK_DEFS`) see the same set. The
+    Kconfig path never drove the Makefile source list (true for every sub-switch).
+  - **DYNLOAD decoupling**: `ARKRTOS_USE_DYNLOAD` (kernel dynamic linking capability)
+    and `ARKRTOS_USE_DYN_DEMO` (`elf_demo.c` `[dyn]` demo section + five fixture blobs,
+    ~160 KB) are two macros. `DYN_DEMO` defaults to 0 and is defined by the Makefile
+    only when `EXTRA_CFLAGS` explicitly carries `-DARKRTOS_USE_DYNLOAD=1`. Reason:
+    the QEMU LA64 1 MB `KERNEL_SIZE` window cannot hold "all sub-tiers + 160 KB of
+    fixtures" (measured link overflow 125,504 B). The COMPAT image measures
+    `__text_end=0x3168F0` (38,672 B left); on QEMU it matches the ninth (thread)
+    fine tier: 310 checks all ok, zero `[dyn]` lines.
+  - **Gate**: `tools/fork_gate.py` runs one extra compat round besides the ten fine
+    tiers (only `-DARKRTOS_USE_LINUX_COMPAT=1 -DARKRTOS_LA64_COW_TRACE=1`, expecting
+    the same 310 checks as the thread tier) plus the `compat-expansion` static check
+    (preprocess: COMPAT=1 makes all 18 sub-switches 1 including LWIP/DEMAND/DYNLOAD
+    with `DYN_DEMO=0`; the default tier keeps the 15 optional sub-switches at 0 while
+    FRAMES/PAGES/EXIT_CODE are board-level 1).
+
 ## 10 Gate
 
 ```
@@ -3092,7 +3130,7 @@ tier `linuxabisocket` in `tools/coverage_gate.py` (with
 -DARKRTOS_USE_LWIP=1`) gives 232 checks all `ok` + `exit code 0` on QEMU LA64.
 
 The fork tier has its own gate, `tools/fork_gate.py` (invoked as `fork` from
-`ci_gate`, **71 items**; it runs the fork, fork+COW, fork+COW+SHM,
+`ci_gate`, **75 items**; it runs the fork, fork+COW, fork+COW+SHM,
 fork+COW+SHM+futex, fork+COW+SHM+futex+filemap,
 fork+COW+SHM+futex+filemap+mprotect,
 fork+COW+SHM+futex+filemap+mprotect+select,
@@ -3103,7 +3141,9 @@ other, so build / qemu-readout / parser-selfcheck / compile-on each appear ten
 times; plus the five tier-independent items (`default-off`, `off-zero-symbols`,
 `off-zero-port`, `board-switch`, `restore-default`) and the 27 per-tier switch
 items (`kconfig-wired-<tier>` / `features-guard-<tier>` / `default-off-<tier>`
-for nine tiers), 71 in total):
+for nine tiers), 71 in total; T149 adds the `compat-expansion` static check and
+three compat-tier items (build / qemu-readout / parser-selfcheck, only
+`-DARKRTOS_USE_LINUX_COMPAT=1`), 75 in total):
 default-off (fork and SHM), kconfig-wired (all four `depends on`, plus the SHM
 item depending on COW), the four
 `#error` guards in features.h, off-zero-symbols (RV32 `linux_abi.o` has no

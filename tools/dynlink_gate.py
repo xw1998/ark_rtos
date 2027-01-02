@@ -29,8 +29,15 @@ R_LARCH_64 / JUMP_SLOT / R_LARCH_TLS_TPREL64 四种重定位，再跳回主程�
      宏且两段不重叠（主程序窗口与解释器区间）。
   B. 关档零符号：用真板级头（默认关档）把 `elf_demo.c` 编成 .o，符号表里
      不许有 `ark_example_dynmain` / `ark_example_ld_ark` 这些夹具 blob；
-     把同一份源用 `-DARKRTOS_USE_DYNLOAD=1` 编，必须都有——两个方向都测，
-     只测一向时「开关写成了 1 但代码没包住」和「根本没编」看着一样。
+     把同一份源用 `-DARKRTOS_USE_DYNLOAD=1 -DARKRTOS_USE_DYN_DEMO=1` 编，
+     必须都有；只给 `-DARKRTOS_USE_DYNLOAD=1`（不带 DYN_DEMO）编，必须又
+     都没有——三个方向都测，只测一向时「开关写成了 1 但代码没包住」和
+     「根本没编」看着一样。第三向是 T149 的解耦判据：内核 DYNLOAD 能力
+     （`ARKRTOS_USE_DYNLOAD`）与嵌入的演示夹具 blob（`ARKRTOS_USE_DYN_DEMO`，
+     默认 0）分开，粗粒度 `ARKRTOS_USE_LINUX_COMPAT` 档才不会因 ~160 KB
+     夹具撑破 QEMU LA64 的 1 MB 内核窗口；Makefile 在 EXTRA_CFLAGS 显式
+     给 `-DARKRTOS_USE_DYNLOAD=1` 时自动补 `-DARKRTOS_USE_DYN_DEMO=1`，
+     所以本门禁 QEMU 构建那条路行为不变。
   C. 开档编得过：`arkrtos_elf.c` / `arkrtos_linux_abi.c` 以及四个用户态
      源（ldso.c / dynmain.c / dynmain_exec 同一份 / libanswer.c）在 LA64
      真板级下 `-fsyntax-only` 全过。
@@ -422,7 +429,7 @@ def board_numbers():
 
 # ---------------------------------------------------------------- B 关档零符号
 
-def _compile_demo(cc, on, tag, key_dir):
+def _compile_demo(cc, on, tag, key_dir, demo=None):
     obj = os.path.join(key_dir, "elf_demo_%s.o" % tag)
     flags = LA64_ARCH + [
         "-O2", "-Wall", "-ffreestanding", "-fno-common",
@@ -451,6 +458,8 @@ def _compile_demo(cc, on, tag, key_dir):
     ]
     if on:
         flags += ["-D" + DYN_FLAG]
+    if (on if demo is None else demo):
+        flags += ["-DARKRTOS_USE_DYN_DEMO=1"]
     rc, out = run(cc, flags + ["example/qemu_loongarch64/elf_demo.c"])
     return (obj if rc == 0 else None), out
 
@@ -465,6 +474,10 @@ def check_off_no_blob(cc, nm, key_dir):
     if obj_on is None:
         bad("off-no-blob", "开档编 elf_demo.c 失败（夹具 blob 没生成？先 make 一次）：\n%s" % out_on[-500:])
         return
+    obj_cap, out_cap = _compile_demo(cc, True, "cap", key_dir, demo=False)
+    if obj_cap is None:
+        bad("off-no-blob", "仅 DYNLOAD（不带 DYN_DEMO）编 elf_demo.c 失败：\n%s" % out_cap[-500:])
+        return
 
     def syms(obj):
         r = subprocess.run([nm, obj], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -472,14 +485,18 @@ def check_off_no_blob(cc, nm, key_dir):
 
     off_syms = syms(obj_off)
     on_syms = syms(obj_on)
+    cap_syms = syms(obj_cap)
     leak = [m for m in markers if m in off_syms]
     absent = [m for m in markers if m not in on_syms]
+    cap_leak = [m for m in markers if m in cap_syms]
     if leak:
         bad("off-no-blob", "关档 .o 里仍有夹具符号 %s（开关没包住）" % ", ".join(leak))
     elif absent:
         bad("off-no-blob", "开档 .o 里没有夹具符号 %s（开关没接线）" % ", ".join(absent))
+    elif cap_leak:
+        bad("off-no-blob", "仅 DYNLOAD 无 DYN_DEMO 的 .o 里仍有夹具符号 %s（解耦没生效）" % ", ".join(cap_leak))
     else:
-        ok("off-no-blob", "关档无夹具符号 / 开档有三个（两个方向都测了）")
+        ok("off-no-blob", "关档无夹具符号 / 开档（DYNLOAD+DYN_DEMO）有三个 / 仅 DYNLOAD 又都没有（三向都测了）")
 
 
 # ---------------------------------------------------------------- C 开档编得过

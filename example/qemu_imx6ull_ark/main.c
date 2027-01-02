@@ -44,6 +44,7 @@
 #include "arkrtos_elf.h"
 #include "linux_hello_arm_blob.h" /* 夹具由 Makefile 在构建时生成（LX=1 才有） */
 #include "linux_signal_arm_blob.h" /* 第二份夹具：信号端到端 */
+#include "linux_compat_arm_blob.h" /* 第三份夹具（T149）：Linux ARM EABI 兼容面 */
 #endif
 #if (ARKRTOS_USE_LINUX_DRV == 1)
 #include "arkrtos_ldrv.h"       /* Linux 驱动源码级移植层：总线/账本入口 */
@@ -740,6 +741,7 @@ static void a7pg_probe(void)
 #define LX_POLL_MS   50u
 
 #define LXSIG_PATH   "/sig.elf"
+#define LXCMP_PATH   "/cmp.elf"
 
 /* 信号端到端夹具的落地与观察。判据（门禁里逐条对账）：
  *   [SIG] write rc=0 len=<n>
@@ -797,6 +799,64 @@ static void lx_run_signal(void)
     ARKRTOS_CONSOLE_PRINTF("[SIG] done waitms=%lu running=%lu task=%lu", (unsigned long)(waited), (unsigned long)(running), (unsigned long)((uint32)((info.task > 0) ? info.task : 0)));
 #if (ARKRTOS_USE_EXIT_CODE == 1)
     ARKRTOS_CONSOLE_PRINTF(" exit_set=%lu exit=%lu bysig=%lu", (unsigned long)((uint32)info.exit_code_set), (unsigned long)((uint32)info.exit_code), (unsigned long)((uint32)info.exit_by_signal));
+#endif
+    ARKRTOS_CONSOLE_PRINTF("\n");
+}
+
+/* 第三份夹具（T149）：Linux ARM EABI 兼容面。与信号夹具同一条链路：写进 ramfs
+ * → arkrtos_elf_exec 按路径装载 → 等它退出 → 读出退出码。读数：
+ *   [CMP] write rc=0 len=<n>     夹具真的落盘了（不是半截）
+ *   [CMP] exec rc=0              装载器接受了第三份 ELF
+ *   [CMP] ... = <n> ok           夹具里 104 条 check（门禁逐条计数 + 锚点校验）
+ *   [CMP] PASS compat checks all ok
+ *   [CMP] done waitms=<n> running=0 task=<n> exit_set=1 exit=0
+ * 信号夹具最后以默认动作结束任务（exit=138），所以这份夹具放在它后面跑：
+ * 同一个任务里顺序执行，VFS 已 init 过、上一份的空间已释放，读数不混。 */
+static void lx_run_compat(void)
+{
+    arkrtos_elf_info_t info;
+    char *argv[2];
+    int32 rc;
+    uint32 waited = 0u;
+    uint32 running;
+
+    {
+        uint32 c = ARKRTOS_ENTER_CRITICAL();
+        rc = arkrtos_vfs_write_file(LXCMP_PATH, ark_example_linux_compat_arm,
+                                    (uint32)ARK_EXAMPLE_LINUX_COMPAT_ARM_LEN);
+        ARKRTOS_EXIT_CRITICAL(c);
+    }
+    ARKRTOS_CONSOLE_PRINTF("[CMP] write rc=%lu len=%lu\n", (unsigned long)((uint32)rc), (unsigned long)((uint32)ARK_EXAMPLE_LINUX_COMPAT_ARM_LEN));
+    if (rc < 0)
+    {
+        return;
+    }
+
+    argv[0] = (char *)"cmp.elf";
+    argv[1] = (char *)0;
+    rc = arkrtos_elf_exec(LXCMP_PATH, 1, argv);
+    ARKRTOS_CONSOLE_PRINTF("[CMP] exec rc=%lu\n", (unsigned long)((uint32)rc));
+    if (rc != 0)
+    {
+        return;
+    }
+
+    running = (uint32)arkrtos_elf_running();
+    while ((running != 0u) && (waited < LX_WAIT_MS))
+    {
+        arkrtos_task_wait_internal(LX_POLL_MS);
+        waited += LX_POLL_MS;
+        running = (uint32)arkrtos_elf_running();
+    }
+
+    info.exit_code      = 0;
+    info.exit_code_set  = 0u;
+    info.exit_by_signal = 0u;
+    (void)arkrtos_elf_info(&info);
+
+    ARKRTOS_CONSOLE_PRINTF("[CMP] done waitms=%lu running=%lu task=%lu", (unsigned long)(waited), (unsigned long)(running), (unsigned long)((uint32)((info.task > 0) ? info.task : 0)));
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    ARKRTOS_CONSOLE_PRINTF(" exit_set=%lu exit=%lu", (unsigned long)((uint32)info.exit_code_set), (unsigned long)((uint32)info.exit_code));
 #endif
     ARKRTOS_CONSOLE_PRINTF("\n");
 }
@@ -925,6 +985,7 @@ static void task_lx(void)
      *      同一块空间，`spaces=` 读数仍是 1 —— 读数不受"两个空间同时在飞"
      *      这件事影响，出问题时不会把两件事混在一起。 */
     lx_run_signal();
+    lx_run_compat();
     for (;;)
     {
         arkrtos_task_wait_internal(1000u);

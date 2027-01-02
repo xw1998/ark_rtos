@@ -143,6 +143,16 @@
      setns(NEWPID) 的三个拒绝面：fd=-1 -> -EBADF、标准流 -> -EINVAL、
      非 pidfd 的普通 fd -> -EINVAL。任务数峰值 3（父 + 子 + 孙），适配
      appq 档每 App 3 个任务的上限（ARKRTOS_APP_MAX_TASKS=3）。
+  D7. 粗粒度 compat 档（T149）：只给 `-DARKRTOS_USE_LINUX_COMPAT=1`（外加
+     COW 日志开关）构建并真跑一遍，[fork] 条数必须与细粒度第 9 档（thread）
+     相同（310 = 278 + LOCK 32），[sched]/[sio]/[sigpre]/[pidns]/[rseq]
+     全在、quota 段缺席。静态证据 `compat-expansion` 用预处理查宏：COMPAT=1
+     时 18 个子开关全展开成 1（含 LWIP/DEMAND/DYNLOAD，展开用 #undef 压过
+     板级头先钉的 0）且 `ARKRTOS_USE_DYN_DEMO` 仍为 0（内核 DYNLOAD 能力开、
+     演示夹具 blob 不嵌），默认档 15 个可选子开关仍全 0（FRAMES/PAGES/
+     EXIT_CODE 是板级默认 1 的能力位）。
+     这一档与十档细粒度档并存：细粒度档负责「关档时各子开关仍回 -ENOSYS」
+     的反假绿，这一档证明「只开一个开关 = 完整兼容面」。
   E. 解析器自检：把合成坏日志喂给同一个判据（去掉 PASS、改退出码、插 FAIL、
      少一条 check、父子 pid 改成相同、去掉 exec rc=0），每种坏法都必须判红。
 
@@ -238,6 +248,31 @@ THREAD_FLAGS = SOCKET_FLAGS + ["-DARKRTOS_USE_LINUX_THREAD=1"]
 # 线程），两段互不干扰。板级 PAGING_APPS_MAX 是 2，并发进程最多两个。
 QUOTA_FLAGS = THREAD_FLAGS + ["-DARKRTOS_USE_APP_QUOTA=1",
                               "-DARKRTOS_APP_MAX_TASKS=3"]
+# T149 粗粒度 compat 档：用户只给一条 -DARKRTOS_USE_LINUX_COMPAT=1 就要拿到
+# 完整 Linux 兼容面（18 个子开关）。C 侧展开在 kernelsrc/include/arkrtos_types.h
+# （赶在 autoconf 之前，否则被 autoconf 的 #ifndef ... 0 钉死）；Makefile 侧再把
+# 14 个进 EXTRA_CFLAGS 让源清单/链接条件跟着开（DYNLOAD 只开内核能力、不嵌
+# ~160 KB 演示夹具，夹具另由 ARKRTOS_USE_DYN_DEMO 门控）。这一档与十档细粒度
+# 档并存：细粒度档负责「关档时各子开关仍回 -ENOSYS」的反假绿，这一档负责
+# 「一个开关就够用」。COW 日志开关只为读内核 COW 断言，不是功能开关。
+COMPAT_FLAGS = ["-DARKRTOS_USE_LINUX_COMPAT=1", "-DARKRTOS_LA64_COW_TRACE=1"]
+# 粗粒度档展开的 18 个子开关（与 config/kconfig/Kconfig.features 里
+# ARKRTOS_USE_LINUX_COMPAT 的 select 列表、types.h 的展开块三方同源）。
+COMPAT_SUBSWITCHES = [
+    "ARKRTOS_USE_LINUX_FORK", "ARKRTOS_USE_LINUX_THREAD",
+    "ARKRTOS_USE_LINUX_FUTEX", "ARKRTOS_USE_LINUX_SELECT",
+    "ARKRTOS_USE_LINUX_SOCKET", "ARKRTOS_USE_LWIP",
+    "ARKRTOS_USE_LINUX_SCHED", "ARKRTOS_USE_SCHED_DEADLINE",
+    "ARKRTOS_USE_LINUX_SIGIO", "ARKRTOS_USE_PAGING_DEMAND",
+    "ARKRTOS_USE_PAGING_COW", "ARKRTOS_USE_PAGING_SHM",
+    "ARKRTOS_USE_PAGING_FILEMAP", "ARKRTOS_USE_PAGING_MPROTECT",
+    "ARKRTOS_USE_DYNLOAD", "ARKRTOS_USE_PAGING_FRAMES",
+    "ARKRTOS_USE_PAGING_PAGES", "ARKRTOS_USE_EXIT_CODE",
+]
+# 这三个是 QEMU LA64 板级头里 `#undef` + `#define 1` 的默认能力位（帧池、
+# 页表、退出码通道），默认档就不是 0；其余 15 个才是「默认关」的子开关。
+COMPAT_BOARD_ON = ("ARKRTOS_USE_PAGING_FRAMES", "ARKRTOS_USE_PAGING_PAGES",
+                   "ARKRTOS_USE_EXIT_CODE")
 
 LA64_FALLBACKS = [
     "D:/LoongIDE/la64-tool/bin/loongarch64-newlib-elf-gcc.exe",
@@ -957,6 +992,67 @@ def check_compile_on(la64, key_dir, extra=None, tag="fork"):
         bad("compile-on", "开档编不过（%s）—— " % tag + bads[0])
     else:
         ok("compile-on", "6 个 TU 在 LA64 真板级 + %s 档下全编过（含夹具本身）" % tag)
+
+def check_compat_expansion(la64, key_dir):
+    """T149：只给 -DARKRTOS_USE_LINUX_COMPAT=1，18 个子开关必须全部展开成 1。
+
+    这是 C 侧展开（arkrtos_types.h 在 autoconf 之前）的静态证据：不编整镜像、
+    不跑 QEMU，只预处理看宏。同时要求 ARKRTOS_USE_DYN_DEMO 仍是 0 —— 粗粒度档
+    只开内核 DYNLOAD 能力，不嵌 ~160 KB 演示夹具（否则 QEMU LA64 的 1 MB 内核
+    窗口装不下）；也要确认默认档（不带 COMPAT）18 个子开关仍是 0（展开块不能
+    漏成常开）。"""
+    probe = os.path.join(key_dir, "compat_probe.c")
+    with open(probe, "w", encoding="utf-8", newline="\n") as f:
+        f.write('#include "arkrtos_config.h"\n')
+
+    def expand(extra):
+        flags = LA64_ARCH + board_flags("qemu_loongarch64", extra) + [
+            "-I" + key_dir,
+        ] + includes("qemu_loongarch64", "loongarch/la64") + [
+            "-E", "-dM", probe,
+        ]
+        rc, out = run(la64, flags)
+        if rc != 0:
+            return None, out
+        vals = {}
+        for ln in out.splitlines():
+            m = re.match(r"^#define\s+(ARKRTOS_\w+)\s+([0-9]+)\s*$", ln)
+            if m:
+                vals[m.group(1)] = int(m.group(2))
+        return vals, out
+
+    on, out_on = expand(["-DARKRTOS_USE_LINUX_COMPAT=1"])
+    if on is None:
+        bad("compat-expansion", "预处理 arkrtos_config.h（COMPAT=1）失败：\n%s" % out_on[-400:])
+        return
+    off, out_off = expand([])
+    if off is None:
+        bad("compat-expansion", "预处理 arkrtos_config.h（默认档）失败：\n%s" % out_off[-400:])
+        return
+    not_on = [s for s in COMPAT_SUBSWITCHES if on.get(s) != 1]
+    leak = [s for s in COMPAT_SUBSWITCHES
+            if s not in COMPAT_BOARD_ON and off.get(s) != 0]
+    cap_bad = [s for s in COMPAT_BOARD_ON if off.get(s) != 1]
+    if on.get("ARKRTOS_USE_DYN_DEMO") != 0:
+        bad("compat-expansion",
+            "COMPAT=1 时 ARKRTOS_USE_DYN_DEMO=%s（必须是 0：演示夹具不随粗粒度档嵌入）"
+            % on.get("ARKRTOS_USE_DYN_DEMO"))
+    elif not_on:
+        bad("compat-expansion",
+            "COMPAT=1 时子开关没展开成 1：%s（展开块被 autoconf 或板级头钉死了？）"
+            % ", ".join("%s=%s" % (s, on.get(s)) for s in not_on))
+    elif leak:
+        bad("compat-expansion",
+            "默认档子开关不是 0：%s（展开块漏成了常开）"
+            % ", ".join("%s=%s" % (s, off.get(s)) for s in leak))
+    elif cap_bad:
+        bad("compat-expansion",
+            "默认档板级能力位不是 1：%s"
+            % ", ".join("%s=%s" % (s, off.get(s)) for s in cap_bad))
+    else:
+        ok("compat-expansion",
+           "COMPAT=1 一条 -D 展开 18 个子开关全 1（含 LWIP/DEMAND/DYNLOAD）、"
+           "DYN_DEMO=0；默认档 15 个可选子开关全 0（FRAMES/PAGES/EXIT_CODE 板级默认 1）")
 
 
 # ---------------------------------------------------------------- D 真读数
@@ -2324,6 +2420,7 @@ def main(argv):
                                          "-DARKRTOS_USE_APP_QUOTA=1",
                                          "-DARKRTOS_APP_MAX_TASKS=3"],
                          "fork+…+thread+appq")
+        check_compat_expansion(la64, key_dir)
 
     if qemu:
         # 十档各跑一遍（括号里是 [fork] 段条数，已含 LOCK 32 条，与
@@ -2411,6 +2508,57 @@ def main(argv):
             if a.keep:
                 tail = "\n".join(text.replace("\r\n", "\n").splitlines()[-40:])
                 print("\n---- 串口末尾（%s） ----\n%s\n------------------" % (tag, tail))
+
+        # T149 粗粒度 compat 档：一条 -DARKRTOS_USE_LINUX_COMPAT=1 展开全部 18 个
+        # 子开关，期望与第 9 档（thread）同样的 310 条 check、同样的布尔位
+        # （quota 不开）。不塞进 rounds：rounds 的布尔位按 flags 字符串判，
+        # COMPAT 的子开关不出现在 flags 里。--no-build 时与 rounds 一样跳过。
+        if not a.no_build:
+            built, why = build_image(COMPAT_FLAGS)
+            if not built:
+                bad("build", "[compat] make 失败：\n%s" % why)
+            else:
+                ok("build", "[compat] make -f %s EXTRA_CFLAGS=\"%s\" 通过"
+                   % (MAKEFILE, " ".join(COMPAT_FLAGS)))
+                if not os.path.isfile(os.path.join(BUILD_DIR, ELF_NAME)):
+                    bad("qemu-run", "[compat] 找不到 %s" % ELF_NAME)
+                else:
+                    text = run_qemu(qemu, a.seconds)
+                    if text is None:
+                        bad("qemu-run", "[compat] QEMU 没写出串口（%s 秒内）" % a.seconds)
+                    else:
+                        dump = os.path.join(tempfile.gettempdir(), "ark_fork_compat.log")
+                        try:
+                            with open(dump, "w", encoding="utf-8", newline="") as f:
+                                f.write(text)
+                        except OSError:
+                            dump = ""
+                        passed, notes = judge(text, EXPECT_THREAD_CHECKS,
+                                              cow=True, shm=True, futex=True,
+                                              filemap=True, mprotect=True,
+                                              select=True, socket=True,
+                                              thread=True, quota=False)
+                        if passed:
+                            ok("qemu-readout", "[compat] %s" % notes[0])
+                            missed = self_check(text, cow=True, shm=True, futex=True,
+                                                filemap=True, mprotect=True,
+                                                select=True, socket=True,
+                                                thread=True, quota=False)
+                            if missed:
+                                bad("parser-selfcheck",
+                                    "[compat] 这些坏样本没被判红：%s" % "、".join(missed))
+                            else:
+                                ok("parser-selfcheck",
+                                   "[compat] 坏法（含 COW 专属）全被判红")
+                        else:
+                            bad("qemu-readout", "[compat] %s（串口 %d 行，原文见 %s）"
+                                % ("；".join(notes),
+                                   len(text.replace("\r\n", "\n").splitlines()),
+                                   dump or "（落盘失败）"))
+                            bad("parser-selfcheck", "[compat] 读数没过，自检无从谈起")
+                        if a.keep:
+                            tail = "\n".join(text.replace("\r\n", "\n").splitlines()[-40:])
+                            print("\n---- 串口末尾（compat） ----\n%s\n------------------" % tail)
 
         good, why = restore_default_build()
         if not good:

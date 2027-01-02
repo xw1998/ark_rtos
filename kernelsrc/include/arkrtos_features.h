@@ -28,6 +28,14 @@
  * 默认值（多为 1），Kconfig 里明明写了 n 也关不掉；实测症状是关档构建
  * 编出实体代码、链接期报 L6218E 未定义符号（arkrtos_fs_mkdir /
  * ark_bus_port_lock …）。命令行 -D 仍优先，因为它在任何头文件之前生效。 */
+/* T149 粗粒度 Linux 兼容全档（ARKRTOS_USE_LINUX_COMPAT）。
+ *
+ * 展开块在 arkrtos_types.h（所有翻译单元最早吃 autoconf.h 的地方，必须赶在
+ * 它前面；用 #undef + #define 压过板级头先钉的 DEMAND/LWIP=0），这里 include
+ * 它即可——直接 include 本文件的翻译单元也走同一条路。
+ */
+#include "arkrtos_types.h"
+
 #include <arkrtos_autoconf.h>
 
 /* ============================================================
@@ -289,6 +297,29 @@
 #endif
 #if (ARKRTOS_USE_LINUX_ABI == 1) && (ARKRTOS_USE_ELF != 1)
 #error "ARKRTOS_USE_LINUX_ABI=1 requires ARKRTOS_USE_ELF=1 (only ELF user tasks are routed)"
+#endif
+
+/* 粗粒度 Linux 兼容全档（T149，config ARKRTOS_USE_LINUX_COMPAT）：一个开关把
+ * 全部 Linux ABI 子档一起打开（fork / 线程 / futex / select / socket+lwIP /
+ * sched+deadline / SIGIO / 按需缺页 / COW / 共享页 / 文件映射 / mprotect /
+ * 动态链接，以及它们依赖的帧池、页级窗口与退出码通道）。默认关；关档与
+ * 逐档手开之前逐字节相同。Kconfig 路径由 select 展开；非 Kconfig 路径由
+ * arkrtos_types.h（autoconf 之前）的同名单展开，COMPAT=1 时 18 个一律为 1
+ * （#undef 压过板级头/命令行的显式 0，与 select 压过 defconfig 的 n 同义）。 */
+#ifndef ARKRTOS_USE_LINUX_COMPAT
+#define ARKRTOS_USE_LINUX_COMPAT        0
+#endif
+
+/* 动态链接演示夹具（elf_demo.c 的 [dyn] 段 + 5 份夹具 blob）是否编进镜像：
+ * 它和内核能力 ARKRTOS_USE_DYNLOAD 是两件事。Makefile 只在 EXTRA_CFLAGS 显式
+ * 给了 -DARKRTOS_USE_DYNLOAD=1 时才把它定义为 1（并构建那 5 份夹具）；粗粒度
+ * 全档（COMPAT）只打开内核 DYNLOAD 能力，不嵌 ~160 KB 的演示夹具（叠满全部
+ * 子档后那会把 QEMU LA64 的 1 MB 内核窗口撑破）。缺省 0。 */
+#ifndef ARKRTOS_USE_DYN_DEMO
+#define ARKRTOS_USE_DYN_DEMO             0
+#endif
+#if (ARKRTOS_USE_LINUX_COMPAT == 1) && (ARKRTOS_USE_LINUX_ABI != 1)
+#error "ARKRTOS_USE_LINUX_COMPAT=1 requires ARKRTOS_USE_LINUX_ABI=1 (enable ELF + Linux ABI on the board first)"
 #endif
 
 /* ARM(32 位) Linux EABI 号表（2026-11-30）。

@@ -43,8 +43,9 @@ Value model
 bool symbols resolve to y / n (m is accepted and normalised to y: Ark RTOS has
 no modules).  int / hex resolve to a number, string to text.  A symbol whose
 dependencies are not satisfied is forced to n / 0 / "".  `select` forces a
-bool target to y; `imply` sets a default only.  Resolution is an iterative
-fixpoint so forward references and select chains settle.
+bool target to y (and wins over an explicit `=n` in the .config, as in real
+Kconfig); `imply` sets a default only.  Resolution is an iterative fixpoint so
+forward references and select chains settle.
 """
 
 import os
@@ -594,12 +595,14 @@ class Config(object):
                         return val
                 return "0"
             return ""
+        # select forces a bool target high - and it beats an explicit =n in the
+        # .config, exactly like real Kconfig (a profile that selects X must not
+        # be silently weakened by a stale "X=n" line in the defconfig).
+        if typ == BOOL and self.forced.get(s.name) == "y":
+            return "y"
         # user override wins when the symbol is visible
         if s.name in self.user:
             return self.user[s.name]
-        # select forces a bool target high
-        if typ == BOOL and self.forced.get(s.name) == "y":
-            return "y"
         # first satisfied default
         for val, cond in s.defaults:
             if cond is None or self.eval_bool(cond):

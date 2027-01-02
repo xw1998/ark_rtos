@@ -12,6 +12,67 @@
  * reaches, so the whole product sees one set of values.  Every macro in
  * the generated file is #ifndef-guarded, so a -D on the compiler command
  * line still wins. */
+/* T149 粗粒度 Linux 兼容全档（ARKRTOS_USE_LINUX_COMPAT）。
+ *
+ * 用户只给一条 -DARKRTOS_USE_LINUX_COMPAT=1（或 Kconfig 里一个开关）就要拿到
+ * 完整 Linux 兼容面：下面把全部 18 个子开关在吃 autoconf.h **之前**强制展开
+ * 成 1。必须赶在 autoconf 之前，而且必须在**最早**吃 autoconf.h 的头里：本文件
+ * 是那条最早的路（arkrtos_arch.h -> arkrtos_types.h -> 这里）。最初把它写在
+ * arkrtos_features.h 里，实测被 config.h 的包含链绕过——arch.h 先经本文件吃
+ * 了 autoconf.h，子开关已经被 `#ifndef ... 0` 钉死，features.h 里的展开
+ * 整段失效（QEMU LA64 实测：COMPAT=1 编出来的镜像与未开 DYNLOAD 的线程档
+ * 逐字节同大）。
+ *
+ * 这里必须用 `#undef` + `#define` 而不是 `#ifndef` 守卫：板级头
+ * （arkrtos_board_config.h）先于本文件被包含，它用 `#ifndef` 把
+ * ARKRTOS_USE_PAGING_DEMAND 与 ARKRTOS_USE_LWIP 钉成 0 —— 用 `#ifndef` 展开
+ * 时这两条会被静默跳过，features.h 的四条 `#error`（FORK/COW/FILEMAP/MPROTECT
+ * 要 DEMAND、SOCKET 要 LWIP）当场报错（fork_gate 的 compat-expansion 静态检查
+ * 实测抓到过）。`#undef` 的语义与 Kconfig 的 select 一致：select 压过 defconfig
+ * 的显式 n，所以 COMPAT=1 时 18 个子开关一律为 1；要让某个子功能关着就别用
+ * COMPAT，回到细粒度子开关。
+ *
+ * 只展开子开关；ARKRTOS_USE_ELF / LINUX_ABI / PAGING / PRIV 这些板级能力仍由
+ * 板级头给（QEMU LA64 板级默认就有），缺 LINUX_ABI 时 features.h 的 #error 会报。 */
+#if defined(ARKRTOS_USE_LINUX_COMPAT) && (ARKRTOS_USE_LINUX_COMPAT == 1)
+#undef  ARKRTOS_USE_LINUX_FORK
+#define ARKRTOS_USE_LINUX_FORK       1
+#undef  ARKRTOS_USE_LINUX_THREAD
+#define ARKRTOS_USE_LINUX_THREAD     1
+#undef  ARKRTOS_USE_LINUX_FUTEX
+#define ARKRTOS_USE_LINUX_FUTEX      1
+#undef  ARKRTOS_USE_LINUX_SELECT
+#define ARKRTOS_USE_LINUX_SELECT     1
+#undef  ARKRTOS_USE_LINUX_SOCKET
+#define ARKRTOS_USE_LINUX_SOCKET     1
+#undef  ARKRTOS_USE_LWIP
+#define ARKRTOS_USE_LWIP             1
+#undef  ARKRTOS_USE_LINUX_SCHED
+#define ARKRTOS_USE_LINUX_SCHED      1
+#undef  ARKRTOS_USE_SCHED_DEADLINE
+#define ARKRTOS_USE_SCHED_DEADLINE   1
+#undef  ARKRTOS_USE_LINUX_SIGIO
+#define ARKRTOS_USE_LINUX_SIGIO      1
+#undef  ARKRTOS_USE_PAGING_DEMAND
+#define ARKRTOS_USE_PAGING_DEMAND    1
+#undef  ARKRTOS_USE_PAGING_COW
+#define ARKRTOS_USE_PAGING_COW       1
+#undef  ARKRTOS_USE_PAGING_SHM
+#define ARKRTOS_USE_PAGING_SHM       1
+#undef  ARKRTOS_USE_PAGING_FILEMAP
+#define ARKRTOS_USE_PAGING_FILEMAP   1
+#undef  ARKRTOS_USE_PAGING_MPROTECT
+#define ARKRTOS_USE_PAGING_MPROTECT  1
+#undef  ARKRTOS_USE_DYNLOAD
+#define ARKRTOS_USE_DYNLOAD          1
+#undef  ARKRTOS_USE_PAGING_FRAMES
+#define ARKRTOS_USE_PAGING_FRAMES    1
+#undef  ARKRTOS_USE_PAGING_PAGES
+#define ARKRTOS_USE_PAGING_PAGES     1
+#undef  ARKRTOS_USE_EXIT_CODE
+#define ARKRTOS_USE_EXIT_CODE        1
+#endif
+
 #include <arkrtos_autoconf.h>
 
 /* On LP64 targets (e.g. LoongArch64) `long` is 64 bits, so `uint32` cannot be

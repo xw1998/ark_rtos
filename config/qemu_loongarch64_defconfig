@@ -45,7 +45,8 @@ ARKRTOS_FS_NAME_MAX=64
 ARKRTOS_USE_PAGING=y
 ARKRTOS_USE_PAGING_FRAMES=y
 ARKRTOS_USE_PAGING_PAGES=y
-ARKRTOS_USE_PAGING_DEMAND=n
+# PAGING_DEMAND 留默认 n（不显式写 =n）：T149 的 COMPAT 档用 select 拉高它，
+# 写死 =n 会与档冲突（genboard 的 defconfig 存活校验会判红）。
 ARKRTOS_USE_PAGING_ASID=n
 ARKRTOS_USE_PRIV=y
 
@@ -78,6 +79,8 @@ ARKRTOS_USE_FDT_OVERLAY=y
 # -------------------------------------------------------- executables
 ARKRTOS_USE_ELF=y
 ARKRTOS_USE_LINUX_ABI=y
+# T149 粗粒度兼容全档：置 y 一个开关拿到整套 Linux ABI 子档（默认 n）。
+ARKRTOS_USE_LINUX_COMPAT=n
 ARKRTOS_USE_EXIT_CODE=y
 ARKRTOS_USE_MODLOAD=y
 ARKRTOS_USE_APPPACK=n
@@ -104,7 +107,8 @@ ARKRTOS_USE_SOFTBUS=y
 ARKRTOS_USE_BUS_UART=n
 ARKRTOS_USE_MINIAPP=n
 ARKRTOS_USE_POSIX=n
-ARKRTOS_USE_LWIP=n
+# LWIP 留默认 n（不显式写 =n）：COMPAT 档 select 它（SOCKET 依赖）。
+
 
 # ----------------------------------------------------------- reliability
 ARKRTOS_USE_STACK_GUARD=y

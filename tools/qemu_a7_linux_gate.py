@@ -53,11 +53,22 @@ Linux 系统调用 → 退出码回收」这条整链路跑通。这一档（`LX
     时按 `#ifndef` 覆盖口优先。
   - `len_expected` = 构建产物 `$(BUILD)/linux_hello_arm.elf` 的真实字节数。
 
+另有两份独立夹具（各自一份 ELF，挂了不遮住 hello 的读数）：
+  - `linux_signal_arm.c`（`[SIG]` 前缀）：rt_sigaction / kill / handler /
+    rt_sigreturn / 默认动作，21 条 check + 嵌套深度 2 + exit 138 / bysig=1；
+  - `linux_compat_arm.c`（`[CMP]` 前缀，T149）：Linux ARM EABI 兼容面 102 条
+    check（逐条计数 + 10 条必现锚点）—— 身份/系统信息、时钟与睡眠、
+    brk/mmap2/mprotect/munmap、文件与目录（openat/statx/getdents64/dup3/
+    fcntl）、管道、getrandom、错误面与档位边界（clone/futex/pselect6
+    在 A7 LX 档未开开关时如实回 -ENOSYS），exit=0。
+
 边界
 ----
 - QEMU 是 L2 载体（`docs/验证载体分级.md`）。
 - 夹具是**静态** ELF：没有动态链接、fork、mmap 真语义、ARM sigcontext；
-  这些在 `docs/欠账盘点.md` 里单列，不在这一档判。
+  这些在 `docs/欠账盘点.md` 里单列，不在这一档判。`[CMP]` 夹具里的
+  clone/futex/pselect6 断言验的是「未开这些子开关时回 -ENOSYS」的档位边界，
+  不是它们在 A7 上可用。
 - 这一档强制 `PAGING=1`：ELF 窗口 VA 只被分页后端映射；无分页时写窗口就是
   写空洞（数据中止）。`PAGING=1` 与 `MMU_PER_TASK=1` 互斥，故 MMU=0。
 
@@ -88,6 +99,7 @@ BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_lx")
 ELF_REL = os.path.join(BUILD_REL, "ark_imx6ull_kernel.elf")
 FIXTURE_REL = os.path.join(BUILD_REL, "linux_hello_arm.elf")
 SIG_FIXTURE_REL = os.path.join(BUILD_REL, "linux_signal_arm.elf")
+CMP_FIXTURE_REL = os.path.join(BUILD_REL, "linux_compat_arm.elf")
 
 BOARD_HDR = os.path.join("board", "imx6ull_100ask", "arkrtos_board_config.h")
 
@@ -106,6 +118,13 @@ SIG_CHECKS = 21
 
 # 自检用的信号夹具长度（真实构建后由 main 换成实际字节数；自检只关心「对得上」）。
 SIG_FIXTURE_LEN = 69132
+
+# 第三份夹具（linux_compat_arm.c，T149）：Linux ARM EABI 兼容面的 check 条数。
+# 每条 check() 一行 `[CMP] <name> = <got> ok`；少一条就是考题被悄悄删了，
+# 宁可红也不许它过。
+CMP_CHECKS = 102
+# 自检用的兼容面夹具长度（真实构建后由 main 换成实际字节数）。
+CMP_FIXTURE_LEN = 12792
 
 # ELF 头第一段的第一条指令的默认值（自检用）。
 # 真实构建后由 ELF 首段读出第一个字覆盖
@@ -255,10 +274,11 @@ def _elf_word_at_va(path, va):
             return struct.unpack_from("<I", data, p_offset + (va - p_vaddr))[0]
     return None
 
-def judge(text, geo, expect_len, sig_len=None):
+def judge(text, geo, expect_len, sig_len=None, cmp_len=None):
     """判串口文本。返回问题列表（空 = 全中）。被自检复用。
 
-    expect_len 为夹具 ELF 的真实字节数（自检用固定值）。
+    expect_len 为夹具 ELF 的真实字节数（自检用固定值）；sig_len / cmp_len
+    同理，分别是信号夹具与兼容面夹具（T149）的字节数。
     """
     problems = []
 
@@ -483,6 +503,73 @@ def judge(text, geo, expect_len, sig_len=None):
                 problems.append("[SIG] done bysig=%s != 1（默认动作没记「被信号杀死」，"
                                 "wait4 会把它报成 WIFEXITED）" % m[5])
 
+    # --- 10) 兼容面夹具（第三份 ELF，T149）：身份/系统信息、时钟与睡眠、
+    # brk/mmap2/mprotect、文件/目录、管道、随机、错误面与档位边界。
+    # 逐条计数 + 锚点 + 坏样本自检三重对账。
+    if cmp_len is None:
+        problems.append("兼容面夹具长度未提供（调用方漏传 cmp_len）")
+    else:
+        m, n = _one(r"\[CMP\] write rc=(-?\d+) len=(\d+)", text)
+        if n != 1:
+            problems.append("`[CMP] write` 行数 %d != 1（兼容面夹具没写进 ramfs）" % n)
+        else:
+            if int(m[0]) != 0:
+                problems.append("[CMP] write rc=%s != 0" % m[0])
+            if int(m[1]) != cmp_len:
+                problems.append("[CMP] write len=%s != %d（兼容面夹具被截断或变了）"
+                                % (m[1], cmp_len))
+
+        m, n = _one(r"\[CMP\] exec rc=(-?\d+)", text)
+        if n != 1:
+            problems.append("`[CMP] exec` 行数 %d != 1" % n)
+        elif int(m) != 0:
+            problems.append("[CMP] exec rc=%s != 0" % m)
+
+        if "[CMP] start on Linux ARM EABI" not in text:
+            problems.append("缺 `[CMP] start on Linux ARM EABI`（第三份夹具没跑起来）")
+
+        n_ok = len(re.findall(r"^\[CMP\] [^\n]* = -?\d+ ok$", text, re.M))
+        if n_ok != CMP_CHECKS:
+            problems.append("[CMP] ok 行数 %d != %d（兼容面夹具的判据少了或没全过）"
+                            % (n_ok, CMP_CHECKS))
+        if re.search(r"^\[CMP\] [^\n]*FAIL", text, re.M) is not None:
+            mf = re.search(r"^\[CMP\] [^\n]*FAIL[^\n]*", text, re.M)
+            problems.append("兼容面夹具报了 FAIL：%s" % mf.group(0)[:100])
+
+        # 逐条锚点：只比总条数时「少一条 A、多一条 B」仍能凑出同一个数。
+        for line in (
+            "[CMP] uname sysname is ArkRTOS = 1 ok",
+            "[CMP] uname machine is armv7l = 1 ok",
+            "[CMP] read content matches = 1 ok",
+            "[CMP] statx size == 4 = 4 ok",
+            "[CMP] getdents sees ca and cb = 1 ok",
+            "[CMP] pipe content matches = 1 ok",
+            "[CMP] unknown nr 9999 == -ENOSYS = -38 ok",
+            "[CMP] clone (fork tier off) == -ENOSYS = -38 ok",
+            "[CMP] futex (futex tier off) == -ENOSYS = -38 ok",
+            "[CMP] pselect6 (select tier off) == -ENOSYS = -38 ok",
+        ):
+            if len(re.findall("^" + re.escape(line) + "$", text, re.M)) != 1:
+                problems.append("缺 `%s`（兼容面锚点，逐条校验）" % line)
+
+        m, n = _one(r"\[CMP\] PASS compat checks all ok", text)
+        if n != 1:
+            problems.append("`[CMP] PASS` 行数 %d != 1（兼容面夹具未全绿或重复）" % n)
+
+        m, n = _one(r"\[CMP\] done waitms=(\d+) running=(\d+) task=(\d+) "
+                    r"exit_set=(\d+) exit=(-?\d+)", text)
+        if n != 1:
+            problems.append("`[CMP] done` 行数 %d != 1" % n)
+        else:
+            if int(m[1]) != 0:
+                problems.append("[CMP] done running=%s != 0（兼容面夹具没退出）" % m[1])
+            if int(m[2]) <= 0:
+                problems.append("[CMP] done task=%s <= 0" % m[2])
+            if int(m[3]) != 1:
+                problems.append("[CMP] done exit_set=0（兼容面夹具的退出码没被回收）")
+            if int(m[4]) != 0:
+                problems.append("[CMP] done exit=%s != 0（兼容面夹具退出码非 0）" % m[4])
+
     return problems
 
 
@@ -541,6 +628,20 @@ def _synthetic(geo, expect_len, **kw):
     sig_exit_set = kw.get("sig_exit_set", 1)
     sig_exit = kw.get("sig_exit", 138)
     sig_bysig = kw.get("sig_bysig", 1)
+    # 兼容面夹具（第三份 ELF，T149）
+    cmp_len = kw.get("cmp_len", CMP_FIXTURE_LEN)
+    cmp_write_rc = kw.get("cmp_write_rc", 0)
+    cmp_exec_rc = kw.get("cmp_exec_rc", 0)
+    n_cmp_start = kw.get("n_cmp_start", 1)
+    n_cmp_ok = kw.get("n_cmp_ok", CMP_CHECKS)
+    cmp_fail = kw.get("cmp_fail", False)
+    n_cmp_pass = kw.get("n_cmp_pass", 1)
+    n_cmp_done = kw.get("n_cmp_done", 1)
+    cmp_running = kw.get("cmp_running", 0)
+    cmp_task = kw.get("cmp_task", 9)
+    cmp_exit_set = kw.get("cmp_exit_set", 1)
+    cmp_exit = kw.get("cmp_exit", 0)
+    cmp_machine = kw.get("cmp_machine", "armv7l")
 
     lines = []
     if banner:
@@ -593,6 +694,35 @@ def _synthetic(geo, expect_len, **kw):
         lines.append("[SIG] done waitms=0 running=%d task=%d exit_set=%d "
                      "exit=%d bysig=%d" % (sig_running, sig_task, sig_exit_set,
                                            sig_exit, sig_bysig))
+    # 兼容面夹具：write -> start -> 锚点 + 其余 check -> PASS -> done
+    lines.append("[CMP] write rc=%d len=%d" % (cmp_write_rc, cmp_len))
+    lines.append("[CMP] exec rc=%d" % cmp_exec_rc)
+    for _ in range(n_cmp_start):
+        lines.append("[CMP] start on Linux ARM EABI")
+    anchors = [
+        "uname sysname is ArkRTOS = 1 ok",
+        "uname machine is %s = 1 ok" % cmp_machine,
+        "read content matches = 1 ok",
+        "statx size == 4 = 4 ok",
+        "getdents sees ca and cb = 1 ok",
+        "pipe content matches = 1 ok",
+        "unknown nr 9999 == -ENOSYS = -38 ok",
+        "clone (fork tier off) == -ENOSYS = -38 ok",
+        "futex (futex tier off) == -ENOSYS = -38 ok",
+        "pselect6 (select tier off) == -ENOSYS = -38 ok",
+    ]
+    for i in range(n_cmp_ok):
+        if i < len(anchors):
+            lines.append("[CMP] " + anchors[i])
+        else:
+            lines.append("[CMP] check-%d = 1 ok" % i)
+    if cmp_fail:
+        lines.append("[CMP] check-x = 1 FAIL (want 0)")
+    for _ in range(n_cmp_pass):
+        lines.append("[CMP] PASS compat checks all ok")
+    for _ in range(n_cmp_done):
+        lines.append("[CMP] done waitms=50 running=%d task=%d exit_set=%d exit=%d"
+                     % (cmp_running, cmp_task, cmp_exit_set, cmp_exit))
     return "\n".join(lines) + "\n"
 
 
@@ -605,9 +735,10 @@ def self_check():
     expect_len = 67712
 
     good = _synthetic(geo, expect_len)
-    if judge(good, geo, expect_len, SIG_FIXTURE_LEN):
+    if judge(good, geo, expect_len, SIG_FIXTURE_LEN, CMP_FIXTURE_LEN):
         bad("self-check: 好日志被判 FAIL，判定写反了（%s）"
-            % "; ".join(judge(good, geo, expect_len, SIG_FIXTURE_LEN)))
+            % "; ".join(judge(good, geo, expect_len, SIG_FIXTURE_LEN,
+                              CMP_FIXTURE_LEN)))
         return False
 
     cases = [
@@ -662,12 +793,24 @@ def self_check():
         ("信号退出码没回收", _synthetic(geo, expect_len, sig_exit_set=0)),
         ("信号退出码不是 138", _synthetic(geo, expect_len, sig_exit=10)),
         ("没记「被信号杀死」", _synthetic(geo, expect_len, sig_bysig=0)),
+        ("缺兼容面夹具块", _synthetic(geo, expect_len, n_cmp_start=0)),
+        ("兼容面夹具写失败", _synthetic(geo, expect_len, cmp_write_rc=-5)),
+        ("兼容面夹具写截断", _synthetic(geo, expect_len, cmp_len=65536)),
+        ("兼容面夹具装载失败", _synthetic(geo, expect_len, cmp_exec_rc=-1)),
+        ("兼容面 check 少一条", _synthetic(geo, expect_len, n_cmp_ok=CMP_CHECKS - 1)),
+        ("兼容面 check 报 FAIL", _synthetic(geo, expect_len, cmp_fail=True)),
+        ("缺兼容面 PASS", _synthetic(geo, expect_len, n_cmp_pass=0)),
+        ("兼容面夹具没退出", _synthetic(geo, expect_len, cmp_running=1)),
+        ("兼容面退出码没回收", _synthetic(geo, expect_len, cmp_exit_set=0)),
+        ("兼容面退出码非 0", _synthetic(geo, expect_len, cmp_exit=1)),
+        ("兼容面机器名锚点被改", _synthetic(geo, expect_len, cmp_machine="armv6l")),
     ]
     caught = sum(1 for _, text in cases
-                 if judge(text, geo, expect_len, SIG_FIXTURE_LEN))
+                 if judge(text, geo, expect_len, SIG_FIXTURE_LEN, CMP_FIXTURE_LEN))
     if caught != len(cases):
         missing = [n for n, text in cases
-                   if not judge(text, geo, expect_len, SIG_FIXTURE_LEN)]
+                   if not judge(text, geo, expect_len, SIG_FIXTURE_LEN,
+                                CMP_FIXTURE_LEN)]
         bad("self-check: 只抓住 %d/%d 类退化，漏：%s"
             % (caught, len(cases), ", ".join(missing)))
         return False
@@ -686,26 +829,31 @@ def build(toolchain, outdir):
                        timeout=1800)
     if r.returncode != 0:
         bad("build failed: %s" % r.stdout.decode("utf-8", "replace")[-500:])
-        return None, None
+        return None, None, None, None
     elf = os.path.join(ROOT, ELF_REL)
     fixture = os.path.join(ROOT, FIXTURE_REL)
     if not os.path.isfile(elf):
         bad("build 没产出 %s" % ELF_REL)
-        return None, None
+        return None, None, None, None
     if not os.path.isfile(fixture):
         bad("build 没产出夹具 %s" % FIXTURE_REL)
-        return None, None
+        return None, None, None, None
     expect_len = os.path.getsize(fixture)
     sig_fixture = os.path.join(ROOT, SIG_FIXTURE_REL)
     if not os.path.isfile(sig_fixture):
         bad("build 没产出信号夹具 %s" % SIG_FIXTURE_REL)
-        return None, None
+        return None, None, None, None
     expect_sig_len = os.path.getsize(sig_fixture)
+    cmp_fixture = os.path.join(ROOT, CMP_FIXTURE_REL)
+    if not os.path.isfile(cmp_fixture):
+        bad("build 没产出兼容面夹具 %s" % CMP_FIXTURE_REL)
+        return None, None, None, None
+    expect_cmp_len = os.path.getsize(cmp_fixture)
     # -kernel 只吃裸文件名：含中文的绝对路径 QEMU 打不开，所以拷进临时目录跑。
     name = "ark_imx6ull_kernel_lx.elf"
     dst = os.path.join(outdir, name)
     shutil.copyfile(elf, dst)
-    return dst, expect_len, expect_sig_len
+    return dst, expect_len, expect_sig_len, expect_cmp_len
 
 
 def _norm(raw):
@@ -757,7 +905,7 @@ def main(argv):
 
     outdir = tempfile.mkdtemp(prefix="imx6ul_a7_linux_")
     try:
-        elf, expect_len, expect_sig_len = build(toolchain, outdir)
+        elf, expect_len, expect_sig_len, expect_cmp_len = build(toolchain, outdir)
         if not elf:
             print("\nQEMU-A7-LINUX-GATE FAIL (build)")
             return 1
@@ -770,7 +918,7 @@ def main(argv):
             return 1
         ELX_FIRST_INSN = fw
         txt = run_qemu(qemu, outdir)
-        problems = judge(txt, geo, expect_len, expect_sig_len)
+        problems = judge(txt, geo, expect_len, expect_sig_len, expect_cmp_len)
         if problems:
             bad("serial reading: %s | got: %r"
                 % ("; ".join(problems), txt[-800:]))
@@ -779,9 +927,11 @@ def main(argv):
         ok("ELF exec (len=%d) -> bind space -> user-mode svc (hello/uname/PASS) "
            "-> exit reclaimed (exit=0), win VA=0x%08X sp=0x%08X 4K-page walk ok; "
            "signal fixture (len=%d): %d checks + nested depth 2 + default action "
-           "(exit=138, bysig=1) on %s"
+           "(exit=138, bysig=1); compat fixture (len=%d): %d checks "
+           "(identity/time/memory/files/dirs/pipe/random/errors + tier boundary) "
+           "exit=0 on %s"
            % (expect_len, geo["win_base"], geo["sp_expected"], expect_sig_len,
-              SIG_CHECKS, MACHINE))
+              SIG_CHECKS, expect_cmp_len, CMP_CHECKS, MACHINE))
     finally:
         if args.keep:
             print("run dir kept: %s" % outdir)

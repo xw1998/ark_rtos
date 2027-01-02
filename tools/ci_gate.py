@@ -3227,6 +3227,9 @@ def check_fork():
          handler 在下一次系统调用返回前被调用；
       E. 解析器自检：九种坏日志（去 PASS、改退出码、插 FAIL、少一条 check、
          父子 pid 相同、去 exec rc=0、阻塞读数坏、读端坏、SIGCHLD 坏）必须判红。
+      F. T149 粗粒度 compat 档（ARKRTOS_USE_LINUX_COMPAT）：只给一条 -D 时
+         18 个子开关由预处理静态证据全展开成 1（含 DYNLOAD、DYN_DEMO=0，
+         默认档全 0），且该档 QEMU 实跑与细粒度 thread 档同为 310 条 check。
 
     覆盖：fork 返回值分流 / 地址空间复制 / 退出码经 wait4 回收 / 记账消耗 /
 参数拒绝 / **阻塞 wait4** / **每进程 fd 表** / **共享管道对象的引用计数** /
@@ -3243,7 +3246,10 @@ def check_fork():
            "+futex / +filemap / +mprotect / +select / +socket / +thread / +appq), "
            "[fork] checks 79/84/92/179/199/210/226/274/310/322 all ok + child pid != "
            "parent + exit code 0 with hello/FS readings intact / parser self-check "
-           "per tier (bad shapes incl. COW-only ones judged red)")
+           "per tier (bad shapes incl. COW-only ones judged red) / coarse "
+           "ARKRTOS_USE_LINUX_COMPAT tier: one -D expands 18 sub-switches "
+           "(DYNLOAD on, DYN_DEMO=0, default all 0) and its QEMU run matches the "
+           "thread tier's 310 checks")
     else:
         fail("fork", "%s（完整输出：%s）" % (txt[-320:], _dump_log("fork_gate", txt)))
 

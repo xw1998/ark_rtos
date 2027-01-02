@@ -51,7 +51,7 @@
 #if (ARKRTOS_USE_USHELL_ISO == 1)
 #include "ushell_iso_blob.h"
 #endif
-#if (ARKRTOS_USE_DYNLOAD == 1)
+#if (ARKRTOS_USE_DYN_DEMO == 1)
 #include "ld_ark_blob.h"
 #include "libanswer_blob.h"
 #include "dynmain_blob.h"
@@ -93,7 +93,7 @@
 /* 反例文件：与 hello 同一份内容，只是末尾 tag 的最后一个字节被翻过。 */
 #define DEMO_BAD_PATH       "/mnt/ram/hello_tampered"
 #endif
-#if (ARKRTOS_USE_DYNLOAD == 1)
+#if (ARKRTOS_USE_DYN_DEMO == 1)
 /* 动态链接这一组的四个文件：ld.so 与库是 ld.so 自己去 /mnt/ram/ 读的，
  * 主程序才是内核 exec 的那个（它的 PT_INTERP 指向 /mnt/ram/ld-ark.so）。 */
 #define DYN_LDSO_PATH       "/mnt/ram/ld-ark.so"
@@ -259,7 +259,7 @@ static int32 demo_running(void)
     return arkrtos_elf_running_in(s_tracked_space);
 }
 
-#if (ARKRTOS_USE_DYNLOAD == 1)
+#if (ARKRTOS_USE_DYN_DEMO == 1)
 /* 静态读数只在动态装载那一段用（打印 dynamic/interp 字段），换个档就不编。 */
 static int32 demo_info(arkrtos_elf_info_t *out)
 {
@@ -276,7 +276,7 @@ static int32 demo_result(arkrtos_elf_info_t *out)
 }
 #endif
 
-#if (ARKRTOS_USE_DYNLOAD == 1)
+#if (ARKRTOS_USE_DYN_DEMO == 1)
 /* 写一个动态链接夹具文件。与 hello 那条路同一个 VFS 写口，同样退让重试，
  * 失败就明确报"没等到"，不静默跳过。 */
 static int32 dyn_write(const char *path, const unsigned char *blob, uint32 len)
@@ -364,7 +364,7 @@ static void dyn_run(const char *path, const char *name)
 #endif
     demo_puts("\n");
 }
-#endif /* ARKRTOS_USE_DYNLOAD */
+#endif /* ARKRTOS_USE_DYN_DEMO */
 
 #if (ARKRTOS_USE_USHELL_ISO == 1)
 /* 隔离执行演示（SEC-G08）：把 ushell_iso.elf 写进 ramfs 再走正常装载路径
@@ -1243,7 +1243,7 @@ static void task_elf_demo(void)
     }
 #endif
 
-#if (ARKRTOS_USE_DYNLOAD == 1)
+#if (ARKRTOS_USE_DYN_DEMO == 1)
     /* Linux 动态链接（PT_INTERP + ld.so）的现场证据：同一台板、同一条装载
      * 路径，exec 一个 PT_INTERP 指向 /mnt/ram/ld-ark.so 的程序。内核应该
      * 先把解释器装到 0x02100000、把入口换成 ld.so，ld.so 再自己 mmap 装库、

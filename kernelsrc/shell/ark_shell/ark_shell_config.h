@@ -7,6 +7,10 @@
 #ifndef ARK_SHELL_CONFIG_H
 #define ARK_SHELL_CONFIG_H
 
+/* 先经 arkrtos_types.h 吃 autoconf：粗粒度 Linux 兼容全档（T149）的子开关
+ * 展开块在那里、必须赶在 autoconf 的 #ifndef ... 0 之前；shell 的翻译单元
+ * 最早包含的是本文件，所以这里也得走同一条路。 */
+#include <arkrtos_types.h>
 /* Pull the generated Kconfig header so a Kconfig override reaches this file.
  * Every default below is #ifndef-guarded, so an absent header changes nothing. */
 #include <arkrtos_autoconf.h>

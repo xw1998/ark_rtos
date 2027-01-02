@@ -222,6 +222,13 @@
  * U-8：本板打开退出码通道（hello.elf 用 argc 当退出码，exec 打印的读数
  * 与程序自己打印的 argc 互为对证）。
  *
+ * T149 粗粒度 Linux 兼容全档（ARKRTOS_USE_LINUX_COMPAT）：一个开关拿整套
+ * Linux ABI 子档（fork/线程/futex/select/socket+lwIP/sched/SIGIO/按需缺页/
+ * COW/共享页/文件映射/mprotect/动态链接）。Kconfig 侧由该符号的 select 把
+ * 子符号一起拉高；C 侧 arkrtos_features.h 在吃 autoconf 之前做同一份展开，
+ * 所以这里只渲染这一个宏。写成 guard：命令行 -DARKRTOS_USE_LINUX_COMPAT=1
+ * 仍可压过板级取值（EXTRA_CFLAGS 那条路），默认档仍是 0、镜像零变化。
+ *
  * VxWorks 式可下载模块与上面的 ELF 装载器并列，不是替代关系。模块区是
  * 内核 .bss 里的一块静态缓冲，不用 heap；地址由链接器决定。代价写清楚：
  * 模块跑 PLV0，等于放弃 PLV3 隔离。
@@ -247,6 +254,9 @@
 #define ARKRTOS_USE_ELF              1
 #undef  ARKRTOS_USE_LINUX_ABI
 #define ARKRTOS_USE_LINUX_ABI        1
+#ifndef ARKRTOS_USE_LINUX_COMPAT
+#define ARKRTOS_USE_LINUX_COMPAT     0
+#endif
 #ifndef ARKRTOS_LINUX_ABI_SYSSTAT
 #define ARKRTOS_LINUX_ABI_SYSSTAT    0
 #endif

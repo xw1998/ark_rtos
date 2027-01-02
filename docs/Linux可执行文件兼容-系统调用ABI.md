@@ -2830,6 +2830,37 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
   `-EINVAL`（与 U-29 之前逐位相同）、`F_SETFL` 忽略 `O_ASYNC`、`owner` 槽与
   `lx_async_notify_pipe` 全不编译；开档实测是**十档共用的 `[sio]` 24 条读数**与宿主
   `linuxabisigio` 档的 44 条断言。
+- `ARKRTOS_USE_LINUX_COMPAT`（T149 粗粒度全档），默认 **0**，`depends on
+  ARKRTOS_USE_LINUX_ABI`，Kconfig 里 `select` 18 个子开关（FORK / THREAD / FUTEX /
+  SELECT / SOCKET / LWIP / SCHED / SCHED_DEADLINE / SIGIO / PAGING_DEMAND / COW /
+  SHM / FILEMAP / MPROTECT / DYNLOAD / FRAMES / PAGES / EXIT_CODE）。两条路径同源：
+  - **Kconfig 路径**：`select` 压过 defconfig 的显式 `=n`（`tools/kconfig/kconfig.py`
+    的 `_compute` 里 forced 先于 user，本轮修的）；`genboard.py` 在板级头里给
+    COMPAT 一个 `#ifndef` 守卫。
+  - **非 Kconfig 路径**：`-DARKRTOS_USE_LINUX_COMPAT=1` 由 `kernelsrc/include/arkrtos_types.h`
+    在 `arkrtos_autoconf.h` **之前**把 18 个子开关 `#undef` + `#define 1` 强制展开。
+    必须赶在 autoconf 之前（写在 features.h 里会被 arch.h → types.h → autoconf 的
+    `#ifndef ... 0` 钉死，实测失效）；必须用 `#undef` 而不是 `#ifndef`：板级头先被
+    包含、用 `#ifndef` 把 `PAGING_DEMAND` 与 `LWIP` 钉成 0，`#ifndef` 展开会静默跳过，
+    features.h 的四条 `#error`（FORK/COW/FILEMAP/MPROTECT 要 DEMAND、SOCKET 要 LWIP）
+    当场报错——`fork_gate` 的 `compat-expansion` 静态检查抓到过。COMPAT=1 时 18 个
+    一律为 1（与 select 语义一致）；要留某个子功能关着就别用 COMPAT，回细粒度子开关。
+  - **QEMU LA64 Makefile 镜像**：`EXTRA_CFLAGS` 里看到 COMPAT=1 时把 14 个子开关
+    （不含 DYNLOAD）写回 `EXTRA_CFLAGS`，让基于 `findstring` 的源清单/夹具条件
+    （LWIP 源、`LXFORK_DEFS` 等）生效。Kconfig/defconfig 路径对 Makefile 源清单无效
+    是既有限制（所有子开关都如此，仅 `EXTRA_CFLAGS` 生效）。
+  - **DYNLOAD 解耦**：`ARKRTOS_USE_DYNLOAD`（内核动态链接能力）与
+    `ARKRTOS_USE_DYN_DEMO`（`elf_demo.c` 的 `[dyn]` 演示段 + 5 份夹具 blob，约 160 KB）
+    拆成两个宏。`DYN_DEMO` 默认 0，只在 `EXTRA_CFLAGS` 显式含 `-DARKRTOS_USE_DYNLOAD=1`
+    时由 Makefile 定义（`ARK_DYN_ON` / `DYN_DEMO_DEF`）。原因：QEMU LA64 的
+    `KERNEL_SIZE=1 MB` 窗口放不下「全部子档 + 160 KB 夹具」（实测链接溢出 125,504 B），
+    粗粒度档只该开内核能力。COMPAT 镜像实测 `__text_end=0x3168F0`（余 38,672 B），
+    QEMU 实跑与细粒度第 9 档（thread）同为 310 条 check 全 ok、`[dyn]` 行 0 条。
+  - **门禁**：`tools/fork_gate.py` 在十档之外另跑一档 compat（只给
+    `-DARKRTOS_USE_LINUX_COMPAT=1 -DARKRTOS_LA64_COW_TRACE=1`，期望与 thread 档
+    同为 310 条），另加 `compat-expansion` 静态检查（预处理查 COMPAT=1 时 18 个
+    子开关全 1（含 LWIP/DEMAND/DYNLOAD）、`DYN_DEMO=0`；默认档 15 个可选子开关全 0，
+    FRAMES/PAGES/EXIT_CODE 是板级默认 1 的能力位）。
 - `arkrtos_autoconf.h` 由 `tools/kconfig/genconfig.py` 从 `config/arkrtos_defconfig`
   生成，新增 Kconfig 项后必须重跑一次，否则默认档读数里看不到这个开关。
 
@@ -2866,7 +2897,7 @@ socket 这一层是**两侧都有读数**的：宿主侧是 `tools/coverage_gate
 **第八档**（`-DARKRTOS_USE_LINUX_SELECT=1 -DARKRTOS_USE_LINUX_SOCKET=1 -DARKRTOS_USE_LWIP=1`），
 QEMU LA64 上 242 条 check 全 `ok` + `exit code 0`。
 
-fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**71 项**；fork / fork+COW / fork+COW+SHM / fork+COW+SHM+futex / fork+COW+SHM+futex+filemap / fork+COW+SHM+futex+filemap+mprotect / fork+COW+SHM+futex+filemap+mprotect+select / fork+COW+SHM+futex+filemap+mprotect+select+socket / fork+COW+SHM+futex+filemap+mprotect+select+socket+thread / fork+COW+SHM+futex+filemap+mprotect+select+socket+thread+appq **十档各跑一遍**，所以 build / qemu-readout / parser-selfcheck 各出现十次、compile-on 十次；再加十档共用的 `default-off` / `off-zero-symbols` / `off-zero-port` / `board-switch` / `restore-default` 五道，与九档各自的 `kconfig-wired-<档>` / `features-guard-<档>` / `default-off-<档>` 三件套二十七道，合计 71 项）：
+fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**75 项**；fork / fork+COW / fork+COW+SHM / fork+COW+SHM+futex / fork+COW+SHM+futex+filemap / fork+COW+SHM+futex+filemap+mprotect / fork+COW+SHM+futex+filemap+mprotect+select / fork+COW+SHM+futex+filemap+mprotect+select+socket / fork+COW+SHM+futex+filemap+mprotect+select+socket+thread / fork+COW+SHM+futex+filemap+mprotect+select+socket+thread+appq **十档各跑一遍**，所以 build / qemu-readout / parser-selfcheck 各出现十次、compile-on 十次；再加十档共用的 `default-off` / `off-zero-symbols` / `off-zero-port` / `board-switch` / `restore-default` 五道，与九档各自的 `kconfig-wired-<档>` / `features-guard-<档>` / `default-off-<档>` 三件套二十七道，合计 71 项；T149 再加 `compat-expansion` 静态检查与 compat 档（只给 `-DARKRTOS_USE_LINUX_COMPAT=1`）的 build / qemu-readout / parser-selfcheck 三道，共 75 项）：
 
 上面这些 `[fork]` 常量都不含 `[sched]`（U-28，63 条）、`[sio]`（U-29 + U-31 + T88，46 条）、
 `[sigpre]`（T146 抢占投递调用点，6 条）与 `[pidns]`（T147，7 条）——四个前缀各自单独计数，十档都跑同一份夹具，所以「换档时整段消失」不会被当成正常。
@@ -2889,6 +2920,8 @@ fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**7
 | `qemu-readout`（socket 档） | fork+COW+SHM+futex+filemap+mprotect+select+socket：`[fork]` **242 条** check 全 `ok`；socket 段 48 条（语义 38 + U-30 的 dup 10）逐条校验（`127.0.0.1` 真 lwIP 回环上的 bind/listen/accept/connect/send/recv、名字查询、`SOL_SOCKET` 四条 option、非阻塞 `-EAGAIN`，含一条往返耗时回归门）；select / mprotect / filemap / SHM / COW / futex 的全部判据同时仍在 |
 | `qemu-readout`（thread 档） | fork+COW+SHM+futex+filemap+mprotect+select+socket+thread：`[fork]` **278 条** check 全 `ok`；线程段 36 条逐条校验（`clone(CLONE_THREAD)` 正负、两个 SETTID、`getpid`=tgid 且与夹具打出的父 pid 交叉相等、`gettid` 与父不同、`CLONE_SETTLS` 落 `$tp`、两栈不同址、父局部存活、`CHILD_CLEARTID` 清 0 + `FUTEX_WAIT` 被唤醒、四条参数门槛、线程后仍能 `fork`、线程发起与组长发起的 `exit_group` 各一条、U-32 的非组长 `execve == -EINVAL` 与组长 `execve == -ENOENT` 各一条）；socket 及以下各档判据同时仍在 |
 | `qemu-readout`（appq 档） | fork+…+thread+appq：`[fork]` **290 条** check 全 `ok`；配额段 12 条读数逐条校验（上限内 fork 与线程成、超限 fork 与超限线程回 `-11`、空间空闲时 fork 仍回 `-EAGAIN`、第三个线程回 `-11`、两个线程按 `CHILD_CLEARTID` + `FUTEX_WAIT` 归队、回收后立刻能再 fork、被阻塞的子进程被 `wait4` 真收走、退出码 3 照传），外加三行 `[appq]` 交叉证据（条数恰好 3、owner 同一个、上限读数 3）；thread 及以下各档判据同时仍在 |
+| `qemu-readout`（compat 档，T149） | 只给 `-DARKRTOS_USE_LINUX_COMPAT=1 -DARKRTOS_LA64_COW_TRACE=1`：`[fork]` **310 条** check 全 `ok`（与 thread 档同）、PASS 行与 `exit code 0` 都在、`[sigpre]` 6 条与 `[pidns]` 7 条全 ok、quota 段缺席；证明「一个开关 = 完整兼容面」 |
+| `compat-expansion`（T149） | 预处理查宏：COMPAT=1 时 18 个子开关全 1（含 LWIP / DEMAND / DYNLOAD）、`ARKRTOS_USE_DYN_DEMO=0`；默认档 15 个可选子开关全 0（FRAMES / PAGES / EXIT_CODE 板级默认 1） |
 | `parser-selfcheck` | 21 种坏日志必须判红（COW 档另加 4 种：位掩码丢一位、父写丢失、整类删光 copy 行、fork 时搬了字节；SHM 档再加 5 种：删光 `pg shm map` 行、共享写没被父看到、子看不到父的写、共享页起始非 0、缺映射成功读数；futex 档再加 11 种（第二档 8 种 + PI 与 robust 3 种）：WAIT 没被叫醒、唤醒者只看到一半（`bits=1`）、无等待者 WAKE 回 1、多时间片 WAIT 被打成 `-EFAULT`、多时间片没跨过时间片、位集被忽略（`bits=7` 变 3）、改挂没搬走等待者、超时没到期；filemap 档再加 3 种：写回没发生、写回把文件截短、私有映射的改动被落盘；mprotect 档再加 7 种：只读页读不回来、粒度退化成 8 KB、违规写没被拦住、违规写改了父页、状态字当成退出码、缺违规日志行、缺成功读数；select 档再加 8 种：空管道被报就绪、EOF 不报就绪、满管道仍报可写、`fd_set` 没清位、超时被重新计时、`exceptfds` 被上报、坏 fd 被放过、缺 select 读数；socket 档再加 6 种；线程档再加 10 种：rseq 的 tick 中止读数改成 0、rseq 的 tick 清指针读数改成 1、CLEARTID 没清 0、join 的 WAIT 没被唤醒、`SETTLS` 没落 `$tp`、线程 `getpid` 不等于 tgid、两栈同址、线程发起的 `exit_group` 码被改成组长的、缺 `clone(CLONE_THREAD)` 读数、非组长 `execve` 闸门丢失（读数从 `-22` 变 `-2`）；配额档再加 5 种：超限线程被放行、空间空闲时 fork 被放行、回收后起不来、子进程没被回收、缺 `[appq]` 日志。累计 fork 21 / cow 25 / shm 41 / futex 52 / filemap 56 / mprotect 63 / select 71 / socket 77 / thread 87 / appq 92 种；其中 `[sigpre]` 2 种（少一条读数、退出码从 42 改成 1）与 `[pidns]` 3 种（少一条读数、插一条 FAIL、`setns` 读数被改）十档都加） |
 | `default-off-shm` / `kconfig-wired-shm` / `features-guard-shm` | SHM 开关的三件套：autoconf 为 0、Kconfig 有 `depends on ARKRTOS_USE_PAGING_COW`、features.h 有对应 `#error`；`off-zero-port` 另核关档没有 `arkrtos_port_paging_map_shared` |
 | `default-off-futex` / `kconfig-wired-futex` / `features-guard-futex` | futex 开关的三件套：autoconf 为 0、Kconfig 有 `depends on ARKRTOS_USE_LINUX_ABI`、features.h 有对应 `#error` |

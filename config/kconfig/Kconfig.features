@@ -798,6 +798,51 @@ config ARKRTOS_USE_LINUX_ABI
 	  the two port entry points are not compiled, so the image is
 	  byte-for-byte what it was before this option existed.
 
+config ARKRTOS_USE_LINUX_COMPAT
+	bool "Coarse Linux compatibility profile (one switch for the full ABI set)"
+	depends on ARKRTOS_USE_LINUX_ABI
+	select ARKRTOS_USE_LINUX_FORK
+	select ARKRTOS_USE_LINUX_THREAD
+	select ARKRTOS_USE_LINUX_FUTEX
+	select ARKRTOS_USE_LINUX_SELECT
+	select ARKRTOS_USE_LINUX_SOCKET
+	select ARKRTOS_USE_LWIP
+	select ARKRTOS_USE_LINUX_SCHED
+	select ARKRTOS_USE_SCHED_DEADLINE
+	select ARKRTOS_USE_LINUX_SIGIO
+	select ARKRTOS_USE_PAGING_DEMAND
+	select ARKRTOS_USE_PAGING_COW
+	select ARKRTOS_USE_PAGING_SHM
+	select ARKRTOS_USE_PAGING_FILEMAP
+	select ARKRTOS_USE_PAGING_MPROTECT
+	select ARKRTOS_USE_DYNLOAD
+	select ARKRTOS_USE_PAGING_FRAMES
+	select ARKRTOS_USE_PAGING_PAGES
+	select ARKRTOS_USE_EXIT_CODE
+	help
+	  Coarse-grained profile for a complete Linux user-land on an MMU
+	  target: turning this one switch on enables every Linux ABI
+	  sub-feature (fork, threads, futex, select, socket + lwIP, sched,
+	  SIGIO, demand paging, COW, shared pages, file mapping, mprotect,
+	  dynamic linking) plus the prerequisites they need.
+
+	  The individual switches stay available for fine-grained builds and
+	  for the ten-tier QEMU fork gate (each tier proves that turning one
+	  more switch on adds exactly its checks, and that turning it off
+	  keeps the old -ENOSYS answers).  This profile is the shortcut for
+	  "just run a Linux program": one switch instead of a dozen.
+
+	  On the non-Kconfig path the same expansion happens in
+	  arkrtos_types.h (before arkrtos_autoconf.h) when
+	  -DARKRTOS_USE_LINUX_COMPAT=1 is given: all 18 sub-switches are
+	  forced to 1 with #undef, so board-header defaults of 0 (PAGING_DEMAND,
+	  LWIP) cannot silently cancel the profile - the same "select beats
+	  defconfig n" rule as the Kconfig path. The QEMU LA64 Makefile also
+	  mirrors the set into EXTRA_CFLAGS so source/fixture selection sees
+	  the same switches.
+
+	  Off (default) changes nothing.
+
 config ARKRTOS_LINUX_ABI_ARM_EABI
 	bool "ARM 32-bit EABI system call numbering (Cortex-A7 / i.MX6ULL)"
 	depends on ARKRTOS_USE_LINUX_ABI

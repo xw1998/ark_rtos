@@ -127,6 +127,40 @@ $(SHELL_AUTH_HDR):
 # 额外的 -D（测试变体用，例如按需缺页单独出一份镜像）。缺省为空，基线不变。
 EXTRA_CFLAGS ?=
 
+# T149：粗粒度 Linux 兼容全档。EXTRA_CFLAGS 里只要一条
+#   EXTRA_CFLAGS=-DARKRTOS_USE_LINUX_COMPAT=1
+# 就等价于下面整串子开关（内核侧 arkrtos_features.h 在吃 autoconf 之前也做
+# 同一份展开；这里提前展开是为了让本文件后面所有基于 EXTRA_CFLAGS 的
+# findstring 镜像（LWIP 源清单、linux_fork 夹具段）原样生效）。
+#
+# DYNLOAD 不在这串里：内核的动态链接能力由 features.h 的同名单展开直接给 C
+# 代码（与 Kconfig 路径同源），而 Makefile 的 findstring 镜像只认 EXTRA_CFLAGS
+# 里的 -DARKRTOS_USE_DYNLOAD=1 —— 那会连带把 5 份动态演示夹具（~160 KB）
+# 嵌进内核镜像，叠加全部子档后越过 QEMU LA64 的 1 MB 内核窗口（链接脚本
+# ASSERT 会当场拒绝）。夹具是演示载荷、不是内核能力：要跑 [dyn] 演示就
+# 另加 -DARKRTOS_USE_DYNLOAD=1（或直接走 dynlink_gate 那一档）。
+ARK_COMPAT_ON := $(findstring ARKRTOS_USE_LINUX_COMPAT=1,$(EXTRA_CFLAGS))
+ifneq ($(ARK_COMPAT_ON),)
+# override：EXTRA_CFLAGS 既可能来自环境变量（门禁那样）也可能写在 make 命令行上
+# （make EXTRA_CFLAGS=...）；GNU make 对命令行变量会忽略普通 +=，所以这里必须
+# 用 override，否则两种写法只有一种能展开。
+override EXTRA_CFLAGS += -DARKRTOS_USE_LINUX_FORK=1 -DARKRTOS_USE_LINUX_THREAD=1 \
+                -DARKRTOS_USE_LINUX_FUTEX=1 -DARKRTOS_USE_LINUX_SELECT=1 \
+                -DARKRTOS_USE_LINUX_SOCKET=1 -DARKRTOS_USE_LWIP=1 \
+                -DARKRTOS_USE_LINUX_SCHED=1 -DARKRTOS_USE_SCHED_DEADLINE=1 \
+                -DARKRTOS_USE_LINUX_SIGIO=1 -DARKRTOS_USE_PAGING_DEMAND=1 \
+                -DARKRTOS_USE_PAGING_COW=1 -DARKRTOS_USE_PAGING_SHM=1 \
+                -DARKRTOS_USE_PAGING_FILEMAP=1 -DARKRTOS_USE_PAGING_MPROTECT=1
+endif
+
+# 动态链接演示夹具（elf_demo.c 的 [dyn] 段）只在 EXTRA_CFLAGS 显式给了
+# -DARKRTOS_USE_DYNLOAD=1 时才编进镜像：那是 ~160 KB 的夹具 blob，只在
+# 演示/门禁档要。它和内核能力 ARKRTOS_USE_DYNLOAD 是两件事，宏名分开写
+# （ARKRTOS_USE_DYN_DEMO），所以粗粒度全档打开内核 DYNLOAD 也不会把夹具
+# 一并拖进来。ARK_DYN_ON 在这里先算好，下面的 CFLAGS 与夹具段共用。
+ARK_DYN_ON := $(findstring ARKRTOS_USE_DYNLOAD=1,$(EXTRA_CFLAGS))
+DYN_DEMO_DEF := $(if $(ARK_DYN_ON),-DARKRTOS_USE_DYN_DEMO=1)
+
 # 窗口 VA 覆盖（WIN_VA=0x120000000）：真实发行版二进制就链在这一档，装载器
 # 必须能把「窗口 VA」与「物理帧」拆开（物理帧仍由帧池给，PAGING_PAGES=1）。
 # 非空时内核与夹具的链接基址一起抬到 WIN_VA；为空时与原来逐字节一致。
@@ -166,6 +200,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 -DMDK_TRACE_CPU_HZ=100000000u \
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 $(ARK_AUTH_FLAGS) \
+          $(DYN_DEMO_DEF) \
           -Ulinux -Uunix \
           $(WIN_VA_DEF) $(EXTRA_CFLAGS)$(CPP_FLAGS) $(ARKVM_FLAGS)
 # -Ulinux -Uunix：本机 Loongson 8.3 工具链是为 Linux 目标预置的，它把 linux / unix
@@ -876,9 +911,8 @@ endif
 # 链接器算出来的 —— 这样每条重定位路径都能单独被门禁打断。
 #
 # 只有 EXTRA_CFLAGS 里显式开 ARKRTOS_USE_DYNLOAD=1 才构建这些产物：默认档
-# 一条命令都不多、镜像里一个字节都不多。
-ARK_DYN_ON := $(findstring ARKRTOS_USE_DYNLOAD=1,$(EXTRA_CFLAGS))
-
+# 一条命令都不多、镜像里一个字节都不多。（ARK_DYN_ON 与 -DARKRTOS_USE_DYN_DEMO=1
+# 已在文件前部算好，CFLAGS 也在那里带上——elf_demo.c 的 [dyn] 段按它开关。）
 ifneq ($(ARK_DYN_ON),)
 DYN_SRC     := example/qemu_loongarch64/elf
 DYN_MAN     := $(DYN_SRC)/dyn
