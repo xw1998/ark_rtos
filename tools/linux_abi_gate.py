@@ -38,7 +38,7 @@
   F. QEMU 真读数：`[linux]` 的 18 条 check 全 ` ok`（一条 FAIL 都不许；
      T148 起含「墙钟秒 >= 1700000000」真读 RTC 一条）、
      `PASS: every syscall answered as specified`、`exit code 7`；`[pipe]` 的
-     30 条、`[sig]` 的 36 条、`[dup]` 的 56 条同理（PASS 行 + 退出码
+     30 条、`[sig]` 的 42 条、`[dup]` 的 56 条同理（PASS 行 + 退出码
      55 / 138 / 58）；并且同一次启动里 hello/modhello/FS 的读数仍在（兼容层
      不许把别人的演示搞坏）。
   G. 解析器自检：把合成坏日志喂给同一个判据（去掉 PASS、把退出码改成 3、
@@ -185,7 +185,13 @@ EXPECT_PIPE_CHECKS = 30
 # 另有两条向量区判据（最后两条换成 vr0 的两条，条数仍 36）。T105 起
 # qemu_loongarch64 板级默认开 LSX，默认档信号夹具就带 -mlsx；只有
 # EXTRA_CFLAGS 显式写 ARKRTOS_USE_LSX=0 的关档才退回只验 FPR 区。
-EXPECT_SIG_CHECKS = 36
+# T146 补第 10 组（LP64 8 字节 sa_mask 槽的高位，信号 40 = bit 39）：
+# 装动作 rc / 读回 bit 39 / kill rc / handler 只跑一次且 signo 对 /
+# handler 里 rt_sigprocmask 查到 bit 39 / sigreturn 后 bit 39 已清，
+# 共 6 条 → 36 + 6 = 42 条。这 6 条只在 __SIZEOF_LONG__==8 的 LA64 目标
+# 构建里成立（24 字节 / 8 字节槽）；宿主 13 档是 12 字节 / 4 字节槽，
+# 只断言 ARM 布局与低 32 位掩码，读不到这里。
+EXPECT_SIG_CHECKS = 42
 # dup 夹具（linux_dup.c）的 check 条数：dup 拿新号 / 走副本写读 / 关掉源后
 # 副本仍在 / 两端全关 EOF / dup3 的两个失败面（EBADF、old==new 的 EINVAL）/
 # dup3(1,6,O_CLOEXEC) 成功且 F_GETFD 读回 FD_CLOEXEC（原先这里是「被拒」）/
@@ -747,7 +753,7 @@ def judge(text):
     if rseq_exit != 1:
         problems.append("缺 `[rseq] finished after <ms>, exit code 57`（rseq 夹具没跑到底）")
 
-    # 信号那一块：36 条 check 一条 FAIL 都不许，PASS 行与退出码 138
+    # 信号那一块：42 条 check 一条 FAIL 都不许，PASS 行与退出码 138
     # （默认动作是「结束任务」，内核用 128+10 表达）。
     if sig_werr != 1:
         problems.append("缺 `[sig] write /mnt/ram/linux_signal rc=0`（信号夹具没送进去）")
@@ -860,7 +866,7 @@ def self_check(good_text):
         passed, _ = judge(mutated)
         if passed:
             missed.append(name)
-    return missed
+    return missed, len(mutations)
 
 
 # ---------------------------------------------------------------- main
@@ -917,7 +923,7 @@ def main(argv):
                         text, passed, notes = again, p2, n2
                 if passed:
                     ok("qemu-readout", notes[0])
-                    missed = self_check(text)
+                    missed, nmut = self_check(text)
                     if missed:
                         bad("parser-selfcheck", "这些坏样本没被判红：%s" % ", ".join(missed))
                     else:
@@ -927,7 +933,7 @@ def main(argv):
                            "改退出码 / 插 FAIL / 少 check，rseq 块去 PASS / 改退出码 / "
                            "插 FAIL / 少 check，spair 块插 FAIL / 少 check，sec 块插 FAIL / 少 check，"
                            "bpf 块插 FAIL / 少 check，secmem 块插 FAIL / 少 check）全被判红"
-                           % len(mutations))
+                           % nmut)
                 else:
                     bad("qemu-readout", "；".join(notes))
                     bad("parser-selfcheck", "读数没过，自检无从谈起")

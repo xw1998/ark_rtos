@@ -46,7 +46,10 @@
 #define LX_GETTID           178     /* asm-generic 表：LA64 的 gettid 是 178 */
 #define LX_CLOCK_GETTIME    113
 #define LX_GETPID           172
+#define LX_GETPPID          173     /* T147：PID 命名空间里父不在本 ns 就回 0 */
 #define LX_GETCPU           168     /* asm-generic 表：getcpu 是 168 */
+#define LX_UNSHARE          97      /* T147：NEWPID 只影响之后的子进程 */
+#define LX_SETNS            268     /* T147：pidfd + NEWPID 路径 */
 #define LX_CLONE            220
 #define LX_WAIT4            260
 #define LX_EXECVE           221     /* U-32：非组长线程发起应当被拒 */
@@ -66,10 +69,12 @@
 #define LX_RT_SIGACTION     134
 #define LX_RT_SIGRETURN     139
 
+#define LX_SIGUSR1          10
 #define SIG_DFL             0ul
 
 #define LX_CLOCK_MONOTONIC  1
 #define LX_SIGCHLD          17          /* clone 只接受 0 / SIGCHLD */
+#define LX_CLONE_NEWPID     0x20000000ul
 #define LX_CLONE_VM         0x00000100ul
 #define LX_CLONE_FS         0x00000200ul
 #define LX_CLONE_FILES      0x00000400ul
@@ -968,6 +973,407 @@ static void lk_child(int *pc, int *cp, lx_long pfd)
     /* ⑥ close 按文件释放：这个 fd 一关，本文件上的三把锁一起消失 */
     check("lock child close fd", lx1(LX_CLOSE, pfd), 0);
     (void)lx3(LX_WRITE, (lx_long)cp[1], (lx_long)(unsigned long)"Z", 1);
+}
+
+/* ------------------------------------------------------------------
+ * T146 补充：抢占式信号投递的调用点（LA64 la_trap_c 出口）
+ *
+ * 前面 [fork] 段证的是「系统调用返回前投递」；这里证的是另一个调用点：
+ * 任务在**纯用户态**自旋、一次系统调用都不发，时间片到期被换下 CPU 时，
+ * 内核在 la_trap_c 出口对被打断点的 trap 帧调
+ * arkrtos_linux_abi_sig_preempt，把 pending 的信号直接铺到它的帧上 ——
+ * 等它再次被调度回来，先跑处理函数，而不是等它自己发一次系统调用。
+ *
+ * 为什么必须两个进程同时自旋：只有一个可运行任务时调度器不换人，抢占
+ * 投递点也就永远不会被走到。父进程在 kill 之后也自旋，两边同优先级互切，
+ * 时间片一到必有一次「把子进程换下 CPU」的切换点。
+ * 子进程的自旋有上界：投递点没接线时它自旋完就以 1 退出（check 判红），
+ * 不会挂死。
+ * ------------------------------------------------------------------ */
+static int     g_sigpre_hits;
+static lx_long g_sigpre_signo;
+
+static void on_sigusr1_pre(unsigned long signo)
+{
+    g_sigpre_hits++;
+    g_sigpre_signo = (lx_long)signo;
+}
+
+static unsigned long long sigpre_rdtime(void)
+{
+    unsigned long long v;
+
+    /* rdtime.d 读的是 100 MHz 稳定计数器（板级常量），PLV3 用户态可读。 */
+    __asm__ volatile("rdtime.d %0, $zero" : "=r"(v) : : "memory");
+    return v;
+}
+
+static lx_long sigpre_spin_ms(unsigned long long ms, int stop_on_hit)
+{
+    /* 纯用户态循环，一次系统调用都不发。上界用 rdtime.d 量、不按迭代次数
+     * 猜：同样的迭代数在不同 QEMU 速度下折成的时间差一个数量级，抢不抢得到
+     * 时间片就不是可证伪的读数了。volatile 累加是为了让 -O2 不能把循环
+     * 折叠成空循环。stop_on_hit：handler 已经跑过就提前收工（子进程用，
+     * 免得每次都要把 500 ms 上界跑满）。 */
+    unsigned long long target = ms * 100000ull;  /* 100 MHz -> 1 ms = 1e5 拍 */
+    unsigned long long t0 = sigpre_rdtime();
+    volatile unsigned long spin = 0ul;
+
+    while ((sigpre_rdtime() - t0) < target)
+    {
+        spin = spin + 1ul;
+        if ((stop_on_hit != 0) && (g_sigpre_hits != 0))
+        {
+            break;
+        }
+    }
+    return (lx_long)spin;
+}
+
+static void sigpre_check(const char *what, lx_long got, lx_long want)
+{
+    char  buf[200];
+    char *p = buf;
+
+    p = chk_str(p, "[sigpre] ");
+    p = chk_str(p, what);
+    p = chk_str(p, " -> ");
+    p = chk_num(p, got);
+    if (got != want)
+    {
+        p = chk_str(p, " FAIL (want ");
+        p = chk_num(p, want);
+        p = chk_str(p, ")\n");
+        *p = '\0';
+        out(buf);
+        g_fail++;
+        return;
+    }
+    p = chk_str(p, " ok\n");
+    *p = '\0';
+    out(buf);
+}
+
+static void sigpre_probe(void)
+{
+    int     nfds[2];
+    lx_long kid = -1;
+    lx_long rpipe;
+    lx_long rkill = -1;
+    lx_long rwait = -1;
+    lx_long rread = -1;
+    lx_long st = -1;
+    char    b = 0;
+
+    nfds[0] = -1;
+    nfds[1] = -1;
+    rpipe = lx2(LX_PIPE2, (lx_long)(unsigned long)nfds, 0);
+    sigpre_check("pipe2 for the notify byte", rpipe, 0);
+
+    if (rpipe == 0)
+    {
+        kid = lx3(LX_CLONE, LX_SIGCHLD, 0, 0);
+        if (kid == 0)
+        {
+            act_t   act;
+            lx_long code = 1;
+
+            (void)lx1(LX_CLOSE, (lx_long)nfds[0]);
+            act.handler = (unsigned long)(unsigned long)&on_sigusr1_pre;
+            act.flags   = 0ul;
+            act.mask    = 0ul;
+            if (lx4(LX_RT_SIGACTION, LX_SIGUSR1,
+                    (lx_long)(unsigned long)&act, 0, 8) == 0)
+            {
+                (void)lx3(LX_WRITE, (lx_long)nfds[1],
+                          (lx_long)(unsigned long)"R", 1);
+                /* 上界 500 ms；handler 一旦跑过就提前退出（正常路径十几 ms）。 */
+                (void)sigpre_spin_ms(500, 1);
+                if ((g_sigpre_hits == 1) && (g_sigpre_signo == LX_SIGUSR1))
+                {
+                    code = 42;
+                }
+            }
+            (void)lx1(LX_EXIT, code);
+            for (;;)
+            {
+            }
+        }
+    }
+    sigpre_check("clone for the spinner > 0", (kid > 0) ? 1 : 0, 1);
+
+    if ((rpipe == 0) && (kid > 0))
+    {
+        rread = lx3(LX_READ, (lx_long)nfds[0],
+                    (lx_long)(unsigned long)&b, 1);
+    }
+    sigpre_check("child armed the handler (notify byte)",
+                 ((rread == 1) && (b == 'R')) ? 1 : 0, 1);
+
+    if (kid > 0)
+    {
+        rkill = lx2(LX_KILL, kid, LX_SIGUSR1);
+    }
+    sigpre_check("kill(child, SIGUSR1)", rkill, 0);
+
+    /* 父进程也自旋：两个可运行任务同优先级互切，时间片一到才会走到
+     * 「把子进程换下 CPU」的切换点（只有一个可运行任务时调度器不换人）。
+     * 150 ms 是 30 个时间片（500 us x 10 拍）：只要 kill 之后子进程还有
+     * 一次被换下 CPU 的机会，pending 就会被铺到它的帧上。 */
+    if (kid > 0)
+    {
+        (void)sigpre_spin_ms(150, 0);
+    }
+
+    if (kid > 0)
+    {
+        rwait = lx4(LX_WAIT4, kid, (lx_long)(unsigned long)&st, 0, 0);
+    }
+    sigpre_check("wait4(child) reaped",
+                 ((kid > 0) && (rwait == kid)) ? 1 : 0, 1);
+    sigpre_check("child exit 42 (handler ran during user-mode spin)",
+                 ((kid > 0) && (rwait == kid)) ? ((st >> 8) & 0xFF) : -1, 42);
+
+    if (nfds[0] >= 0)
+    {
+        (void)lx1(LX_CLOSE, (lx_long)nfds[0]);
+    }
+    if (nfds[1] >= 0)
+    {
+        (void)lx1(LX_CLOSE, (lx_long)nfds[1]);
+    }
+}
+
+/* ------------------------------------------------------------------
+ * T147 补充：PID 命名空间的运行时读数（QEMU LA64）
+ *
+ * 宿主 13 档里 t_t147 断言的是同一套语义（unshare / clone(NEWPID) /
+ * getppid / wait4 的 ns 号），但那是 32 位测试布局下的内核单元；这里
+ * 在真目标构建里用纯 Linux 系统调用把同一条链走一遍：
+ *   1) clone(CLONE_NEWPID) 建子 ns：子进程是该 ns 的 1 号 init，
+ *      getpid=gettid=1、getppid=0（父不在子 ns 里，号就是 0）、
+ *      kill(1,0)=0（自己）、kill(2,0)=-ESRCH（ns 里没有 2 号）；
+ *      它再在 ns 里 fork 一个孩子（2 号、getppid=1）并 wait4 收回来；
+ *   2) 父进程 wait4 能把 init 收回来（返回父所在 ns 里的号）；
+ *   3) unshare(NEWPID) 的状态机：第一次 0、第二次（还没 fork 过）-EINVAL，
+ *      调用者自己的号不变；之后 fork 出来的子进程是 ns1 的 1 号 init；
+ *   4) setns(NEWPID) 的三个拒绝面：fd=-1 -> -EBADF、标准流 -> -EINVAL、
+ *      非 pidfd 的普通 fd -> -EINVAL。
+ * 第 3 条放在子进程里做：unshare 会改调用者的 pidns_children，不能让
+ * 父进程的状态被它带走（后面还有别的 fork 用例）。
+ * 任务数峰值故意压到 3（父 + 子 + 孙）：appq 档每 App 上限就是 3
+ * （ARKRTOS_APP_MAX_TASKS=3），超了 fork 会被配额拒成 -EAGAIN。
+ * ------------------------------------------------------------------ */
+static void pidns_check(const char *what, lx_long got, lx_long want)
+{
+    char  buf[200];
+    char *p = buf;
+
+    p = chk_str(p, "[pidns] ");
+    p = chk_str(p, what);
+    p = chk_str(p, " -> ");
+    p = chk_num(p, got);
+    if (got != want)
+    {
+        p = chk_str(p, " FAIL (want ");
+        p = chk_num(p, want);
+        p = chk_str(p, ")\n");
+        *p = '\0';
+        out(buf);
+        g_fail++;
+        return;
+    }
+    p = chk_str(p, " ok\n");
+    *p = '\0';
+    out(buf);
+}
+
+static void pidns_probe(void)
+{
+    lx_long kid;
+    lx_long r;
+    lx_long st;
+    int     pfds[2];
+
+    /* ---- 1) clone(CLONE_NEWPID)：子进程是新 ns 的 1 号 init；它在 ns 里
+     * 再 fork 一个孩子（2 号、ppid=1）并 wait4 收回来。峰值 3 个任务
+     * （父 + init + 孩子）—— appq 档每 App 上限就是 3，不能超。 ---- */
+    kid = lx3(LX_CLONE, LX_SIGCHLD | LX_CLONE_NEWPID, 0, 0);
+    if (kid == 0)
+    {
+        lx_long code = 1;
+        lx_long gp = lx1(LX_GETPID, 0);
+        lx_long gt = lx1(LX_GETTID, 0);
+        lx_long pp = lx1(LX_GETPPID, 0);
+        lx_long k1 = lx2(LX_KILL, 1, 0);
+        lx_long k2 = lx2(LX_KILL, 2, 0);
+
+        if (gp != 1)
+        {
+            code = 1;
+        }
+        else if (gt != 1)
+        {
+            code = 2;
+        }
+        else if (pp != 0)
+        {
+            code = 3;
+        }
+        else if (k1 != 0)
+        {
+            code = 4;
+        }
+        else if (k2 != -LX_ESRCH)
+        {
+            code = 5;
+        }
+        else
+        {
+            lx_long c2 = lx3(LX_CLONE, LX_SIGCHLD, 0, 0);
+
+            if (c2 == 0)
+            {
+                lx_long p2 = lx1(LX_GETPID, 0);
+                lx_long pp2 = lx1(LX_GETPPID, 0);
+
+                (void)lx1(LX_EXIT, ((p2 == 2) && (pp2 == 1)) ? 42 : 1);
+                for (;;)
+                {
+                }
+            }
+            if (c2 > 0)
+            {
+                lx_long st2 = -1;
+                lx_long rw = lx4(LX_WAIT4, c2,
+                                 (lx_long)(unsigned long)&st2, 0, 0);
+
+                if ((rw == 2) && (((st2 >> 8) & 0xFF) == 42))
+                {
+                    code = 42;
+                }
+                else
+                {
+                    code = 6;
+                }
+            }
+            else
+            {
+                code = 7;
+            }
+        }
+        (void)lx1(LX_EXIT, code);
+        for (;;)
+        {
+        }
+    }
+    pidns_check("clone(CLONE_NEWPID) child > 0", (kid > 0) ? 1 : 0, 1);
+
+    st = -1;
+    r = -1;
+    if (kid > 0)
+    {
+        r = lx4(LX_WAIT4, kid, (lx_long)(unsigned long)&st, 0, 0);
+    }
+    pidns_check("new ns init: pid 1, tid 1, ppid 0, kill(1,0) 0, kill(2,0) ESRCH",
+                ((kid > 0) && (r == kid)) ? ((st >> 8) & 0xFF) : -1, 42);
+    pidns_check("wait4(new ns init) reaped",
+                ((kid > 0) && (r == kid)) ? 1 : 0, 1);
+
+    /* ---- 2) unshare(NEWPID) 状态机 + 新 ns 的 init（放在子进程里做，
+     * 不污染父进程的 pidns_children）。峰值也是 3 个任务。 ---- */
+    kid = lx3(LX_CLONE, LX_SIGCHLD, 0, 0);
+    if (kid == 0)
+    {
+        lx_long code = 1;
+        lx_long r1 = lx1(LX_UNSHARE, LX_CLONE_NEWPID);
+        lx_long r2 = lx1(LX_UNSHARE, LX_CLONE_NEWPID);
+        lx_long me = lx1(LX_GETPID, 0);
+
+        if (r1 != 0)
+        {
+            code = 1;
+        }
+        else if (r2 != -LX_EINVAL)
+        {
+            code = 2;
+        }
+        else if (me <= 1)
+        {
+            code = 3;           /* unshare 不改调用者自己的号 */
+        }
+        else
+        {
+            lx_long c1 = lx3(LX_CLONE, LX_SIGCHLD, 0, 0);
+
+            if (c1 == 0)
+            {
+                lx_long gp = lx1(LX_GETPID, 0);
+                lx_long gt = lx1(LX_GETTID, 0);
+                lx_long pp = lx1(LX_GETPPID, 0);
+                lx_long k1 = lx2(LX_KILL, 1, 0);
+
+                (void)lx1(LX_EXIT,
+                          ((gp == 1) && (gt == 1) && (pp == 0) && (k1 == 0))
+                              ? 42 : 1);
+                for (;;)
+                {
+                }
+            }
+            if (c1 > 0)
+            {
+                lx_long st1 = -1;
+                lx_long rw = lx4(LX_WAIT4, c1,
+                                 (lx_long)(unsigned long)&st1, 0, 0);
+
+                if ((rw == c1) && (((st1 >> 8) & 0xFF) == 42))
+                {
+                    code = 42;
+                }
+                else
+                {
+                    code = 4;
+                }
+            }
+            else
+            {
+                code = 5;
+            }
+        }
+        (void)lx1(LX_EXIT, code);
+        for (;;)
+        {
+        }
+    }
+    st = -1;
+    r = -1;
+    if (kid > 0)
+    {
+        r = lx4(LX_WAIT4, kid, (lx_long)(unsigned long)&st, 0, 0);
+    }
+    pidns_check("unshare(NEWPID) state machine + ns child init=1 (exit 42)",
+                ((kid > 0) && (r == kid)) ? ((st >> 8) & 0xFF) : -1, 42);
+
+    /* ---- 4) setns(NEWPID) 的三个拒绝面（不改任何状态） ---- */
+    pidns_check("setns(-1, NEWPID) == -EBADF",
+                lx2(LX_SETNS, -1, LX_CLONE_NEWPID), -LX_EBADF);
+    pidns_check("setns(stdin, NEWPID) == -EINVAL",
+                lx2(LX_SETNS, 0, LX_CLONE_NEWPID), -LX_EINVAL);
+
+    pfds[0] = -1;
+    pfds[1] = -1;
+    r = lx2(LX_PIPE2, (lx_long)(unsigned long)pfds, 0);
+    if (r == 0)
+    {
+        r = lx2(LX_SETNS, (lx_long)pfds[0], LX_CLONE_NEWPID);
+        (void)lx1(LX_CLOSE, (lx_long)pfds[0]);
+        (void)lx1(LX_CLOSE, (lx_long)pfds[1]);
+    }
+    else
+    {
+        r = -9999;
+    }
+    pidns_check("setns(pipe fd, NEWPID) == -EINVAL", r, -LX_EINVAL);
 }
 
 /* ------------------------------------------------------------------
@@ -5062,6 +5468,11 @@ void linux_main(unsigned long sp)
         (void)lx1(LX_CLOSE, (lx_long)cp[0]);
         (void)lx1(LX_CLOSE, (lx_long)cp[1]);
     }
+
+    /* T146/T147 补充：抢占式信号投递的调用点（la_trap_c 出口）与 PID
+     * 命名空间。两段各自用独立前缀（[sigpre] / [pidns]），不进 [fork] 计数。 */
+    sigpre_probe();
+    pidns_probe();
 
 #if defined(ARKRTOS_USE_LINUX_SCHED) && (ARKRTOS_USE_LINUX_SCHED == 1)
     /* U-28：调度策略十二个号的 ABI 往返读数（不在 fork 计数里） */

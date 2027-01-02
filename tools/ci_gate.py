@@ -3029,7 +3029,7 @@ def check_linux_abi():
     写错了也全绿。tools/linux_abi_gate.py 双向编（关档 .o 符号表必须全空 /
     开档五个 TU 必须编过）、逐条对 42 个 asm-generic 号、钉两个 ABI 的分界，
     并在 QEMU 上真跑一份纯 Linux ABI 的静态程序（[linux] 18 条 check +
-    [pipe] 30 / [sig] 36 / [dup] 56 等既有夹具 + PASS + exit 7），
+    [pipe] 30 / [sig] 42 / [dup] 56 等既有夹具 + PASS + exit 7），
     而且解析器要能把自己喂进去的 24 种坏日志判红。
 
     本门禁跑默认档：fork/clone + wait4 + 真 mmap 语义（MAP_FIXED）见

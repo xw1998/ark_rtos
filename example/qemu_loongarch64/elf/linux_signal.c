@@ -18,7 +18,13 @@
 *            8) 还原成 SIG_DFL 之后 kill 自己，默认动作结束任务，退出码
 *               128 + 10 = 138；
 *            9) 信号帧快照真的含浮点区（LSX 档还含向量区）：handler 里
-*               把 f0 / vr0 改坏，sigreturn 之后必须恢复成原图案。
+*               把 f0 / vr0 改坏，sigreturn 之后必须恢复成原图案；
+*           10) LP64 的 sa_mask 槽是 8 字节：装一个只含信号 40（bit 39）
+*               的动作，读回必须是 1，handler 里 rt_sigprocmask 查到的
+*               屏蔽字必须含 bit 39，sigreturn 之后必须清掉。这一条把
+*               「4 字节槽只装低 32 位」与「8 字节槽高 32 位丢」两种
+*               错法都变成可证伪的读数（只在 __SIZEOF_LONG__==8 的
+*               LA64 目标构建里成立，宿主 32 位测试布局到不了这里）。
 *
 * @note 不链 libc、不链启动代码，入口仍是 Linux 的 [argc][argv..][NULL]。
 * @author xw
@@ -195,12 +201,15 @@ typedef struct
 
 static int      s_hits1;
 static int      s_hits2;
+static int      s_hits3;
 static int      s_depth;
 static int      s_max_depth;
 static lx_long  s_last1;
 static lx_long  s_last2;
+static lx_long  s_last3;
 static lx_long  s_nested_rc;
 static lx_long  s_self;
+static unsigned long s_mask_in_hdl;
 
 /* ------------------------------------------------------------------
  * FPU / LSX 区是否真在信号帧快照里（本夹具最像「静默错答案」的一条）
@@ -344,6 +353,17 @@ static void on_signal2(unsigned long signo)
         s_max_depth = s_depth;
     }
     s_depth--;
+}
+
+/* 第 10 组：handler 里查当前屏蔽字（8 字节查询，不先清零：内核必须写满
+ * 整个 64 位）。动作的 sa_mask 是 bit 39（信号 40），查回来必须也在。 */
+static void on_signal3(unsigned long signo)
+{
+    s_hits3++;
+    s_last3 = (lx_long)signo;
+    s_mask_in_hdl = 0xDEADul;
+    (void)lx4(LX_RT_SIGPROCMASK, LX_SIG_BLOCK, 0,
+              (lx_long)(unsigned long)&s_mask_in_hdl, SIGSET_BYTES);
 }
 
 /* ------------------------------------------------------------------
@@ -505,6 +525,42 @@ void linux_main(unsigned long sp)
     rc = lx2(LX_KILL, s_self, SIGTERM);
     check("kill ignored signal rc", rc, 0);
     check("ignored signal not delivered", (lx_long)(s_hits1 + s_hits2), 3);
+
+    /* ---------------- 7b：LP64 8 字节 sa_mask 槽的高位 ----------------
+     * 信号 40（bit 39）落在第 5 个字节里：4 字节槽（宿主 32 位测试布局）
+     * 装不下，读回会是 0、handler 里也查不到。LA64 的 24 字节 / 8 字节槽
+     * 布局必须把整条链路走通：装 -> 读回 -> 投递时并进屏蔽字 ->
+     * sigreturn 后恢复原值。 */
+    act.handler  = (unsigned long)(unsigned long)&on_signal3;
+    act.flags    = 0ul;
+    act.mask     = 1ul << 39;
+    old.handler  = 0xDEADul;
+    old.flags    = 0xDEADul;
+    old.mask     = 0xDEADul;
+    rc = lx4(LX_RT_SIGACTION, SIGTERM, (lx_long)(unsigned long)&act,
+             (lx_long)(unsigned long)&old, SIGSET_BYTES);
+    check("LP64 sa_mask bit 39 install rc", rc, 0);
+
+    old.handler = 0xDEADul;
+    old.flags   = 0xDEADul;
+    old.mask    = 0xDEADul;
+    rc = lx4(LX_RT_SIGACTION, SIGTERM, 0, (lx_long)(unsigned long)&old,
+             SIGSET_BYTES);
+    check("LP64 sa_mask bit 39 readback",
+          (lx_long)((old.mask >> 39) & 1ul), 1);
+
+    rc = lx2(LX_KILL, s_self, SIGTERM);
+    check("kill with sa_mask bit 39 rc", rc, 0);
+    check("sa_mask handler ran once with SIGTERM",
+          (lx_long)((s_hits3 == 1) && (s_last3 == (lx_long)SIGTERM)), 1);
+    check("sa_mask bit 39 blocked in handler",
+          (lx_long)((s_mask_in_hdl >> 39) & 1ul), 1);
+
+    mask = 0xDEADul;
+    rc = lx4(LX_RT_SIGPROCMASK, LX_SIG_BLOCK, 0,
+             (lx_long)(unsigned long)&mask, SIGSET_BYTES);
+    check("sa_mask bit 39 clear after sigreturn",
+          (lx_long)((mask >> 39) & 1ul), 0);
 
     /* ---------------- 8：SIG_DFL 的默认动作 ---------------- */
     act.handler  = (unsigned long)SIG_DFL;

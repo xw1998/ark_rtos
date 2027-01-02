@@ -627,7 +627,7 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 ## 7 信号（`rt_sigaction` 134 / `rt_sigprocmask` 135 / `kill` 129 / `tkill` 130 / `tgkill` 131 / `rt_sigreturn` 139）
 
 2026-11-21 落地，QEMU LA64 实跑（`example/qemu_loongarch64/elf/linux_signal.c`，
-`[sig]` 块 36 条 check + PASS 行 + `exit code 138`；T123 起 LA64 按 asm-generic 3 字
+`[sig]` 块 42 条 check（T146 补 LP64 8 字节 `sa_mask` 槽高位 6 条）+ PASS 行 + `exit code 138`；T123 起 LA64 按 asm-generic 3 字
 `struct sigaction` 布局 `{handler, flags, mask}`，没有 `sa_restorer` 字段，也没有 vdso，
 所以在信号帧尾追加 16 B `rt_sigreturn` 蹦床（`li.d $a7, 139` + `syscall`），handler 的
 `ra` 指向它）。
@@ -657,7 +657,7 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 |---|---|
 | 投递对象 | 同任务自我投递 + **跨任务投递**（2026-11-23 起 `kill`/`tkill`/`tgkill` 按 pid 定位目标进程槽与任务，FORK 档另有进程槽/进程组语义，T147 起 pid 按调用者当前 PID 命名空间翻译）；无目标一律 `-ESRCH`（`kill`/`tkill` 同实体，`tgkill` 另要求 `tgid == tid`） |
 | 号段 | **1..64**（T146 起 `LX_NSIG=65`，屏蔽字 64 位：信号 k 占 bit k-1；SIGKILL/SIGSTOP 位恒被清掉）。0 是存在性探测（返 0），`>64` 返 `-EINVAL`；32..64 是实时信号（每进程 `LX_RTQ_MAX=16` 条 FIFO 队列，满 `-EAGAIN`；`rt_sigqueueinfo`/`rt_tgsigqueueinfo` 解 `si_signo`/`si_code`/`si_value`） |
-| 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）；**T146 起加抢占式投递** `arkrtos_linux_abi_sig_preempt(p_frame)`：在「马上把 CPU 交出去、且被打断的是用户态」的切换点（LA64 `la_trap_c` 出口与对称调度 `sms_sym_switch` 各一处）直接在被打断点的 trap 帧上铺信号帧；只投给当前占用本 ABI 进程状态的任务，不打断内核态、不跑 job_stop。**调用点只有这两处**：LA64 port（`la_trap_c`，`ARKRTOS_USE_LINUX_ABI==1`）与 SMP 对称调度（`sms_sym_switch`，`ARKRTOS_USE_SMP_SYMMETRIC==1`）；RV32/ARM port 没有调用点（只走系统调用返回前投递）。宿主没有同时开 LINUX_ABI 与 SMP_SYMMETRIC 的档，`t_t146` E6 直调函数；QEMU 夹具没有专门断言这个调用点 |
+| 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）；**T146 起加抢占式投递** `arkrtos_linux_abi_sig_preempt(p_frame)`：在「马上把 CPU 交出去、且被打断的是用户态」的切换点（LA64 `la_trap_c` 出口与对称调度 `sms_sym_switch` 各一处）直接在被打断点的 trap 帧上铺信号帧；只投给当前占用本 ABI 进程状态的任务，不打断内核态、不跑 job_stop。**调用点只有这两处**：LA64 port（`la_trap_c`，`ARKRTOS_USE_LINUX_ABI==1`）与 SMP 对称调度（`sms_sym_switch`，`ARKRTOS_USE_SMP_SYMMETRIC==1`）；RV32/ARM port 没有调用点（只走系统调用返回前投递）。宿主没有同时开 LINUX_ABI 与 SMP_SYMMETRIC 的档，`t_t146` E6 直调函数；LA64 `la_trap_c` 出口的调用点由 QEMU fork 十档 `[sigpre]` 6 条断言（两个同优先级进程同时纯用户态自旋，子进程被时间片换下 CPU 时在它的 trap 帧上铺信号帧，handler 跑过且 `signo=10` 后子退出码 42）；SMP 对称 `sms_sym_switch` 那处仍无 QEMU 断言 |
 | 动作地址 | `sa_handler` 必须是一个能取指的用户地址（内核先 `copy_from_user(..., 4)` 探一次） |
 | restorer | ARM EABI：**必须有**且非 0，否则 `rt_sigaction` 返 `-EINVAL`、旧动作不装（没有「处理完回哪」的路径，绝不猜地址）；非 ARM（LA64）：用户 `struct sigaction` 是 3 字 `{handler, flags, mask}`、没有这个字段，返回地址由内核在信号帧尾铺的 16 B 蹦床（`li.d $a7, 139` + `syscall`）承担（T123） |
 | 信号帧 | T146 起 5 字头（`magic` / `sig` / 保存的 `blocked` 低 / `fbytes` / 保存的 `blocked` 高）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）+ 帧尾 16 B `rt_sigreturn` 蹦床（仅非 ARM，T123；ARM 走 restorer 且要求非 0）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
@@ -684,7 +684,7 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 
 ### 实测读数（`[sig]` 行，QEMU LA64）
 
-36 条 check（T123 起；此前 31 条）：旧动作先回写后安装（handler/flags/mask 各一条读回）、
+42 条 check（T146 起；T123 起 36 条、T123 前 31 条）：旧动作先回写后安装（handler/flags/mask 各一条读回）、
 `kill` 的返回值在处理函数跑完之后仍是 0、
 handler 跑过 1 次且 `signo=10`、handler 里再 kill 自己造成嵌套（`depth=2`、
 `nested signo=12`、嵌套那次 `kill` 返回 0）、`block` 之后不投递、
@@ -694,9 +694,9 @@ handler 跑过 1 次且 `signo=10`、handler 里再 kill 自己造成嵌套（`d
 `sig=99` → `-EINVAL`、`tgkill` 的 `tgid != tid` → `-ESRCH`、`SIG_IGN` 静音、
 最后还原 `SIG_DFL` 靠默认动作退出（`exit code 138` = 128 + 10），再加
 **浮点寄存器区**两条：处理函数里读到的 `$f0` 仍是主程序装的图案、`sigreturn`
-之后 `$f0` 也被整帧恢复成那个图案。全过才打 PASS 行。
+之后 `$f0` 也被整帧恢复成那个图案；T146 补第 10 组 6 条（LP64 8 字节 `sa_mask` 槽高位）：装一个 `sa_mask = 1 << 39`（信号 40）的 `SIGTERM` 动作 rc、读回 bit 39、`kill` rc、handler 只跑一次且 `signo=15`、handler 里 `rt_sigprocmask` 查到 bit 39、`sigreturn` 之后 bit 39 已清。全过才打 PASS 行。
 
-LSX 档（`EXTRA_CFLAGS=-DARKRTOS_USE_LSX=1`）同样是 36 条，只是最后两条换成
+LSX 档（`EXTRA_CFLAGS=-DARKRTOS_USE_LSX=1`）同样是 42 条，只是浮点区那两条换成
 **向量区**：处理函数里读到的 `$vr0` 是主程序装的 128 位图案、`sigreturn` 之后
 `$vr0` 也被恢复。两条判据**不能同时存在**——`$f0` 就是 `$vr0` 的低 64 位，
 handler 里「把 `$f0` 改成图案 B」会顺手改掉 `$vr0` 的低半，第一版就是这么
@@ -731,7 +731,7 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   任务，置目标的 `sig_pending`；目标若正卡在阻塞 `wait4` 上就
   `arkrtos_task_wakeup_internal()` 唤醒它，信号在它下一次系统调用返回时送达。
   同任务自我投递仍走同一条路（pid == 自己）。
-- **抢占式投递（T146）**：`arkrtos_linux_abi_sig_preempt(p_frame)` 在 LA64 trap 出口与对称调度切换点直接把信号帧铺到被打断的用户态 trap 帧上，不等目标下一次进内核；内核态不打断。调用点只有 LA64 `la_trap_c` 出口与 `sms_sym_switch` 两处（RV32/ARM port 无调用点，只走系统调用返回前投递）；宿主 `t_t146` E6 直调函数，无宿主档同时开 LINUX_ABI 与 SMP_SYMMETRIC，QEMU 夹具也无专门断言。
+- **抢占式投递（T146）**：`arkrtos_linux_abi_sig_preempt(p_frame)` 在 LA64 trap 出口与对称调度切换点直接把信号帧铺到被打断的用户态 trap 帧上，不等目标下一次进内核；内核态不打断。调用点只有 LA64 `la_trap_c` 出口与 `sms_sym_switch` 两处（RV32/ARM port 无调用点，只走系统调用返回前投递）；宿主 `t_t146` E6 直调函数，无宿主档同时开 LINUX_ABI 与 SMP_SYMMETRIC；LA64 `la_trap_c` 出口的调用点由 QEMU fork 十档 `[sigpre]` 6 条断言（子进程在纯用户态自旋期间被换下 CPU 时铺帧，handler 跑过且 `signo=10` 后子退出码 42），SMP 对称 `sms_sym_switch` 那处仍无 QEMU 断言。
 - **实时信号 32..64 + 排队（T146）**：每进程 `LX_RTQ_MAX=16` 条 FIFO 队列（满 `-EAGAIN`，不覆盖旧条目），`sigqueue` 带 `si_value`，`F_SETSIG` 认 32..64。**T90 起 `SA_RESTART` 已实现**：被带 `SA_RESTART` 的用户
   handler 信号打断的可重启 syscall，在端口支持 `arkrtos_port_svc_restart` 且非 ptrace 停点时透明重放；
   27 个睡眠/等待类 syscall 列黑名单不重启，端口不支持时保持 `-EINTR`（见 T90 文档 §1.2）。**T91 起 `syslog(READ)` 空环也走阻塞重放**：端口支持 `arkrtos_port_svc_restart` 时空环不返回 0 而重放，有未屏蔽未决信号先回 `-EINTR`（`len==0`/`READ_ALL`/`READ_CLEAR` 不阻塞，见 T91 文档 §1.2）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
@@ -2756,14 +2756,14 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
 **T141–T148 断言与 QEMU LA64 专属分支（2027-01-02 审计）**
 
 - **13 档宿主断言只在 `coverage_gate.py` 跑全**：`tools/ci_gate.py` 的 `linux-abi-host` 只跑其中 9 档（linuxabi、linuxabi64、linuxabioff、linuxabifutex、linuxabiselect、linuxabisocket、linuxabi64sock、linuxabiarm、linuxabiarmfilemap）；linuxabifork、linuxabifilemap、linuxabisched、linuxabisigio 4 档只在 `coverage_gate.py` 的 13 档 CASES 里跑。13 档并集覆盖率同样来自 `coverage_gate.py`，不含任何宿主档都不编的宏分支。
-- **T141–T144、T147 的新断言全在宿主 13 档**（`t_t141`–`t_t147`）；QEMU 夹具只跑既有段（`[linux]` 18 条、`[pipe]` 30、`[sig]` 36、`[dup]` 56、fork 十档 `[fork]`/`[shm]`），T144 的 filemap 档只经过 U-21 既有 `MAP_SHARED`+`msync` 写回段。
+- **T141–T144 的新断言全在宿主 13 档**（`t_t141`–`t_t144`）；T146 / T147 另有 QEMU 运行时夹具断言（2027-01-02 补）：`[sig]` 42 条里第 10 组 6 条测 LP64 8 字节 `sa_mask` 槽高位，fork 十档新增 `[sigpre]` 6 条（`la_trap_c` 出口的抢占式投递调用点）与 `[pidns]` 7 条（`clone(NEWPID)` / `unshare` / `setns` / `getppid` / `wait4` 的 ns 号），`[sig]` 其余 36 条与 `[linux]` 18、`[pipe]` 30、`[dup]` 56、fork 十档 `[fork]`/`[shm]` 照旧；T144 的 filemap 档只经过 U-21 既有 `MAP_SHARED`+`msync` 写回段。
 
 | 只在 QEMU LA64 目标构建才编 / 才成立的分支 | 宿主 13 档 | LA64 目标构建 / QEMU |
 |---|---|---|
-| T146 非 ARM LP64 `struct sigaction` 24 B / 8 字节掩码槽（`__SIZEOF_LONG__ == 8`） | 不编（`linuxabi64` / `linuxabi64sock` 的 `FORCE64` 仍是 12 B / 4 字节槽） | 编译；`[sig]` 夹具只测 `sa_mask = 0`，未断言高位读回 |
-| T146 `arkrtos_linux_abi_sig_preempt` 调用点 | 不编（无档同时开 LINUX_ABI 与 SMP_SYMMETRIC；`t_t146` E6 直调函数） | LA64 `la_trap_c` 出口、SMP 对称 `sms_sym_switch` 各一处；无专门 QEMU 断言 |
-| T146 实时信号 32..64 / `sigqueue` / 64 位屏蔽字 | 宿主 13 档（`t_t146`） | 编译；QEMU `[sig]` 36 条只测 1..32 经典信号，无实时信号 / `sigqueue` 断言 |
-| T147 `FORK && THREAD` 分支（`lx_pidns_thread_exit`、`lx_pidns_exit` 组长保留、`on_task_exit` 线程提前返回） | 不编（13 档无 `ARKRTOS_USE_LINUX_THREAD=1`，不进并集覆盖率分母） | fork 门禁第 9 / 10 档（thread / thread+appq）编译；`linux_fork.c` 无 pidns / `unshare` / `setns` / `NEWPID` 断言 |
+| T146 非 ARM LP64 `struct sigaction` 24 B / 8 字节掩码槽（`__SIZEOF_LONG__ == 8`） | 不编（`linuxabi64` / `linuxabi64sock` 的 `FORCE64` 仍是 12 B / 4 字节槽） | 编译；QEMU `[sig]` 第 10 组 6 条断言（2027-01-02 补）：`sa_mask = 1<<39` 安装 rc / 读回 bit 39 / `kill` rc / handler 跑一次且 `signo=15` / handler 内 `rt_sigprocmask` 查到 bit 39 / `sigreturn` 后 bit 39 清掉 |
+| T146 `arkrtos_linux_abi_sig_preempt` 调用点 | 不编（无档同时开 LINUX_ABI 与 SMP_SYMMETRIC；`t_t146` E6 直调函数） | LA64 `la_trap_c` 出口、SMP 对称 `sms_sym_switch` 各一处；LA64 出口由 fork 十档 `[sigpre]` 6 条断言（2027-01-02 补）：两个同优先级进程同时纯用户态自旋（`rdtime.d` 定时，子 500 ms 上界 / 父 150 ms），子进程被换下 CPU 时铺帧、handler 跑过且 `signo=10` 后子退出码 42；SMP 对称那处仍无 QEMU 断言 |
+| T146 实时信号 32..64 / `sigqueue` / 64 位屏蔽字 | 宿主 13 档（`t_t146`） | 编译；QEMU `[sig]` 42 条仍只投经典信号（1..32）；只有 `sa_mask` bit 39 那 6 条碰到高 32 位屏蔽字（不是实时投递）；实时信号投递 / `sigqueue` 仍无 QEMU 断言 |
+| T147 `FORK && THREAD` 分支（`lx_pidns_thread_exit`、`lx_pidns_exit` 组长保留、`on_task_exit` 线程提前返回） | 不编（13 档无 `ARKRTOS_USE_LINUX_THREAD=1`，不进并集覆盖率分母） | fork 门禁第 9 / 10 档（thread / thread+appq）编译；fork 十档 `[pidns]` 7 条断言（2027-01-02 补）覆盖 `clone(CLONE_NEWPID)` init=1、`unshare(NEWPID)` 状态机与嵌套 ns、`setns` 三个拒绝面；`FORK && THREAD` 分支本身（`lx_pidns_thread_exit` 等）仍无 QEMU 断言 |
 | T145 `ARKRTOS_USE_PAGING_SHM == 1` 帧池后端 | 不编（13 档无 `ARKRTOS_USE_PAGING_SHM=1`） | fork 门禁 SHM 档（第 3–10 档）编译并跑 `[shm]` 段（T21/T22 既有夹具）；默认档软件后端只有宿主断言，QEMU 默认档只编译 |
 | T148 LA64 RTC（`arkrtos_port_rtc_epoch_ms`、MTLB+28 映射 LS7A RTC） | 弱定义回 -1；宿主 RTC 模拟只在 `linuxabisigio` 档 | LA64 port 实现；QEMU `[linux]` 第 18 条 `REALTIME sec>=1700000000 (RTC)` 只在有 LS7A RTC 时成立（无 RTC 板必红） |
 
@@ -2856,7 +2856,7 @@ env -u PYTHONHOME -u PYTHONPATH py -3 tools/linux_abi_gate.py --no-build
 | `abi-split-la64` | 立即数 == 0 是 Linux、!= 0 是 Ark |
 | `abi-split-rv32` | `0x10..0x23` 归 Ark；`dup`/`dup3`（23/24）落在这一段里，所以另核「RV32 板级不开 ELF/ABI」——开 ABI 必须开 ELF 是 `features.h` 的 `#error`，歧义由构造不可达（不是靠推断） |
 | `build` | `make -f example/qemu_loongarch64/Makefile` 通过 |
-| `qemu-readout` | Linux 块 17 条 check 全 ok + PASS 行 + `exit code 7`；管道块 30 条 + `exit code 55`；信号块 36 条 + PASS 行 + `exit code 138`；dup 块 56 条（含 fcntl 20 条）+ `exit code 58`；同夹具另出 socketpair 端点 38 条、seccomp 16 条、bpf 20 条、memfd_secret 19 条 check 全 ok；rseq 块 16 条（开线程档时 20 条，由 `fork_gate` 单独校验）+ PASS 行 + `exit code 57`；旁路演示未受影响（九块合计 248 条） |
+| `qemu-readout` | Linux 块 18 条 check 全 ok + PASS 行 + `exit code 7`；管道块 30 条 + `exit code 55`；信号块 42 条 + PASS 行 + `exit code 138`；dup 块 56 条（含 fcntl 20 条）+ `exit code 58`；同夹具另出 socketpair 端点 38 条、seccomp 16 条、bpf 20 条、memfd_secret 19 条 check 全 ok；rseq 块 16 条（开线程档时 20 条，由 `fork_gate` 单独校验）+ PASS 行 + `exit code 57`；旁路演示未受影响（九块合计 255 条） |
 | `parser-selfcheck` | 把 16 种坏日志喂回判据，必须全判红 |
 
 socket 这一层是**两侧都有读数**的：宿主侧是 `tools/coverage_gate.py` 的第六个 Linux ABI 档
@@ -2868,8 +2868,8 @@ QEMU LA64 上 242 条 check 全 `ok` + `exit code 0`。
 
 fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**71 项**；fork / fork+COW / fork+COW+SHM / fork+COW+SHM+futex / fork+COW+SHM+futex+filemap / fork+COW+SHM+futex+filemap+mprotect / fork+COW+SHM+futex+filemap+mprotect+select / fork+COW+SHM+futex+filemap+mprotect+select+socket / fork+COW+SHM+futex+filemap+mprotect+select+socket+thread / fork+COW+SHM+futex+filemap+mprotect+select+socket+thread+appq **十档各跑一遍**，所以 build / qemu-readout / parser-selfcheck 各出现十次、compile-on 十次；再加十档共用的 `default-off` / `off-zero-symbols` / `off-zero-port` / `board-switch` / `restore-default` 五道，与九档各自的 `kconfig-wired-<档>` / `features-guard-<档>` / `default-off-<档>` 三件套二十七道，合计 71 项）：
 
-上面这些 `[fork]` 常量都不含 `[sched]`（U-28，63 条）与 `[sio]`（U-29 + U-31，38 条）——
-两个前缀各自单独计数，十档都跑同一份夹具，所以「换档时整段消失」不会被当成正常。
+上面这些 `[fork]` 常量都不含 `[sched]`（U-28，63 条）、`[sio]`（U-29 + U-31 + T88，46 条）、
+`[sigpre]`（T146 抢占投递调用点，6 条）与 `[pidns]`（T147，7 条）——四个前缀各自单独计数，十档都跑同一份夹具，所以「换档时整段消失」不会被当成正常。
 
 | 项 | 钉住什么 |
 |---|---|
@@ -2879,7 +2879,7 @@ fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**7
 | `off-zero-symbols` | 关档 RV32 编 `linux_abi.o` 零 `lx_clone`/`lx_wait4`/`s_child`；LA64 板级编 `elf`/`port`/`paging` 零 fork 符号 |
 | `compile-on` | LA64 + 两个 flag，四 TU + 夹具全编过 |
 | `build` | `make` 出 ELF |
-| `qemu-readout` | `[fork]` **47 条** check 全 `ok`、父子 pid 不同、PASS 行、`exit code 0`，且 hello / FS / 其余 Linux 夹具读数仍在；三条新读数（阻塞 `wait4` 真的等了 >= 40 ms / 父读端在子关掉自己那份之后仍读到 3 字节 / SIGCHLD handler 真被调到）逐条校验；另有 `MAP_FIXED` 段 6 条（§8.7，丢弃后内容为 0、地址不变、非对齐与共享形态被拒）与阻塞管道段 20 条（§8.15，阻塞读等到写 / 阻塞写等到排空 / 跨进程内容逐字节比对）逐条校验 |
+| `qemu-readout` | `[fork]` **47 条** check 全 `ok`、父子 pid 不同、PASS 行、`exit code 0`，`[sigpre]` 6 条与 `[pidns]` 7 条逐条校验，且 hello / FS / 其余 Linux 夹具读数仍在；三条新读数（阻塞 `wait4` 真的等了 >= 40 ms / 父读端在子关掉自己那份之后仍读到 3 字节 / SIGCHLD handler 真被调到）逐条校验；另有 `MAP_FIXED` 段 6 条（§8.7，丢弃后内容为 0、地址不变、非对齐与共享形态被拒）与阻塞管道段 20 条（§8.15，阻塞读等到写 / 阻塞写等到排空 / 跨进程内容逐字节比对）逐条校验 |
 | `qemu-readout`（COW 档） | fork+COW：`[fork]` **52 条** check 全 `ok`；内核日志 `shared>=1 / stack>=1 / copied=0`、至少一条 `pg cow copy ... ref=2`、无 `ref=1` 的 copy 行；两条 COW 读数（子看到 fork 前的值、父的写只落自己那份）逐条校验 |
 | `qemu-readout`（SHM 档） | fork+COW+SHM：`[fork]` **60 条** check 全 `ok`；六条 SHM 读数逐条校验（两条非法形态回 `-38`、映射成功、起始清零、父看到子写、子看到父 fork 之后的写）；内核日志另加至少一条 `pg shm map va=0x<n> pairs>=1` |
 | `qemu-readout`（futex 档） | fork+COW+SHM+futex：`[fork]` **147 条** check 全 `ok`；八十七条 futex 读数逐条校验（九条基本配对 + 七条多时间片 + 二十条第二档 + 三十七条 PI 与 robust + 十四条 PI 条件变量：位集 0 回 `-22`、相对/绝对超时各一条 `-110`、50 ms 墙钟、`CMP_REQUEUE` 期望值不符回 `-11`、缺 `uaddr2` 回 `-22`、位集 `bits=7`、改挂后旧地址 `WAKE` 回 0 与 `bits=3` 等）；SHM 与 COW 的全部判据同时仍在 |
@@ -2889,7 +2889,7 @@ fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**7
 | `qemu-readout`（socket 档） | fork+COW+SHM+futex+filemap+mprotect+select+socket：`[fork]` **242 条** check 全 `ok`；socket 段 48 条（语义 38 + U-30 的 dup 10）逐条校验（`127.0.0.1` 真 lwIP 回环上的 bind/listen/accept/connect/send/recv、名字查询、`SOL_SOCKET` 四条 option、非阻塞 `-EAGAIN`，含一条往返耗时回归门）；select / mprotect / filemap / SHM / COW / futex 的全部判据同时仍在 |
 | `qemu-readout`（thread 档） | fork+COW+SHM+futex+filemap+mprotect+select+socket+thread：`[fork]` **278 条** check 全 `ok`；线程段 36 条逐条校验（`clone(CLONE_THREAD)` 正负、两个 SETTID、`getpid`=tgid 且与夹具打出的父 pid 交叉相等、`gettid` 与父不同、`CLONE_SETTLS` 落 `$tp`、两栈不同址、父局部存活、`CHILD_CLEARTID` 清 0 + `FUTEX_WAIT` 被唤醒、四条参数门槛、线程后仍能 `fork`、线程发起与组长发起的 `exit_group` 各一条、U-32 的非组长 `execve == -EINVAL` 与组长 `execve == -ENOENT` 各一条）；socket 及以下各档判据同时仍在 |
 | `qemu-readout`（appq 档） | fork+…+thread+appq：`[fork]` **290 条** check 全 `ok`；配额段 12 条读数逐条校验（上限内 fork 与线程成、超限 fork 与超限线程回 `-11`、空间空闲时 fork 仍回 `-EAGAIN`、第三个线程回 `-11`、两个线程按 `CHILD_CLEARTID` + `FUTEX_WAIT` 归队、回收后立刻能再 fork、被阻塞的子进程被 `wait4` 真收走、退出码 3 照传），外加三行 `[appq]` 交叉证据（条数恰好 3、owner 同一个、上限读数 3）；thread 及以下各档判据同时仍在 |
-| `parser-selfcheck` | 10 种坏日志必须判红（COW 档另加 4 种：位掩码丢一位、父写丢失、整类删光 copy 行、fork 时搬了字节；SHM 档再加 5 种：删光 `pg shm map` 行、共享写没被父看到、子看不到父的写、共享页起始非 0、缺映射成功读数；futex 档再加 11 种（第二档 8 种 + PI 与 robust 3 种）：WAIT 没被叫醒、唤醒者只看到一半（`bits=1`）、无等待者 WAKE 回 1、多时间片 WAIT 被打成 `-EFAULT`、多时间片没跨过时间片、位集被忽略（`bits=7` 变 3）、改挂没搬走等待者、超时没到期；filemap 档再加 3 种：写回没发生、写回把文件截短、私有映射的改动被落盘；mprotect 档再加 7 种：只读页读不回来、粒度退化成 8 KB、违规写没被拦住、违规写改了父页、状态字当成退出码、缺违规日志行、缺成功读数；select 档再加 8 种：空管道被报就绪、EOF 不报就绪、满管道仍报可写、`fd_set` 没清位、超时被重新计时、`exceptfds` 被上报、坏 fd 被放过、缺 select 读数；socket 档再加 6 种；线程档再加 10 种：rseq 的 tick 中止读数改成 0、rseq 的 tick 清指针读数改成 1、CLEARTID 没清 0、join 的 WAIT 没被唤醒、`SETTLS` 没落 `$tp`、线程 `getpid` 不等于 tgid、两栈同址、线程发起的 `exit_group` 码被改成组长的、缺 `clone(CLONE_THREAD)` 读数、非组长 `execve` 闸门丢失（读数从 `-22` 变 `-2`）；配额档再加 5 种：超限线程被放行、空间空闲时 fork 被放行、回收后起不来、子进程没被回收、缺 `[appq]` 日志。累计 fork 10 / cow 14 / shm 19 / futex 30 / filemap 34 / mprotect 41 / select 49 / socket 55 / thread 65 / appq 70 种） |
+| `parser-selfcheck` | 21 种坏日志必须判红（COW 档另加 4 种：位掩码丢一位、父写丢失、整类删光 copy 行、fork 时搬了字节；SHM 档再加 5 种：删光 `pg shm map` 行、共享写没被父看到、子看不到父的写、共享页起始非 0、缺映射成功读数；futex 档再加 11 种（第二档 8 种 + PI 与 robust 3 种）：WAIT 没被叫醒、唤醒者只看到一半（`bits=1`）、无等待者 WAKE 回 1、多时间片 WAIT 被打成 `-EFAULT`、多时间片没跨过时间片、位集被忽略（`bits=7` 变 3）、改挂没搬走等待者、超时没到期；filemap 档再加 3 种：写回没发生、写回把文件截短、私有映射的改动被落盘；mprotect 档再加 7 种：只读页读不回来、粒度退化成 8 KB、违规写没被拦住、违规写改了父页、状态字当成退出码、缺违规日志行、缺成功读数；select 档再加 8 种：空管道被报就绪、EOF 不报就绪、满管道仍报可写、`fd_set` 没清位、超时被重新计时、`exceptfds` 被上报、坏 fd 被放过、缺 select 读数；socket 档再加 6 种；线程档再加 10 种：rseq 的 tick 中止读数改成 0、rseq 的 tick 清指针读数改成 1、CLEARTID 没清 0、join 的 WAIT 没被唤醒、`SETTLS` 没落 `$tp`、线程 `getpid` 不等于 tgid、两栈同址、线程发起的 `exit_group` 码被改成组长的、缺 `clone(CLONE_THREAD)` 读数、非组长 `execve` 闸门丢失（读数从 `-22` 变 `-2`）；配额档再加 5 种：超限线程被放行、空间空闲时 fork 被放行、回收后起不来、子进程没被回收、缺 `[appq]` 日志。累计 fork 21 / cow 25 / shm 41 / futex 52 / filemap 56 / mprotect 63 / select 71 / socket 77 / thread 87 / appq 92 种；其中 `[sigpre]` 2 种（少一条读数、退出码从 42 改成 1）与 `[pidns]` 3 种（少一条读数、插一条 FAIL、`setns` 读数被改）十档都加） |
 | `default-off-shm` / `kconfig-wired-shm` / `features-guard-shm` | SHM 开关的三件套：autoconf 为 0、Kconfig 有 `depends on ARKRTOS_USE_PAGING_COW`、features.h 有对应 `#error`；`off-zero-port` 另核关档没有 `arkrtos_port_paging_map_shared` |
 | `default-off-futex` / `kconfig-wired-futex` / `features-guard-futex` | futex 开关的三件套：autoconf 为 0、Kconfig 有 `depends on ARKRTOS_USE_LINUX_ABI`、features.h 有对应 `#error` |
 | `default-off-filemap` / `kconfig-wired-filemap` / `features-guard-filemap` | 文件映射开关的三件套：autoconf 为 0、Kconfig 四条 `depends on`（ABI / PAGING / PAGES / DEMAND）、features.h 四条 `#error` |
@@ -2903,8 +2903,9 @@ fork 那一档单独一道 `tools/fork_gate.py`（`ci_gate` 的 `fork` 项，**7
 插一条 FAIL、少一条 check，管道块去掉 PASS 行、退出码改成 1，信号块去掉 PASS 行、
 退出码改成 1，dup 块去掉 PASS 行、退出码改成 1、插一条 FAIL、少一条 check，
 fork 块把「阻塞读数改成没等」/「父读端改成 `-EBADF`」/「SIGCHLD 没被
-调到」，九种都必须被判红；U-29 起 `[sio]` 段另加三种（少一条、插一条 FAIL、改一个数字），
-同样必须被判红。
+调到」、`[sched]` / `[sio]` 各三种（少一条、插一条 FAIL、改一个数字）、`[sigpre]` 两种
+（少一条读数、退出码从 42 改成 1）与 `[pidns]` 三种（少一条读数、插一条 FAIL、
+`setns` 读数被改），十档都必须被判红。
 
 ## 11 本轮踩到的真 bug 与读数坑
 

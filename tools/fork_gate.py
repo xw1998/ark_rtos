@@ -124,6 +124,25 @@
      O_ASYNC stops delivery -> 0 ok`（关掉开关后命中数不变）、`close writer
      (EOF) sends SIGIO -> 1 ok`（EOF 也算「变可读」）。默认动作（不装 handler
      = 结束任务）不在这里做——会把任务中途杀掉，由宿主用例断言。
+  D5. SIGPRE 段（T146 抢占式信号投递的调用点，6 条，十档都编；[sigpre] 前缀
+     单独计数，不进十档的 [fork] 常量）：证的是「任务在纯用户态自旋、一次
+     系统调用都不发，时间片到期被换下 CPU 时，la_trap_c 出口对被打断点的
+     trap 帧调 arkrtos_linux_abi_sig_preempt 把 pending 信号铺上去」。
+     六条必现：pipe2 / clone / 子进程装好 handler 的 notify 字节 / kill /
+     wait4 收尸 / 子退出码 42（handler 在自旋期间跑过且 signo==10）。
+     反假绿：只有一个可运行任务时调度器不换人、抢占点走不到，所以父进程在
+     kill 之后也自旋；子进程自旋有上界，投递点没接线时它自旋完以 1 退出
+     （check 判红，不会挂死）。
+  D6. PIDNS 段（T147 PID 命名空间，7 条，十档都编；[pidns] 前缀单独计数）：
+     clone(CLONE_NEWPID) 的子进程是该 ns 的 1 号 init（getpid=gettid=1、
+     getppid=0、kill(1,0)=0、kill(2,0)=-ESRCH），它在 ns 里再 fork 一个
+     孩子（2 号、getppid=1）并 wait4 收回来（退出码 42），父 wait4 能收回
+     该 init；unshare(NEWPID) 放在子进程里做（第一次 0、第二次还没 fork
+     过 -EINVAL、调用者自己的号不变），之后 fork 出的子进程是 ns1 的 1 号
+     init（getpid=gettid=1、getppid=0、kill(1,0)=0）并以 42 退出；
+     setns(NEWPID) 的三个拒绝面：fd=-1 -> -EBADF、标准流 -> -EINVAL、
+     非 pidfd 的普通 fd -> -EINVAL。任务数峰值 3（父 + 子 + 孙），适配
+     appq 档每 App 3 个任务的上限（ARKRTOS_APP_MAX_TASKS=3）。
   E. 解析器自检：把合成坏日志喂给同一个判据（去掉 PASS、改退出码、插 FAIL、
      少一条 check、父子 pid 改成相同、去掉 exec rc=0），每种坏法都必须判红。
 
@@ -291,6 +310,16 @@ SCHED_CHECKS = 63
 # 结束任务）那一条 —— 它会中途杀掉任务，读数全丢；那一条由宿主用例
 # test_linux_abi_host.c 的 t_async_io 第 7 节断言。
 SIGIO_CHECKS = 46
+# [sigpre] 段（T146 抢占式信号投递的调用点，十档都在，与 [sio] 同型）：
+# 6 条 —— pipe2 / clone / 子进程装好 handler 的 notify 字节 / kill /
+# wait4 收尸 / 子退出码 42（handler 在纯用户态自旋期间跑过且 signo==10）。
+SIGPRE_CHECKS = 6
+# [pidns] 段（T147 PID 命名空间，十档都在）：7 条 —— clone(CLONE_NEWPID)
+# 建出子 ns、子进程是 1 号 init（pid/tid=1、ppid=0、kill(1,0)=0、
+# kill(2,0)=-ESRCH，且它在 ns 里 fork 的 2 号孩子 ppid=1）、wait4 收回来、
+# unshare(NEWPID) 状态机 + ns 子进程 init=1（exit 42）、setns 的三个拒绝面
+# （-EBADF / -EINVAL / -EINVAL）。峰值 3 任务，适配 appq 档配额。
+PIDNS_CHECKS = 7
 # [rseq] 段（U-33）：夹具本身 16 条；开了 CLONE_THREAD 的档多出 tick 抢占中止
 # 的四条（兄弟线程 clone>0 / 中止发生 / rseq_cs 被清 / 兄弟线程跑到底）= 20 条。
 RSEQ_CHECKS = 16
@@ -1038,6 +1067,12 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
     # [sio] 段（U-29）同样单独计数：前缀不同，十档的 EXPECT_* 仍然不用改。
     sio_ok = count(lambda s: s.startswith("[sio] ") and s.rstrip().endswith(" ok"))
     sio_fail = count(lambda s: s.startswith("[sio] ") and "FAIL" in s)
+    # [sigpre] / [pidns] 段（T146 抢占投递调用点 / T147 PID 命名空间）：
+    # 同样单独计数，不进 [fork] 常量。
+    sigpre_ok = count(lambda s: s.startswith("[sigpre] ") and s.rstrip().endswith(" ok"))
+    sigpre_fail = count(lambda s: s.startswith("[sigpre] ") and "FAIL" in s)
+    pidns_ok = count(lambda s: s.startswith("[pidns] ") and s.rstrip().endswith(" ok"))
+    pidns_fail = count(lambda s: s.startswith("[pidns] ") and "FAIL" in s)
     # [rseq] 段（U-33）：夹具用 ARKRTOS_USE_LINUX_THREAD 条件编译，所以线程档
     # （第九/十档）多出 tick 抢占中止的四条，其余八档仍是原来的 16 条。
     rseq_ok = count(lambda s: s.startswith("[rseq] ") and s.rstrip().endswith(" ok"))
@@ -1068,6 +1103,14 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
         problems.append("有 %d 条 [sio] check 打了 FAIL" % sio_fail)
     if sio_ok != SIGIO_CHECKS:
         problems.append("[sio] check 通过条数 %d != %d" % (sio_ok, SIGIO_CHECKS))
+    if sigpre_fail != 0:
+        problems.append("有 %d 条 [sigpre] check 打了 FAIL" % sigpre_fail)
+    if sigpre_ok != SIGPRE_CHECKS:
+        problems.append("[sigpre] check 通过条数 %d != %d" % (sigpre_ok, SIGPRE_CHECKS))
+    if pidns_fail != 0:
+        problems.append("有 %d 条 [pidns] check 打了 FAIL" % pidns_fail)
+    if pidns_ok != PIDNS_CHECKS:
+        problems.append("[pidns] check 通过条数 %d != %d" % (pidns_ok, PIDNS_CHECKS))
     if rseq_fail != 0:
         problems.append("有 %d 条 [rseq] check 打了 FAIL" % rseq_fail)
     if rseq_ok != (RSEQ_THREAD_CHECKS if thread else RSEQ_CHECKS):
@@ -1565,6 +1608,46 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
     for line, why in sio_req.items():
         if count(lambda s2, t=line: s2.strip() == "[sio] " + t) != 1:
             problems.append("缺 `[sio] %s` —— %s" % (line, why))
+    # SIGPRE 段（T146 抢占投递调用点）：逐条必现。只比总条数会被「少一条 A、
+    # 多一条 B」凑成同一个 6 骗过 —— 最要紧的是最后一条：子退出码必须是 42
+    # （handler 在纯用户态自旋期间真的跑过且 signo==10），不是 1。
+    sigpre_req = {
+        "pipe2 for the notify byte -> 0 ok":
+            "[sigpre] 的通知管道没建起来",
+        "clone for the spinner > 0 -> 1 ok":
+            "[sigpre] 的自旋子进程没 fork 出来",
+        "child armed the handler (notify byte) -> 1 ok":
+            "[sigpre] 子进程没装好 SIGUSR1 handler 就报信（或报信字节丢了）",
+        "kill(child, SIGUSR1) -> 0 ok":
+            "[sigpre] 向自旋子进程发 SIGUSR1 失败",
+        "wait4(child) reaped -> 1 ok":
+            "[sigpre] 自旋子进程没被 reap",
+        "child exit 42 (handler ran during user-mode spin) -> 42 ok":
+            "[sigpre] 子进程退出码不是 42：handler 没在纯用户态自旋期间被抢占点投递",
+    }
+    for line, why in sigpre_req.items():
+        if count(lambda s2, t=line: s2.strip() == "[sigpre] " + t) != 1:
+            problems.append("缺 `[sigpre] %s` —— %s" % (line, why))
+    # PIDNS 段（T147）：逐条必现。
+    pidns_req = {
+        "clone(CLONE_NEWPID) child > 0 -> 1 ok":
+            "[pidns] clone(CLONE_NEWPID) 没建出子进程",
+        "new ns init: pid 1, tid 1, ppid 0, kill(1,0) 0, kill(2,0) ESRCH -> 42 ok":
+            "[pidns] 新 ns 的 init 不是 pid/tid=1、ppid 不为 0、或 kill(1,0)/kill(2,0) 不对",
+        "wait4(new ns init) reaped -> 1 ok":
+            "[pidns] 新 ns 的 init 没被 wait4 收回来",
+        "unshare(NEWPID) state machine + ns child init=1 (exit 42) -> 42 ok":
+            "[pidns] unshare(NEWPID) 状态机（第二次 -EINVAL）或 ns 子进程不是 1 号 init（pid/tid=1、ppid=0、kill(1,0)=0）不对",
+        "setns(-1, NEWPID) == -EBADF -> -9 ok":
+            "[pidns] setns(-1, NEWPID) 没回 -EBADF",
+        "setns(stdin, NEWPID) == -EINVAL -> -22 ok":
+            "[pidns] setns(标准流, NEWPID) 没回 -EINVAL",
+        "setns(pipe fd, NEWPID) == -EINVAL -> -22 ok":
+            "[pidns] setns(非 pidfd 的普通 fd, NEWPID) 没回 -EINVAL",
+    }
+    for line, why in pidns_req.items():
+        if count(lambda s2, t=line: s2.strip() == "[pidns] " + t) != 1:
+            problems.append("缺 `[pidns] %s` —— %s" % (line, why))
     # 带任务号的两条读数：主人必须是本任务号（getown 与 dup 副本读回同一个数）。
     m_own = re.search(r"^\[sio\] getown reads back the task id -> (\d+) ok$",
                       text.replace("\r\n", "\n"), re.M)
@@ -1804,8 +1887,10 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
 
     if problems:
         return False, problems
-    return True, ["%d 条 check 全 ok、PASS 行与 exit code 0 都在，父子 pid 不同（%s != %s），旁路演示未受影响"
-                  % (expect_checks, m_par.group(1), m_chi.group(1))]
+    return True, ["%d 条 check 全 ok、PASS 行与 exit code 0 都在，父子 pid 不同（%s != %s），"
+                  "[sigpre] %d 条、[pidns] %d 条全 ok，旁路演示未受影响"
+                  % (expect_checks, m_par.group(1), m_chi.group(1),
+                     SIGPRE_CHECKS, PIDNS_CHECKS)]
 
 
 def self_check(good_text, cow=False, shm=False, futex=False, filemap=False,
@@ -1858,6 +1943,22 @@ def self_check(good_text, cow=False, shm=False, futex=False, filemap=False,
         "sio 数字被改": lambda s: s.replace(
             "[sio] getown on console is 0 -> 0 ok",
             "[sio] getown on console is 0 -> 7 ok"),
+        # [sigpre] / [pidns] 段（T146/T147，十档都在）：少一条、插一条 FAIL、
+        # 改一个数字（不带 FAIL 字样，只能靠逐字锚点判红）。
+        "sigpre 少一条读数": lambda s: s.replace(
+            "[sigpre] wait4(child) reaped -> 1 ok\n", ""),
+        "sigpre 退出码改成 1": lambda s: s.replace(
+            "[sigpre] child exit 42 (handler ran during user-mode spin) -> 42 ok",
+            "[sigpre] child exit 42 (handler ran during user-mode spin) -> 1 ok"),
+        "pidns 少一条读数": lambda s: s.replace(
+            "[pidns] wait4(new ns init) reaped -> 1 ok\n", ""),
+        "pidns 插一条 FAIL": lambda s: s.replace(
+            "[pidns] setns(stdin, NEWPID) == -EINVAL -> -22 ok",
+            "[pidns] setns(stdin, NEWPID) == -EINVAL -> -22 ok\n"
+            "[pidns] bogus -> 1 FAIL (want 0)"),
+        "pidns 读数被改": lambda s: s.replace(
+            "[pidns] setns(pipe fd, NEWPID) == -EINVAL -> -22 ok",
+            "[pidns] setns(pipe fd, NEWPID) == -EINVAL -> 0 ok"),
     }
     if thread:
         mutations.update({
