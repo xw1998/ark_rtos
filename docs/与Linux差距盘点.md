@@ -22,6 +22,14 @@
 > futex、文件映射、`mprotect`、`select`、socket、线程、进程配额），末档 322 条 check。**仍不做**
 > 的是发行版 glibc 二进制：`ld-linux-loongarch-lp64d.so.1` 不在仓内，且它要 futex/rseq/文件映射
 > 一大片 syscall；`mmap` 只做一次性快照 + 整文件写回。
+>
+> **2027-01-02 修订（T141–T148 后）**：上面「仍不做」的几项已经做了——符号链接/硬链接/节点文件（T141）、
+> FIFO 命名管道（T142）、`/dev/shm` 与 `shm_open` 落点（T143）、共享文件页与 `MAP_SHARED`+`MAP_FIXED`（T144）、
+> SysV 共享内存默认档软件后端（T145）、实时信号 32..64 + `sigqueue` 排队 + 抢占式投递（T146）、
+> PID 命名空间（T147）、64 位墙钟 + RTC + 可设 `CLOCK_REALTIME` 与阻塞等待睡到截止点（T148），`/proc` 也补到
+> 19 个固定名。发行版 glibc 动态二进制自 T119–T135 起已实跑（第七批 70 个应用，QEMU L2）。下表只把
+> T141–T148 直接改到的行按现状订正；其余行是 2026-11 的底稿，**逐条口径与边界以 [已知限制](已知限制.md) 与
+> [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) 为准**。
 
 先说清口径，免得把两种东西的差异当成"缺陷"：
 
@@ -49,7 +57,7 @@
 | POSIX 名字 | `pthread` / `semaphore` / `mqueue` / `unistd` / `dirent` / `sys/stat` / `fcntl` / `errno`；一份普通 C 程序改 include 列表即可编译上板 | [POSIX与Windows兼容层说明](POSIX与Windows兼容层说明.md) §4、§10 |
 | 文件类 POSIX | `open/read/write/lseek/stat/fstat/unlink/opendir/readdir/closedir` 直接打到 VFS；`FS_DEMO` 上板全过 | 同上 §4.7 |
 | socket / select | lwIP 2.1.3 + `socket/select` 兼容面，`SOCKET_DEMO` `pass=36 fail=0`（**回环**网卡） | [socket与select兼容层](socket与select兼容层.md) |
-| `/proc` | `version/uptime/meminfo/cpuinfo/tasks`，内容每次读取现生成 | `kernelsrc/include/arkrtos_features.h`（`ARKRTOS_USE_PROCFS`） |
+| `/proc` | `version`/`uptime`/`meminfo`/`cpuinfo`/`tasks`/`mounts`/`mountinfo`/`swaps`/`partitions`/`devices`/`modules`/`cmdline` 等 19 个固定名 + 每任务 `stat`/`statm`/`environ`/`mounts`/`mountinfo` 等（T148 G5 补全），内容每次读取现生成；仍缺 fd/fdinfo/exe/cwd/root/limits/sched 等无内核数据源的文件 | `kernelsrc/include/arkrtos_features.h`（`ARKRTOS_USE_PROCFS`） |
 | 设备模型 | 设备树（DTS 子集）+ compatible 匹配；`dt` 命令打印 20 节点 | [设备树](设备树.md) |
 | 驱动写法 | **Linux 驱动源码级移植 shim**：`platform_driver`+`probe()`+`of_*`+`devm_*`+`readl/writel`+`gpio_chip` 原样编进镜像（开关 `ARKRTOS_USE_LINUX_DRV` 默认 0）；首个驱动 i.MX6UL `gpio-mxc` 5 路 160 线，QEMU `[LDRV] PASS` | [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) |
 | 内核控制台 | `console` 命令族 + `mount/ls/cat/fs` 等，操作习惯向 Linux 靠 | [内核Shell控制台使用说明](内核Shell控制台使用说明.md)、[Shell与日志Linux化](Shell与日志Linux化.md) |
@@ -73,21 +81,21 @@
 
 | Linux 有 | Ark RTOS | 归类 |
 |---------|---------|------|
-| 进程（独立地址空间）+ `fork` / `exec` / `waitpid` | `fork` / `waitpid` 已有一档（`ARKRTOS_USE_LINUX_FORK`，默认关，2026-11-23 起，2026-12-06 实测十档）：十档按写时复制、`MAP_SHARED` 匿名共享页、futex（含 PI 与 robust）、文件映射写回、`mprotect` 页级写保护、`select`、socket、`CLONE_THREAD` 线程、进程配额逐档叠进，末档 `[fork]` 322 条 check（另有 LOCK 32、`[sched]` 63、`[sio]` 38、`[rseq]` 16（线程档 20）段每档都跑）；每进程 fd 表与继承、跨任务 `SIGCHLD`、真阻塞的 `wait4`（可重启系统调用）都已有读数。`exec` **有**两种形态：shell 的 `exec` 是内核命令（装载一个新 ELF 到新任务上跑），`execve`（Linux ABI 号 221，2026-11-21，QEMU LA64 实跑）是**真的替换当前任务映像**（任务号不变、fd 保留、成功不返回）；被装载的程序按 Linux 入口约定拿到 `sp -> argc/argv`。**边界**：SMP 下的 `exit_group` 强杀未验证；`execve` 从非组长线程发起一律 `-EINVAL`（U-32：本内核 tid 即任务号、`exec` 不换任务号，做不到「tid 变 pid」就不假装） | 已做（静态 ELF 装载、同任务 `execve`、十档 `fork`+`wait4`、写时复制、线程、进程配额） |
-| `getpid` / `getppid` / PID 命名空间 | 只有内核任务号（任务表索引），`getpid` 只有桩 | 取舍 |
-| 动态链接、`.so` 共享库、ELF 加载器 | 三类输入并存：装应用的 `.svcapp` 容器（整体复制到 RAM）、**静态链接的原生 ELF**（`exec`/`ld`，LA64 与 RV32 实跑；64 位/32 位字段表按 `__SIZEOF_LONG__` 选），以及 **`ARKRTOS_USE_DYNLOAD` 一档**（默认关，依赖 `ARKRTOS_USE_ELF`，板级要给 `ARKRTOS_ELF_INTERP_BASE/SIZE`）：按 Linux 约定装载 `PT_INTERP` 指定的解释器、铺 `auxv`、把入口换成解释器；解释器由本仓自带（`example/qemu_loongarch64/elf/ldso.c`），自己 `mmap` 装库、按各对象 `PT_TLS` 建线程块、做 RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` 四种重定位后跳回主程序，QEMU LA64 两次 `[dyn] PASS … TLS all applied`、两次 `exit code 105`（[动态链接与PT_INTERP](动态链接与PT_INTERP.md)）。系统调用按 asm-generic 编号，门禁把 42 个核心号与 Linux UAPI 逐条对账相等（[Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md)）。**仍不做**：发行版 glibc 二进制（`ld-linux-loongarch-lp64d.so.1` 不在仓内，且要 futex/rseq/文件映射一大片 syscall）、符号版本、发行版提供的 `.so` | 部分已做（自带解释器一档）+ 取舍（发行版二进制与共享库） |
+| 进程（独立地址空间）+ `fork` / `exec` / `waitpid` | `fork` / `waitpid` 已有一档（`ARKRTOS_USE_LINUX_FORK`，默认关，2026-11-23 起，2026-12-06 实测十档）：十档按写时复制、`MAP_SHARED` 匿名共享页、futex（含 PI 与 robust）、文件映射写回、`mprotect` 页级写保护、`select`、socket、`CLONE_THREAD` 线程、进程配额逐档叠进，末档 `[fork]` 322 条 check（另有 LOCK 32、`[sched]` 63、`[sio]` 38、`[rseq]` 16（线程档 20）段每档都跑）；每进程 fd 表与继承、跨任务 `SIGCHLD`、真阻塞的 `wait4`（可重启系统调用）都已有读数。`exec` **有**两种形态：shell 的 `exec` 是内核命令（装载一个新 ELF 到新任务上跑），`execve`（Linux ABI 号 221，2026-11-21，QEMU LA64 实跑）是**真的替换当前任务映像**（任务号不变、fd 保留、成功不返回）；被装载的程序按 Linux 入口约定拿到 `sp -> argc/argv`。**边界**：SMP 下的 `exit_group` 强杀协议有实现（`ARKRTOS_USE_LINUX_SMP_KILL`，默认关），QEMU `-smp 2` 已拿到 `[lxkill] group exit victims=1 waited=1 skipped=0` 与跨核回收断言读数，真机双核验收仍待；`execve` 从非组长线程发起一律 `-EINVAL`（U-32：本内核 tid 即任务号、`exec` 不换任务号，做不到「tid 变 pid」就不假装） | 已做（静态 ELF 装载、同任务 `execve`、十档 `fork`+`wait4`、写时复制、线程、进程配额） |
+| `getpid` / `getppid` / PID 命名空间 | `getpid`/`getppid`/`gettid` 等按当前命名空间作答（root ns 恒等 = 内部任务号）；**T147 起 PID 命名空间真实现**：`unshare`/`setns`/`clone(.3)` 的 `CLONE_NEWPID`、4 槽子 ns 表、祖先链每 ns 各一号、全链 pid 翻译、退出杀子与槽回收；只有 FORK 档有子进程可加入子 ns，USER/NS/MNT/UTS/IPC/CGROUP/TIME 仍 `-EPERM` | 部分已做（PID ns 一种）+ 取舍（其余命名空间） |
+| 动态链接、`.so` 共享库、ELF 加载器 | 三类输入并存：装应用的 `.svcapp` 容器（整体复制到 RAM）、**静态链接的原生 ELF**（`exec`/`ld`，LA64 与 RV32 实跑；64 位/32 位字段表按 `__SIZEOF_LONG__` 选），以及 **`ARKRTOS_USE_DYNLOAD` 一档**（默认关，依赖 `ARKRTOS_USE_ELF`，板级要给 `ARKRTOS_ELF_INTERP_BASE/SIZE`）：按 Linux 约定装载 `PT_INTERP` 指定的解释器、铺 `auxv`、把入口换成解释器；解释器由本仓自带（`example/qemu_loongarch64/elf/ldso.c`），自己 `mmap` 装库、按各对象 `PT_TLS` 建线程块、做 RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` 四种重定位后跳回主程序，QEMU LA64 两次 `[dyn] PASS … TLS all applied`、两次 `exit code 105`（[动态链接与PT_INTERP](动态链接与PT_INTERP.md)）。系统调用按 asm-generic 编号，门禁把 42 个核心号与 Linux UAPI 逐条对账相等（[Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md)）。**发行版 glibc 动态二进制已跑通**（2026-12-06 起 `PT_INTERP` 认真 `ld.so`；T119–T135 七批实跑 Debian loong64 原件，第七批 70 个应用，只有 QEMU L2 读数，边界逐条在 [已知限制](已知限制.md)）；`mmap` 文件映射自 T144 起在 FILEMAP 档支持共享页 `MAP_SHARED` 与 `MAP_FIXED` | 已做（静态 / 自带解释器 / 发行版 glibc 动态，QEMU L2） |
 | `argv` / `argc` / 环境变量 | `.svcapp` 的 App 入口仍是 `main(void)`，没有 argv；**被 `exec` 装载的 ELF 程序按 Linux 入口约定拿到 `sp -> argc/argv`**（实测 `argc=4`、`argv[0..3]` 逐字对上），但**无 `environ`** | 取舍（`.svcapp`）+ 已做（ELF 的 argv） |
-| 信号（`signal` / `sigaction` / `kill`） | Ark 自己的 POSIX 层**没有 signal API**，任务间同步用事件组、信号量、互斥量、消息队列、条件变量。**Linux ABI 档下另有一档**（2026-11-21 落地，2026-11-23 扩跨任务）：`rt_sigaction` / `rt_sigprocmask` / `kill` / `tkill` / `tgkill` / `rt_sigreturn` 六个号，**支持跨任务投递**（按 pid 定位目标进程槽，目标卡在阻塞 `wait4` 时唤醒它），在系统调用返回前投递，无抢占、无实时信号、无 `siginfo`；信号帧 = 32 B 头 + 整份 trap 帧快照 | 部分已做（Linux ABI 一档，含跨任务）+ 取舍（Ark POSIX 层） |
-| `pipe` / `FIFO` / Unix domain socket | `pipe2` 已做（2026-11-21，QEMU LA64 实跑，Linux ABI 号 59）：环形缓冲 + 两端引用计数、**默认阻塞 + `O_NONBLOCK` 档**（U-26，2026-11-27）、跨 `execve` 存活；FIFO 与 Unix domain socket 仍无，等价物是消息队列 + socket（回环） | 部分已做 + 取舍 |
-| System V / POSIX 共享内存 `shm` | 无 `shmget`/`shm_open`；只有 MPU 的共享窗口（用于小程序交接，不对外当通用 IPC） | 取舍 |
-| `clone` / 命名空间 / 容器 | 无 | 取舍 |
+| 信号（`signal` / `sigaction` / `kill`） | Ark 自己的 POSIX 层**没有 signal API**，任务间同步用事件组、信号量、互斥量、消息队列、条件变量。**Linux ABI 档下有真信号面**（T146 收口）：信号 1..64（`LX_NSIG=65`）、64 位屏蔽字、`rt_sigaction`/`rt_sigprocmask`/`rt_sigpending`/`rt_sigtimedwait`/`rt_sigqueueinfo`/`rt_tgsigqueueinfo`/`rt_sigreturn`/`kill`/`tkill`/`tgkill`、`F_SETSIG`/`F_GETSIG`；每进程 `LX_RTQ_MAX=16` 条 FIFO 实时信号队列（满 `-EAGAIN`）、`siginfo`/`SA_SIGINFO`、`sigaltstack`/`SA_ONSTACK`、跨任务投递 + 抢占式投递（LA64 trap 出口与对称调度切换点各一处）；边界：非 FORK 档无作业控制（FORK 档自 T90/T92 起简化作业控制）、16 条排队上限、单核验证、内核态不打断 | 部分已做（Linux ABI 档）+ 取舍（Ark POSIX 层） |
+| `pipe` / `FIFO` / Unix domain socket | `pipe2`（59）环形缓冲 + 两端引用计数、默认阻塞 + `O_NONBLOCK` 档、跨 `execve` 存活；**FIFO（T142）**：`mknodat` S_IFIFO 节点上 open 得到真管道（`lx_fifo_open` 复用管道环形缓冲，O_RDONLY/O_WRONLY/O_RDWR，阻塞重放与退出清登记，stat/statx/poll/fcntl）；**Unix domain socket 只有受限真实现**（命名 bind / 抽象名 / `listen` / `accept4` / `connect` / DGRAM 按名字路由 / `unlinkat` 摘名）；边界：FIFO 缓冲固定 256 B、`F_SETPIPE_SZ` 不扩缩容、单核验证 | 部分已做 |
+| System V / POSIX 共享内存 `shm` | **T143 `/dev/shm` 命名共享内存**（`shm_open` / `shm_unlink` 落点：虚拟目录 + 8 个命名对象，权限/时间/目录项语义，不落盘）；**T144 共享文件页**（FILEMAP 档 `MAP_SHARED` 影子 diff 合并 + 12 入口同步点，`MAP_SHARED`+`MAP_FIXED` 已接受）；**T145 SysV `shm*` 默认档也有软件后端**（8 KB 四槽，系统调用边界同步）；边界见 [已知限制](已知限制.md) | 已做（受限真实现） |
+| `clone` / 命名空间 / 容器 | `clone`/`clone3` 十档（含 `CLONE_THREAD` 线程、`CLONE_NEWPID` 自 T147）；**PID 命名空间真实现**（4 槽子 ns 表、祖先链各一号、`unshare`/`setns`/`clone` 的 `CLONE_NEWPID`、全链 pid 翻译与退出杀子回收）；其余命名空间位（USER/NS/MNT/UTS/IPC/CGROUP/TIME）仍 `-EPERM`，无容器/cgroup | 部分已做（PID ns）+ 取舍（其余） |
 
 ### 2. 内存管理
 
 | Linux 有 | Ark RTOS | 归类 |
 |---------|---------|------|
 | MMU 虚拟内存、地址翻译、按需分页、swap | **窗口档**（Cortex-M / RV32）：只有 MPU/PMP 分段保护，没有地址翻译。**页表档**（LoongArch64）：页表 + PLV3 已实跑，且有每 App 地址空间（同 VA 多实例）、每空间 ASID、4 KB 页帧分配器、按需缺页、页替换（swap），读数见 [QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.21–§5.29；**仍缺** TLB shootdown（改映射后按 ASID 定向失效，多核要 IPI）与真实硬件验证 | 窗口档是取舍（硬件前提）；页表档的 shootdown 是欠账（[欠账盘点](欠账盘点.md) 的 U-7 剩余半条） |
-| `mmap` / `munmap` / `brk` / `sbrk` | 默认档无；App 内存来自槽位 RAM 窗口 + App 侧 arena（`arkrtos_posix_malloc`，默认 1 KB）。Linux ABI 档有最小实现：匿名 `mmap` + 文件映射与整文件写回（`ARKRTOS_USE_PAGING_FILEMAP`，默认关）+ 真 `mmap` 语义 `MAP_FIXED`（按需分页档，§8.7，只认匿名私有）；仍没有共享文件页的并发写（页级写保护已做，见 §8.6），见 [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §8.5 | 取舍 + 部分交付（Linux ABI 档） |
+| `mmap` / `munmap` / `brk` / `sbrk` | 默认档无；App 内存来自槽位 RAM 窗口 + App 侧 arena（`arkrtos_posix_malloc`，默认 1 KB）。Linux ABI 档：匿名 `mmap` + 按需分页 `MAP_FIXED`；文件映射（`ARKRTOS_USE_PAGING_FILEMAP`，默认关）自 T144 起支持 **共享文件页**（O_RDWR 文件 `MAP_SHARED`，影子 base 逐字节 diff 合并、12 个入口同步点）与 `MAP_SHARED`+`MAP_FIXED` 覆盖旧映射；一致性是「入口同步点 + 影子合并」不是页缓存，边界见 [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §8.5 | 取舍 + 部分交付（Linux ABI 档） |
 | 内核统一管理物理内存 | 内核不是分配器：地址在 `config/arkrtos_partition.h` 定义一次，槽位窗口在安装时绑定 | 取舍 |
 | 内存超售 / OOM killer | 无。越界由 MPU/PMP 或 TLB 条目当场拦；**栈哨兵只写入没人检查**（`stack_bottom[0]` 写 `0xed01`，全仓没有读它，见 [欠账盘点](欠账盘点.md) 的 U-13） | 取舍 + 欠账（栈哨兵） |
 
@@ -102,11 +110,11 @@
 | Linux 有 | Ark RTOS | 归类 |
 |---------|---------|------|
 | ext4 / xfs / btrfs / tmpfs / sysfs / debugfs / FUSE… | 只有四种：**ramfs（易失 `/`）、littlefs（持久卷）、devfs 镜像、procfs（只读扁平）** | 取舍（小系统） |
-| 符号链接 `symlink` / 硬链接 `link` | VFS **刻意不做** symlink/link（见 `docs/architecture.md §9`）；POSIX 层现在有 `link()`/`symlink()`/`readlink()` 三个名字，前两个**恒返 `EPERM`**，`readlink()` 按真实语义报 `ENOENT`/`EINVAL`，不假装成功 | 取舍（名字已接线，能力不做） |
+| 符号链接 `symlink` / 硬链接 `link` | **T141 已补**：上游 `ark_vfs` 6ac4fff 起保存符号链接目标、硬链接、FIFO/设备节点/socket 节点与 canonicalize；VFS 门面 `app_symlink`/`app_link`/`app_mknod`/`app_readlink` 等落地，Linux ABI 的 `symlinkat`/`linkat`/`readlinkat`/`mknodat` 等 15 个号接线（见 [路线图](Linux二进制100%兼容-口径与路线图.md) T141） | 已补齐（Linux ABI 档） |
 | `truncate` / `ftruncate` | **已支持**：`ark_vfs_truncate`/`ark_vfs_ftruncate` + fsdrv `truncate` 回调 + `ARK_FS_CAP_TRUNC`，littlefs 与 ramfs 都实现；POSIX 名 `truncate()`/`ftruncate()` 已接线 | 已补齐 |
 | `mkdir` / `rename` / `rmdir` | VFS 有 `mkdir` / `rename` / `unlink`，POSIX 层**已全部接线**（`mkdir` 在 `sys/stat.h`，`rmdir`/`rename`/`unlink` 在 `unistd.h`） | 已补齐 |
-| `inode` 语义（`st_ino` / `st_nlink`） | `struct stat` 故意只放 VFS 答得出的字段：`st_mode` 类型位、`st_size`、`st_mtime`；**无 `st_ino`/`st_nlink`** | 取舍 |
-| 文件权限 `rwx`、属主/属组 | **无权限位、无 `chmod` 语义的 rwx**；模型是"这个 App 能不能走到这个路径" | 取舍 |
+| `inode` 语义（`st_ino` / `st_nlink`） | Linux ABI 档的 `struct stat`：`st_ino` 是规范化绝对路径的 FNV-1a 64 位哈希（T119；无路径身份的标准流/memfd 恒 0），`st_nlink`/硬链接随 T141 的 VFS meta 有真实值；`statx` `stx_ino` 同口径；改名后路径哈希会变 | 部分已做（Linux ABI 档） |
+| 文件权限 `rwx`、属主/属组 | VFS 节点自 B5b 起存 `mode`/`uid`/`gid`/`mtime`（Linux ABI 档 `chmod`/`chown`/`utimensat` 族落在这里）；**只存不强制**：无多用户、`chmod`/`chown` 不做权限检查、`umask` 只记账，`access` 按 mode 位判；POSIX 层仍是「这个 App 能不能走到这个路径」 | 取舍 + 部分已做（Linux ABI 档） |
 | `ioctl` / `fcntl` 锁 / `flock` | 无文件锁；设备侧 `ctrl` 是私有控制接口，不是 POSIX `ioctl` | 取舍 |
 | `inotify` / `epoll` | 无（有 `select`/`poll` 兼容面，底在 lwIP）；无 `epoll`、无 `inotify` | 取舍 |
 | 挂载选项 / loop 设备 / 绑定挂载 | `mount` 只按名字挂卷，无选项、无 loop、无 bind mount | 取舍 |
@@ -150,8 +158,8 @@
 
 | Linux 有 | Ark RTOS | 归类 |
 |---------|---------|------|
-| RTC、墙钟、时区、`localtime` / `strftime` | **无 RTC、无日历**；`CLOCK_REALTIME` 被别名到单调时钟（不报错答案）；`st_mtime` 是**开机以来秒数**；`localtime` 不提供 | 取舍 |
-| `timerfd` / POSIX 定时器 | 有软件定时器（SVC 0x17）；无 `timerfd` | 取舍 |
+| RTC、墙钟、时区、`localtime` / `strftime` | **T148 起有 64 位墙钟 + RTC**：首次读墙钟惰性向 port 问一次 RTC（`arkrtos_port_rtc_epoch_ms`；LA64 读 QEMU LS7A RTC，UTC 口径），无 RTC 退回「开机时长 + 0 偏移」；`CLOCK_REALTIME` 可设（`clock_settime`/`settimeofday`，单身份按 Linux 特权调用者语义）、`gettimeofday` 真实现；边界：RTC 按 UTC 解释、设墙钟不回写 RTC、`st_mtime` 仍是开机以来秒数、无时区库/`localtime` | 部分已做 + 取舍（时区/日历库） |
+| `timerfd` / POSIX 定时器 | 软件定时器（SVC 0x17）+ Linux ABI 档的 `timerfd_create/settime/gettime`（T3）与 `timer_create/settime/gettime`（T16，受限真实现，边界见 [已知限制](已知限制.md)） | 部分已做（Linux ABI 档） |
 
 ### 8. 系统管理 / 用户空间
 
@@ -181,18 +189,19 @@
 | 优先级 | 欠账 | 现状 | 备注 |
 |--------|------|------|------|
 | 高 | 真实以太网收发 | 只有回环网卡 | 需板级 PHY 驱动 + RMII 引脚；是"能不能说支持网络"的分水岭 |
-| 中 | 软/硬链接能力 | 名字已接线，`link`/`symlink` 恒返 `EPERM` | VFS 无 inode / 无第二名字，属架构取舍；改要动命名空间模型 |
-| 中 | 文件锁、`epoll` | 无 | 按需补，不是迁移硬门槛 |
+| 中 | 软/硬链接能力 | **已补（T141）**：VFS 符号/硬链接 + `symlinkat`/`linkat`/`readlinkat`/`mknodat` 等 15 个号 | 见 [路线图](Linux二进制100%兼容-口径与路线图.md) T141 |
+| 中 | 文件锁、`epoll` | **Linux ABI 档已有**：`flock`/记录锁/OFD 锁（T2e/T39）、`epoll_*` 与 `inotify_*`（T3） | 见 [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) |
 | 低 | `nice` / `sched_setscheduler` 等调度 POSIX 名字 | 无 | 建线程时已能定优先级，够用 |
 | 低 | `/sys` 风格可写内核属性面 | 无（`/proc` 只读） | 有需要再做 |
 
 **不打算做的**（第一类取舍，这里明确写下以免反复被当成"还没做"）：
-发行版 glibc 二进制与发行版提供的 `.so` 共享库（自带解释器一档已做，见上表）、多用户 / uid-gid、
-电源管理、ASLR、内核模块、包管理器、共享内存 IPC、`/sys`+热插拔、对称多核自动负载均衡
+多用户 / uid-gid、电源管理、ASLR、内核模块（`.ko` 移出范围，见 [已知限制](已知限制.md)）、
+包管理器、`/sys`+热插拔、对称多核自动负载均衡
 （SMP 已有 AMP 分核与显式任务迁移；**静态 ELF 装载、Linux 入口约定、asm-generic 系统调用 ABI（含默认
-阻塞管道（U-26）、信号、`dup`/`fcntl`、`rseq`）、自带解释器的动态链接、`fork`/`wait4` 十档、
-写时复制、线程与进程配额都已经做了，不在此列**；仍欠的是 SMP 下 `exit_group` 强杀与抢占式
-信号投递）。
+阻塞管道（U-26）、信号 1..64 与实时队列、`dup`/`fcntl`、`rseq`）、自带解释器与发行版 glibc 的动态链接、
+`fork`/`wait4` 十档、写时复制、线程与进程配额、FIFO、`/dev/shm`、共享文件页、SysV 共享内存、PID 命名空间、
+64 位墙钟与 RTC、`/proc` 19 个固定名都已经做了，不在此列**；抢占式信号投递 T146 已做，SMP 下 `exit_group` 强杀
+协议已做、QEMU `-smp 2` 有读数，仍欠真机双核验收）。
 
 ---
 

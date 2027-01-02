@@ -76,9 +76,9 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 98 | `futex` | 十二档 op：`WAIT`/`WAKE`/`WAKE_OP`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET`（含超时与位集）+ PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` + 条件变量的 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`，键 = 物理帧 + 页内偏移（`ARKRTOS_USE_LINUX_FUTEX`，§8.4 / §8.4b / §8.4c） | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
 | 99 | `set_robust_list` | 登记「持有者死掉时要替我交代的锁链」：链头非空、8 字节对齐、长度装得下 `next/futex_offset/pending` 三格，否则 `-EINVAL`（§8.4b） | `set_robust_list with a short length == -EINVAL -> -22 ok` / `set_robust_list on a well formed head == 0 -> 0 ok` |
 | 100 | `get_robust_list` | 只认自己（本内核没有可查询的第二个进程身份），别人的 pid 如实 `-ESRCH`；出参指针为空 `-EFAULT`（§8.4b） | `get_robust_list(self) == 0 -> 0 ok` / `get_robust_list reports the length we registered -> 24 ok` / `get_robust_list on a foreign pid == -ESRCH -> -3 ok` |
-| 101 | `nanosleep` | `(rqtp, rmtp)` 相对睡眠：`tv_nsec >= 1e9` 或负值进入时就 `-EINVAL`；0 ns 立刻返 0；按 100 ms 时间片挂起重放（`LX_RET_RETRY`），**截止点在第一次进入时算死**，重放不顺延；未屏蔽待投递信号时 `-EINTR` 并把剩余时间写回 `rmtp`（写不回去则 `-EFAULT` 盖过 `-EINTR`），见 §1.4 | 宿主：`0 ns -> 0`、`1 ns` 睡 1 ms、250 ms 分三段 100/100/50、`-EINVAL`/`-EFAULT`/`-EINTR` 各一条 |
-| 115 | `clock_nanosleep` | `(clockid, flags, rqtp)`；只认 `MONOTONIC`/`MONOTONIC_RAW`，`REALTIME` 明确 `-ENOSYS`（无墙钟）；`flags` 只认 `TIMER_ABSTIME`，其余位 `-EINVAL`（不忽略）；ABSTIME 时 `rqtp` 是内核毫秒坐标上的绝对时刻，不需要跨重放的状态 | 宿主：ABSTIME 过去时刻立刻 0、未来时刻按「还差 20 ms」睡、未知 clockid/flags 各 `-EINVAL` |
-| 113 | `clock_gettime` | `MONOTONIC` 返内核节拍；`REALTIME` 返 `-ENOSYS` | `MONOTONIC -> 0 ok` / `REALTIME -> -38 ok` |
+| 101 | `nanosleep` | `(rqtp, rmtp)` 相对睡眠：`tv_nsec >= 1e9` 或负值进入时就 `-EINVAL`；0 ns 立刻返 0；**T148 起一次睡到截止点**（登记与 `block_in_critical(lx_block_ms(1, dl))` 同一临界区，不再按 100 ms 切片；上限 `LX_BLOCK_MS_MAX`），**截止点在第一次进入时算死**，重放不顺延；未屏蔽待投递信号时 `-EINTR` 并把剩余时间写回 `rmtp`（写不回去则 `-EFAULT` 盖过 `-EINTR`），见 §1.4 | 宿主：`0 ns -> 0`、`1 ns` 睡 1 ms、250 ms 一次睡满 + 被叫醒后续睡 150 ms、超长夹 0x3FFFFF、`-EINVAL`/`-EFAULT`/`-EINTR` 各一条 |
+| 115 | `clock_nanosleep` | `(clockid, flags, rqtp)`；认 `MONOTONIC`/`MONOTONIC_RAW`/`REALTIME`（REALTIME 自 T148 起按 64 位墙钟绝对时刻换算）；`flags` 只认 `TIMER_ABSTIME`，其余位 `-EINVAL`（不忽略）；ABSTIME 时 `rqtp` 是 64 位毫秒坐标上的绝对时刻（单调或墙钟），不需要跨重放的状态 | 宿主：ABSTIME 过去时刻立刻 0、未来时刻按「还差 20 ms」睡、墙钟 3000000000 下目标 3000000003 睡 3000 ms、未知 clockid/flags 各 `-EINVAL` |
+| 113 | `clock_gettime` | `MONOTONIC`/`MONOTONIC_RAW` 返内核毫秒；`REALTIME` 返 64 位墙钟（T148；无 RTC 的板子是「开机时长 + 0 偏移」的 T123 口径）；coarse 两个号与 fine 同源；time32 号截 int32 | `MONOTONIC -> 0 ok` / QEMU `REALTIME sec>=1700000000 (RTC) -> 1 ok` / 宿主 `t_t148` A–G 组（设时回读、错误面、RTC 惰性、墙钟睡眠、futex 墙钟超时、定时器收紧、封顶） |
 | 118 | `sched_setparam` | 只改优先级、策略不变；`OTHER`/`BATCH`/`IDLE` 上 `priority != 0` 与 `DEADLINE` 上都回 `-EINVAL`（同 Linux：后者改用 `sched_setattr`）（§8.17） | `[sched]` 段 63 条，其中 `getparam FIFO priority is 88 -> 88 ok`、`setparam` 错误面见宿主 633 条 |
 | 119 | `sched_setscheduler` | `pid`/`policy`/`sched_param*`；FIFO/RR 落 `100-priority`，OTHER/BATCH 落 `128+nice`，IDLE 落 147；`DEADLINE` 无字段承载三元组，回 `-EINVAL`（§8.17） | `getscheduler default -> 0 ok` / `getparam FIFO priority is 88 -> 88 ok` |
 | 120 | `sched_getscheduler` | 读 TCB 里的 `sched_policy`（策略跟随任务槽，不另开私表）（§8.17） | `getattr policy is DEADLINE -> 6 ok`（同一字段回读） |
@@ -105,7 +105,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 215 | `munmap` | 只返 0，**不归还地址** | 走同一返回路径 |
 | 220 | `clone` | 只做 fork：`flags` 必须 0 或 `SIGCHLD`、`child_stack` 必须 0；复制整份地址空间 + 造新任务，子返 0 父返子号（§8，`ARKRTOS_USE_LINUX_FORK`） | `clone(child_stack!=0) == -EINVAL -> -22 ok` / `parent child=12` / `child pid != parent pid -> 1 ok` / `exit code 0` |
 | 221 | `execve` | 同任务换镜像：铺段进调用者自己的空间、把入口/`sp`/`tp` 写回 trap 帧；成功不返回 | `stage2 pid==stage1 pid -> 11 ok` / `image reloaded (.data marker) -> 1 ok` / `fd 3 survived -> 1 ok` / `heap cursor reset -> 34668544 ok` / `exit code 42`（§5） |
-| 222 | `mmap` | 匿名私有 / 匿名共享（后者要 `ARKRTOS_USE_PAGING_SHM`，§8.3）；**`MAP_FIXED` 已有**（按需分页档，只认匿名私有，§8.7）；同时给 `PRIVATE|SHARED` 回 `-ENOSYS` | `mmap>0 -> 1 ok` / `mmap write/read -> 1 ok` / `MAP_FIXED discarded the old bytes -> 1 ok`（§8.7，6 条） |
+| 222 | `mmap` | 匿名私有 / 匿名共享（后者要 `ARKRTOS_USE_PAGING_SHM`，§8.3）；**`MAP_FIXED` 已有**（按需分页档仅匿名私有 §8.7；文件/memfd 映射自 T144 起接受 `MAP_SHARED`+`MAP_FIXED`，§8.21）；同时给 `PRIVATE|SHARED` 回 `-ENOSYS` | `mmap>0 -> 1 ok` / `mmap write/read -> 1 ok` / `MAP_FIXED discarded the old bytes -> 1 ok`（§8.7，6 条） |
 | 260 | `wait4` | 只认 `options 0/WNOHANG`；`pid > 0` 按 pid、`pid == 0` 同进程组（`lx_proc_eff_pgid(me)`，T116）、`pid == -1` 任意、`pid < -1` 按 `-pid` 进程组（T115）；**无 `WNOHANG` 时真阻塞**（可重启系统调用，§8.1），不编造状态，reap 后记账清零（§8） | `wait4 returned child pid -> 12 ok` / `WEXITSTATUS == 42 -> 42 ok` / `wait4(child) again == -ECHILD -> -10 ok` / `blocking wait4 blocked >= 40 ms -> 1 ok` |
 | 274 | `sched_setattr` | `struct sched_attr` 逐字段按字节读（VER0 48 字节，`size < 48` 回 `-EINVAL`）；系统调用 `flags` 或 `sched_flags` 非 0 一律 `-EINVAL`；`DEADLINE` 走 `arkrtos_task_dl_set()`，准入失败 `-EBUSY`；非 deadline 策略上三个时间参数必须全 0（§8.17） | `setattr DEADLINE 100% bandwidth -> EBUSY -> -16 ok` / `setattr DEADLINE 1ms/2ms/100ms is admitted -> 0 ok` |
 | 275 | `sched_getattr` | 回写同一布局；`size >= 56` 时两个 util 字段写 0（不做利用率跟踪，但字段必须给定值）（§8.17） | `getattr policy is DEADLINE -> 6 ok` / `getattr DEADLINE deadline round-trips -> 2000000 ok` |
@@ -217,21 +217,51 @@ fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL`）。能真改长度的是
 调度策略那十二个号（118-127、274/275）读数在 `[sched]` 前缀下：它们是 §8.17 的翻译层证据，
 与内核 deadline 类的「选择次序/预算」证据（宿主 `test_deadline_class` 52 条）分工不同，不能互相替代。
 
-### 1.4 睡眠没有墙钟，按时间片重放，被信号打断时回填剩余时间
+### 1.4 墙钟 64 位 + 可设 + RTC；阻塞等待睡到截止点，被信号打断时回填剩余时间
 
-**没有墙钟**，所以 `clock_gettime(REALTIME)` 与 `clock_nanosleep(CLOCK_REALTIME, …)`
-一律 `-ENOSYS`：拿开机时长冒充「现在几点」会让程序算出一个错误的绝对时刻，比
-「明确不支持」更糟。`MONOTONIC` 与 `MONOTONIC_RAW` 都是内核毫秒计数。
+**墙钟是 64 位毫秒**（`s_wall_epoch_ms` long long，读数 = `arkrtos_kernel_get_time()`
++ 纪元偏移）：2027 年的 Unix 毫秒约 1.79e12，32 位上限 49.7 天，既有的 T123 口径
+是「开机时长 + 纪元偏移」，现在偏移与读数都升 64 位，49.7 天回绕与 2038 年 sec
+截断的隐患一并消掉（time32 落点仍按目标 ABI 截成 int32 —— 那是 time32 接口自己
+的边界）。**首次读墙钟时向 port 惰性问一次 RTC**（`arkrtos_port_rtc_epoch_ms`，
+只问一次、失败不再问）：问到就把偏移设成「RTC 时刻 − 开机时长」；没有 RTC 的板子
+弱定义回非 0，偏移保持 0（读数退回 T123：开机时长当墙钟用）。LA64 port 实现读
+QEMU LS7A RTC（MTLB +28 映射 `0x100D0100`，`TOYREAD0/1` 拼 UTC 年月日时分秒并按
+范围校验）。RTC 时刻按 **UTC** 解释：板上把 TOY 写成本地时间的话，这里没有时区
+数据库可换算 —— 边界记在 [已知限制](已知限制.md)。
 
-**相对睡眠的截止点在第一次进入时算死**（`now + 时长`），存在每任务一个的槽里
-（`s_sleep[task]`，与 futex/select 的超时同一套写法）。时间片醒来重放时**只用**
-槽里的截止点：若每次重放都重新算一遍 `now + 时长`，就永远也到不了期 —— 这是这
-类实现最常见的一种活锁，用例里用「250 ms 分三段 100/100/50」把它钉住（第三段只剩
-50 ms，证明累计口径，而不是又睡一整片）。
+**`CLOCK_REALTIME` 可以设**（`clock_settime`(112)/`clock_settime64`(404)、
+`settimeofday`(170)）：本内核单身份（uid 0、没有 caps 模型），没有可拒绝的「非特权
+调用者」，按 Linux 特权调用者的语义接受；设过的墙钟跨 `exec` 保留。判序与边界照
+WSL2 6.18 实测：`clock_settime` 先判钟号（非 `REALTIME` 一律 `-EINVAL`）→ 指针
+（`-EFAULT`）→ 数值（`sec` 负 / `nsec` 越界 / `sec > KTIME_SEC_MAX=9223372036`
+一刀 `-EINVAL`）；`settimeofday` 的 NULL 是 no-op，ILP32 按 `int32 tv[2]`、LP64
+按 `long long tv[2]` 读，`usec ∈ [0,1e6)`；`gettimeofday`(169) 同样按两套布局写
+（ILP32 8 B / LP64 16 B）。`MONOTONIC` 与 `MONOTONIC_RAW` 仍是内核毫秒计数，
+`clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME)` 的绝对时刻是墙钟坐标、按 64 位
+delta 换算。
 
-**到期判据用有符号差值 `(int32)(now - deadline) >= 0`**：内核毫秒计数会回绕，
-有符号差值在 |差值| < 2^31 时天然正确，不需要额外的比较分支。时长超过 2^31-1 ms
-（约 24.8 天）按上限算，绝不因为 32 位乘加溢出把一个长睡眠变成一个短睡眠。
+**睡眠的截止点在第一次进入时算死**（`now + 时长`），存在每任务一个的槽里
+（`s_sleep[task]`，与 futex/select 的超时同一套写法）。重放时**只用槽里的截止点**：
+若每次重放都重新算一遍 `now + 时长`，就永远也到不了期 —— 用例用「一次睡满 250 ms、
+被提前叫醒后按截止点续睡剩余 150 ms」把它钉住。绝对时刻在 64 位毫秒上算「还差
+多少」（REALTIME 用 `lx_wall_now_ms()`，单调用内核毫秒），再夹进 32 位单调截止点
+（上限 2^31−1 ms ≈ 24.8 天）；相对时长超过 2^31−1 ms 同样按上限算，绝不因为 32
+位乘加溢出把一个长睡眠变成一个短睡眠。到期判据仍用有符号差值
+`(int32)(now - deadline) >= 0`。
+
+**睡下不再按 100 ms 时间片轮询**（T148）：登记与
+`arkrtos_task_block_in_critical()` 在同一个临界区里，时长由 `lx_block_ms()` 算
+（有截止 → 「还差多少」，无截止 → 0 无限等），上限 `LX_BLOCK_MS_MAX = 0x3FFFFF`
+ms（≈69.9 分钟，避开 `ARKRTOS_MS_TO_TICK` 的 uint32 溢出），并按本任务最近的
+itimer / POSIX timer 收紧（到期只在系统调用入口结算，不收紧 SIGALRM 会迟到整段
+睡眠）；时钟到期由内核延时链叫醒，信号入队时 `lx_sig_post()` 的
+`lx_wake_proc_waiters()` 唤醒。管道读写与 futex 全族同一套（见 §6 / §8.4）。
+其余没有对象级唤醒的等待仍是 `LX_WAIT_SLICE_MS = 100` 时间片轮询兜底
+（eventfd / timerfd / signalfd / inotify / fanotify / userfaultfd / syslog /
+POSIX mq / SysV msg+sem / pselect6 / ppoll / epoll / io_uring / aio /
+socket 控制面 / ptrace+job 停靠 / wait4/waitid / flock / 记录锁），边界记在
+[已知限制](已知限制.md)。
 
 **`timespec` 的布局跟着调用号走，不跟着目标字长猜**：ARM 的 `162`/`265` 是
 time32（两对 4 字节），`407` 是 time64（两个 8 字节），同一个 32 位系统上两种
@@ -263,8 +293,8 @@ VFS 的同一个节点：`arkrtos_vfs_app_chmod()` / `app_chown()` / `app_utimes
 - **只有 mtime**：VFS 节点没有 atime/ctime，`utimensat` 的 atime 入参只做
   范围校验（`tv_nsec >= 1e9`、负秒 `-EINVAL`）后丢弃；`UTIME_OMIT` 只剩
   「确认路径存在」（不存在回 `-ENOENT`，与 Linux 一致），不调门面。
-- **mtime 是开机以来秒数**，不是 epoch —— 与 `clock_gettime(REALTIME)` 回
-  `-ENOSYS` 同一口径；每次启动归零。写进 [已知限制](已知限制.md)。
+- **mtime 是开机以来秒数**，不是 epoch —— VFS 节点的 mtime 是 uint32 秒，
+  T148 墙钟可读了也不改这个口径；每次启动归零。写进 [已知限制](已知限制.md)。
 - **`utimes`(269) / `futimesat`(326) 不做**：它们吃的是 `struct timeval`，
   是另一套布局（不是「32 位版 timespec」）。
 - **16 位 uid/gid ABI 超界报 `-EINVAL`**：ARM `chown`(182)/`fchown`(95) 只认
@@ -380,21 +410,21 @@ T2d 批补的 7 个号分两组：**五个 time64 变体**（`clock_gettime64` 4
   判序：坏 fd `-EBADF` → `flags != 0` `-EINVAL` → 同 fd `-EINVAL` → 任一非普通
   文件（管道/socket/控制台）`-EINVAL` → 偏移指针 `-EFAULT`、负偏移 `-EINVAL`。
 
-**明确欠账（不登记为支持）**：墙钟类号（`clock_gettime` 的 `CLOCK_REALTIME` 变体、
-`gettimeofday`、`time`、`clock_settime` 的 `REALTIME` 子分支）在无 RTC 的板子上
-兑现不了真实时间，只登记为实现范围外；`ftruncate`/`openat(O_CREAT|O_TRUNC)` 在
-只读卷上到不了成功路径（§1.3）。这几条不是本批留下的空号，而是需要硬件或写卷
-才能兑现的项。
+**墙钟类号（T148 起真实现）**：`clock_gettime` 的 `CLOCK_REALTIME` 变体、`gettimeofday`、
+`clock_settime` 的 `REALTIME` 子分支于 T148 真实现（64 位墙钟 + 惰性 RTC + 可设，
+见 §1.4）；没有 RTC 的板子退回「开机时长 + 0 偏移」的 T123 口径，不编造时间。
+**仍为明确欠账（不登记为支持）**：`ftruncate`/`openat(O_CREAT|O_TRUNC)` 在只读卷上
+到不了成功路径（§1.3）。这几条不是本批留下的空号，而是需要硬件或写卷才能兑现的项。
 
 | 项 | 现状 | 为什么 |
 |---|---|---|
 | 动态链接（`PT_INTERP` / `.so`） | **默认档仍拒**；打开 `ARKRTOS_USE_DYNLOAD` 后已支持（2026-11-20，QEMU LA64 实跑） | 内核按 Linux 约定装载解释器、铺 auxv、入口跳解释器，配一套自研 `ld-ark.so`；见 [动态链接与PT_INTERP](动态链接与PT_INTERP.md)。范围是「自研装载器 + 一级依赖 + 立即重定位」；2026-12-06 起 `PT_INTERP` 也认发行版真 `ld.so`（T119–T135 七批实跑 Debian loong64 原件，读数只到 QEMU，边界见 [已知限制](已知限制.md)） |
 | `fork` / `clone` | **fork 与线程都有**（`ARKRTOS_USE_LINUX_FORK` / `ARKRTOS_USE_LINUX_THREAD`，默认关；2026-11-23 / 11-24，QEMU LA64 实跑） | `flags==0`/`SIGCHLD` 走 fork（复制整份地址空间）；`CLONE_VM`/`CLONE_THREAD` 走线程（共用一份地址空间，见 §8.10）；其余组合一律 `-EINVAL` |
-| 信号 | **已有跨任务投递**（`kill`/`tkill`/`tgkill` 按 pid 定位目标进程，2026-11-23，QEMU LA64 实跑）；`SA_SIGINFO` 三参派发与 `siginfo_t` / `ucontext_t` 已有（U-31，§8.19，2026-11-27）；仍无抢占式投递、无实时信号、无 `sigqueue` 排队（§7） | 跨任务靠「置目标 `sig_pending` + 目标卡在阻塞 `wait4` 时唤醒」，铺帧仍在目标自己下一次系统调用返回时做；抢占式入口还没有 |
+| 信号 | **跨任务投递 + 抢占式投递 + 实时信号 32..64 + `sigqueue` 排队**（T146，§7）：信号 1..64（`LX_NSIG=65`）、64 位屏蔽字、每进程 16 条 FIFO 队列（满 `-EAGAIN`）、`rt_sigqueueinfo`/`rt_tgsigqueueinfo` 带 `si_value`、`F_SETSIG`/`F_GETSIG` 认 32..64；`SA_SIGINFO` 三参派发与 `siginfo_t` / `ucontext_t`（U-31，§8.19）；`sigaltstack`/`SA_ONSTACK`、`SA_RESTART`（T3/T90）已有 | 投递点为系统调用返回前 + 抢占点（LA64 trap 出口、对称调度切换点各一处）；队列满 16 条不覆盖旧条目；单核验证 |
 | `fd` 继承 | **已有**（fork 档每进程 fd 表 + 管道对象引用计数，2026-11-23）；`dup`(23) / `dup3`(24) 已有（U-30，§8.12，2026-11-27）；64 位号表里没有 `dup2`，glibc 用 `dup3` 实现 | 见 §4 与 §8 |
 | `socket` / `select` | **已有**（`ARKRTOS_USE_LINUX_SOCKET` / `ARKRTOS_USE_LINUX_SELECT`，默认关；2026-11-24，QEMU LA64 第八/七档实跑） | 13 个 socket 号 + `pselect6`(242) 进号表，底层接 lwIP 与 fd 表的 `kind` 分派；见 §8.9 / §8.8 |
 | `futex` | **已有十二档 op**（`ARKRTOS_USE_LINUX_FUTEX`，默认关；WAIT/WAKE 2026-11-23、`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` 与相对/绝对超时 2026-11-24、PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` 与 robust list 清理 2026-11-26、条件变量 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI` 2026-11-27、`WAKE_OP`(5) 2026-12-19，QEMU LA64 实跑其中十一档/宿主档实跑全部十二档） | 值没变就睡、变了就叫；位集、改挂、`-ETIMEDOUT`、优先级继承、持有者死亡交接、条件变量整队搬运与直接交接都按 Linux 语义；`WAKE_OP` 按 Linux `FUTEX_OP` 编码（op/cmp/oparg/cmparg + `OPARG_SHIFT`）对 `uaddr2` 做读-改-写（copy_from_user → 计算 → copy_to_user 的**非原子** RMW），按比较结果决定是否唤醒 `uaddr2` 等待者并总是唤醒 `uaddr1` 等待者；键 = 物理帧 + 页内偏移；仍无 FD 类 op（如实 `-ENOSYS`）、无墙钟（`FUTEX_CLOCK_REALTIME` 带超时回 `-ENOSYS`）；见 §8.4 / §8.4b / §8.4c |
-| 真 `mmap` 语义（文件映射/`MAP_FIXED`/权限位） | **文件映射已有**（`ARKRTOS_USE_PAGING_FILEMAP`，§8.5）、**`MAP_FIXED` 已有**（按需分页档，§8.7，只认匿名私有）、**页级写保护已有**（`ARKRTOS_USE_PAGING_MPROTECT`，§8.6）；匿名共享 `MAP_SHARED` 只随 `fork` 继承、无 `shm_open`（§8.3）；`PROT_EXEC` / `PROT_NONE` 仍只记账不强制 | 窗口式分配器（§4）；LA64 这条通路没有 NR/NX，做不出硬件不可执行 |
+| 真 `mmap` 语义（文件映射/`MAP_FIXED`/权限位） | **文件映射已有**（`ARKRTOS_USE_PAGING_FILEMAP`，§8.5）、**`MAP_FIXED` 已有**（按需分页档 §8.7 + 文件/memfd 映射 T144，匿名共享仍只认私有）、**页级写保护已有**（`ARKRTOS_USE_PAGING_MPROTECT`，§8.6）；**共享文件页与 `MAP_SHARED`+`MAP_FIXED`**（T144，§8.21）与 **`/dev/shm` + `shm_open` 落点**（T143，§8.21）已有；匿名共享 `MAP_SHARED` 只随 `fork` 继承（§8.3）；`PROT_EXEC` / `PROT_NONE` 仍只记账不强制 | 窗口式分配器（§4）；LA64 这条通路没有 NR/NX，做不出硬件不可执行 |
 | 多线程 | **已有**（`ARKRTOS_USE_LINUX_THREAD`，默认关；2026-11-24，QEMU LA64 第九档实跑） | `clone(CLONE_THREAD)` 造一组共用地址空间的任务；`exit_group` 收整组、`getpid` 回 tgid；见 §8.10 |
 
 ## 4 降级实现，以及为什么这么降
@@ -500,14 +530,16 @@ ELF 魔数排掉「顺手 reset 了 fd 表」；`brk(0)` 回到基点排掉「�
 ### 语义（默认阻塞，与 Linux 一致）
 
 `pipe2(..., 0)` 拿到的是**阻塞**管道（Linux 的默认），带 `O_NONBLOCK` 才是「能读/写
-多少算多少」。阻塞的落地方式是「登记 + 重放」：等待挂在**任务**维度（`s_pipe_wait[]`），
-睡一个 `LX_WAIT_SLICE_MS`（100 ms）时间片，醒来**重放整条系统调用**（参数寄存器原样
-留着，`done` 记在等待格里跨重放累计，不会重复写同一段）。返回 `LX_RET_RETRY` 与
-socket / pselect6 是同一条约定。
+多少算多少」。阻塞的落地方式是「登记 + 睡到截止点（或无限）+ 重放」：等待挂在**任务**
+维度（`s_pipe_wait[]`），T148 起登记与 `arkrtos_task_block_in_critical(lx_block_ms(...))`
+在同一临界区：有 deadline 睡到截止点，没有 deadline 传 0 无限等，靠对侧写/读、关端或
+信号（`lx_sig_post` → `lx_wake_proc_waiters`）唤醒；醒来**重放整条系统调用**（参数
+寄存器原样留着，`done` 记在等待格里跨重放累计，不会重复写同一段）。返回 `LX_RET_RETRY`
+与 socket / pselect6 是同一条约定。
 
 | 事件 | Ark（默认阻塞） | Ark（`O_NONBLOCK`） | Linux | 备注 |
 |---|---|---|---|---|
-| 读空缓冲、写端还在 | 挂起，等到有人写或信号 | `-EAGAIN`（11） | 同 Ark 两列 | 对侧写数据时主动唤醒；100 ms 时间片是「丢唤醒」的兜底 |
+| 读空缓冲、写端还在 | 挂起，等到有人写或信号 | `-EAGAIN`（11） | 同 Ark 两列 | 对侧写数据时主动唤醒（T148 起登记与睡下同一临界区，无丢唤醒窗口，不再按时间片兜底） |
 | 读空缓冲、写端全关 | 返回 `0`（EOF），**不睡** | 返回 `0` | 返回 0 | EOF 是返回条件，不是等待条件 |
 | 写满缓冲 | 挂起，等到读端腾出空间，**写全** | 短写（返回实际字节数） | 同 Ark 两列 | 阻塞写是写全的：超过 256 字节的块分段等空间 |
 | 读端全关还写 | `-EPIPE`（32）+ 置 SIGPIPE | 同左 | `SIGPIPE` / `-EPIPE` | 先判再拷：缓冲还有空间也照样 `-EPIPE` |
@@ -575,8 +607,8 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 ### 边界
 
 - 缓冲 256 字节、`LX_PIPE_MAX 2` 条、fd 槽 8 个。
-- 等待粒度是 100 ms 时间片：对侧一定会主动唤醒，时间片只是「登记与睡下之间被抢占、
-  唤醒丢了」的兜底，所以最坏多等一个时间片，不会永久卡住。
+- 等待粒度：T148 起一次睡到截止点（无 deadline 则无限等），登记与睡下同一临界区，
+  由对侧写/读、关端或信号唤醒；时钟到期由内核延时链叫醒，不再按 100 ms 时间片轮询。
 - 阻塞需要 port 的 `arkrtos_port_svc_restart()`（参数寄存器重放）。端口没有这个能力
   时读写不假装成功：读回 `-ENOSYS`，写回**已写入的字节数**（短写），绝不把已经进了
   环形缓冲的数据说成没写。
@@ -584,8 +616,7 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
   命中；默认动作是「忽略」的信号（SIGCHLD/SIGCONT/SIGURG/SIGWINCH）**不会**打断。
 - 单核验证：跨执行流的阻塞读写只在 QEMU LA64 单核上跑过；SMP 真机的「两个核同时
   睡在同一根管道上」未验。
-- `SIGPIPE` 覆盖 write / 写端；`SIGPIPE` 的 `siginfo`、`SA_RESTART` 语义没有（信号层
-  仍是最小一档，见 §7）。
+- `SIGPIPE` 覆盖 write / 写端；`SIGPIPE` 的 `siginfo` 自 U-31 起已有（走 `SI_USER`、`si_pid` 为自身、`si_uid` 恒 0，§8.19），`SA_RESTART` 自 T90 起已实现（§7），信号面与实时队列见 §7 / §8.21。
 
 ## 7 信号（`rt_sigaction` 134 / `rt_sigprocmask` 135 / `kill` 129 / `tkill` 130 / `tgkill` 131 / `rt_sigreturn` 139）
 
@@ -618,15 +649,15 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 
 | 项 | 现状 |
 |---|---|
-| 投递对象 | **只有「同一任务给自己发」**。没有 `fork`/`clone` ⇒ 没有第二个可投递实体；`pid != 本任务 id` 一律 `-ESRCH`（`kill`/`tkill` 同实体，`tgkill` 另要求 `tgid == tid`） |
-| 号段 | 1..31。0 是存在性探测（返 0），≥32 返 `-EINVAL`；没有实时信号 |
-| 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）。没有抢占式投递：信号只在程序自己下一次进内核时才送到 |
+| 投递对象 | 同任务自我投递 + **跨任务投递**（2026-11-23 起 `kill`/`tkill`/`tgkill` 按 pid 定位目标进程槽与任务，FORK 档另有进程槽/进程组语义，T147 起 pid 按调用者当前 PID 命名空间翻译）；无目标一律 `-ESRCH`（`kill`/`tkill` 同实体，`tgkill` 另要求 `tgid == tid`） |
+| 号段 | **1..64**（T146 起 `LX_NSIG=65`，屏蔽字 64 位：信号 k 占 bit k-1；SIGKILL/SIGSTOP 位恒被清掉）。0 是存在性探测（返 0），`>64` 返 `-EINVAL`；32..64 是实时信号（每进程 `LX_RTQ_MAX=16` 条 FIFO 队列，满 `-EAGAIN`；`rt_sigqueueinfo`/`rt_tgsigqueueinfo` 解 `si_signo`/`si_code`/`si_value`） |
+| 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）；**T146 起加抢占式投递** `arkrtos_linux_abi_sig_preempt(p_frame)`：在「马上把 CPU 交出去、且被打断的是用户态」的切换点（LA64 `la_trap_c` 出口与对称调度 `sms_sym_switch` 各一处）直接在被打断点的 trap 帧上铺信号帧；只投给当前占用本 ABI 进程状态的任务，不打断内核态、不跑 job_stop |
 | 动作地址 | `sa_handler` 必须是一个能取指的用户地址（内核先 `copy_from_user(..., 4)` 探一次） |
 | restorer | ARM EABI：**必须有**且非 0，否则 `rt_sigaction` 返 `-EINVAL`、旧动作不装（没有「处理完回哪」的路径，绝不猜地址）；非 ARM（LA64）：用户 `struct sigaction` 是 3 字 `{handler, flags, mask}`、没有这个字段，返回地址由内核在信号帧尾铺的 16 B 蹦床（`li.d $a7, 139` + `syscall`）承担（T123） |
-| 信号帧 | 头 32 B（`magic` / `signo` / 保存的 `blocked` / 帧长）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）+ 帧尾 16 B `rt_sigreturn` 蹦床（仅非 ARM，T123）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
+| 信号帧 | T146 起 5 字头（`magic` / `sig` / 保存的 `blocked` 低 / `fbytes` / 保存的 `blocked` 高）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）+ 帧尾 16 B `rt_sigreturn` 蹦床（仅非 ARM，T123；ARM 走 restorer 且要求非 0）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
 | 存放位置 | 端口算：`fsp = (当前内核 sp - 帧长 - 128) & ~15`，再查任务栈底（留 64 B） |
 | `sigreturn` | 校验 `magic` 与帧长后整帧装回；**特权级不认用户帧里那份**（不许抬权） |
-| 默认动作 | 忽略 {17,18,23,28}；挂起类 {19,20,21,22} 按忽略并单独计数（没有可挂起的对象）；其余 `exit(128 + signo)` |
+| 默认动作 | DFL 忽略 {17,18,23,28}；DFL 停止 {19..22}（FORK 档 T90/T92 起真停住，非 FORK 档计入 stop_ignored）；SIGCONT 清停止位；其余 `exit(128 + signo)` |
 | `SIG_IGN` | 真丢弃并计数 |
 | `SIGKILL` / `SIGSTOP` | 装不上（`-EINVAL`）、也屏蔽不掉（`rt_sigprocmask` 里强行清位） |
 
@@ -694,9 +725,8 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   任务，置目标的 `sig_pending`；目标若正卡在阻塞 `wait4` 上就
   `arkrtos_task_wakeup_internal()` 唤醒它，信号在它下一次系统调用返回时送达。
   同任务自我投递仍走同一条路（pid == 自己）。
-- **无抢占式投递**：只在系统调用返回点送。程序若一直不调系统调用，信号就一直
-  pending（`kill` 返 0 但 handler 不跑）。
-- 无实时信号（1..31 之外一律 `-EINVAL`）。**T90 起 `SA_RESTART` 已实现**：被带 `SA_RESTART` 的用户
+- **抢占式投递（T146）**：`arkrtos_linux_abi_sig_preempt(p_frame)` 在 LA64 trap 出口与对称调度切换点直接把信号帧铺到被打断的用户态 trap 帧上，不等目标下一次进内核；内核态不打断。
+- **实时信号 32..64 + 排队（T146）**：每进程 `LX_RTQ_MAX=16` 条 FIFO 队列（满 `-EAGAIN`，不覆盖旧条目），`sigqueue` 带 `si_value`，`F_SETSIG` 认 32..64。**T90 起 `SA_RESTART` 已实现**：被带 `SA_RESTART` 的用户
   handler 信号打断的可重启 syscall，在端口支持 `arkrtos_port_svc_restart` 且非 ptrace 停点时透明重放；
   27 个睡眠/等待类 syscall 列黑名单不重启，端口不支持时保持 `-EINTR`（见 T90 文档 §1.2）。**T91 起 `syslog(READ)` 空环也走阻塞重放**：端口支持 `arkrtos_port_svc_restart` 时空环不返回 0 而重放，有未屏蔽未决信号先回 `-EINTR`（`len==0`/`READ_ALL`/`READ_CLEAR` 不阻塞，见 T91 文档 §1.2）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
   已支持**（2026-12-11，T3）：装备用栈后带 `SA_ONSTACK` 的 handler 帧真铺在
@@ -704,8 +734,8 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   `rt_sigtimedwait`(137/421) 与 `rt_sigqueueinfo`(138) / `rt_tgsigqueueinfo`(240)
   同批实现（见 §8.19 末与 §11）。`siginfo` 与三参派发已有（U-31，
   §8.19）：`SA_SIGINFO` 时 handler 收 `(signo, siginfo_t *, ucontext_t *)`，
-  `si_code` / `si_pid` / `si_band` / `si_fd` 按来源填；同一信号**不排队**（只留
-  最后一次来源），`si_uid` 恒 0。
+  `si_code` / `si_pid` / `si_band` / `si_fd` 按来源填；标准信号 1..31 **不排队**（只留
+  最后一次来源），实时信号 32..64 自 T146 起 FIFO 排队；`si_uid` 恒 0。
 - 作业控制类（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）在非 FORK 档的默认动作按忽略处理：
   没有「另一个进程」可以停。**T90 起 FORK 档实现简化作业控制**：`SIGSTOP`（`SIG_DFL`）停住、
   `SIGCONT` 继续、`SIGKILL` 杀停住进程，`wait4` `WUNTRACED`/`WCONTINUED` 与 `waitid`
@@ -843,8 +873,8 @@ COW 只管「fork 之后各写各的」这一半；要让父子看见彼此的�
 | 建页时机 | **mmap 时刻**。拖到 fork 才让父子各自缺页，两边各拿一帧，「共享」就退化成两次私有分配 —— 那种实现父子都不报错，只是各改各的 |
 | 账本 | 共享位单独一张表（`s_pg_pair_shr[space][idx]`）。`ref > 1` 只说明「有人在共享」，分不出「COW 复制出来的共享」与「本来就要共享」 |
 | fork | 共享对只 `ref++`：不降只读、不栈私有化、不复制；重填与装空间时按可写装条目；写故障与 `write_space` 直接跳过这一对 |
-| 继承 | 只随 `fork` 继承。没有 `shm_open`，共享映射一律匿名；关档时 `MAP_SHARED` 一律 `-ENOSYS` |
-| 非法形态 | 不带 `MAP_ANONYMOUS`、同时给 `PRIVATE\|SHARED`、`MAP_SHARED` 配 `MAP_FIXED` 都是 `-ENOSYS`（本内核的统一口径：不支持是 `ENOSYS`，不是 `EINVAL`） |
+| 继承 | 只随 `fork` 继承。**T143 起 `/dev/shm` 命名对象（`shm_open` / `shm_unlink`）与 T144 共享文件页在 ABI 层另有实现（§8.21）**；本节是匿名共享页的 SHM 档，关档时匿名 `MAP_SHARED` 仍 `-ENOSYS` |
+| 非法形态 | 不带 `MAP_ANONYMOUS`、同时给 `PRIVATE\|SHARED`、**匿名** `MAP_SHARED` 配 `MAP_FIXED` 都是 `-ENOSYS`（文件/memfd 映射的 `MAP_SHARED`+`MAP_FIXED` 自 T144 起接受，见 §8.21；本内核的统一口径：不支持是 `ENOSYS`，不是 `EINVAL`） |
 
 读数（`tools/fork_gate.py` 的 fork+COW+SHM 档，共 60 条 check）：SHM 段 8 条 ——
 两条非法形态回 `-38`、`mmap(MAP_SHARED|ANON) > 0`、`shared page starts zeroed -> 0`、
@@ -900,9 +930,9 @@ COW 只管「fork 之后各写各的」这一半；要让父子看见彼此的�
 
 | 项 | 现状 |
 |---|---|
-| op | `WAIT`(0) / `WAKE`(1) / `WAKE_OP`(5) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10)。`FUTEX_PRIVATE_FLAG`(128) **接受但剥掉**——本实现的键本来就是物理的，私有与进程间是同一件事；`FUTEX_CLOCK_REALTIME`(256) 只允许配 `WAIT_BITSET`，且因本机没有墙钟，**带超时时如实回 `-ENOSYS`**（不拿开机时长冒充绝对时刻）；PI 三档 `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) 见 §8.4b，条件变量的 PI 变体 `WAIT_REQUEUE_PI`(11)/`CMP_REQUEUE_PI`(12) 见 §8.4c；`WAKE_OP`(5) 为 T86 新增（op/cmp 编码、`uaddr2` 读-改-写非原子、按比较结果唤醒 `uaddr2` 并按 `val` 唤醒 `uaddr1`，边界见导语与 T86 文档 §1.2）；仍如实 `-ENOSYS` 的是 `FUTEX_FD`(2) 与 13/14——不猜 |
+| op | `WAIT`(0) / `WAKE`(1) / `WAKE_OP`(5) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10)。`FUTEX_PRIVATE_FLAG`(128) **接受但剥掉**——本实现的键本来就是物理的，私有与进程间是同一件事；`FUTEX_CLOCK_REALTIME`(256) 只允许配 `WAIT_BITSET`，T148 起带超时按 64 位墙钟绝对时刻算 delta（不再 `-ENOSYS`）；PI 三档 `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) 见 §8.4b，条件变量的 PI 变体 `WAIT_REQUEUE_PI`(11)/`CMP_REQUEUE_PI`(12) 见 §8.4c；`WAKE_OP`(5) 为 T86 新增（op/cmp 编码、`uaddr2` 读-改-写非原子、按比较结果唤醒 `uaddr2` 并按 `val` 唤醒 `uaddr1`，边界见导语与 T86 文档 §1.2）；仍如实 `-ENOSYS` 的是 `FUTEX_FD`(2) 与 13/14——不猜 |
 | 键 | **物理帧号 + 页内偏移**，不是 VA。每个进程有自己的 8 KB 对窗口，同一个 VA 在父子身上指不同帧；拿 VA 当键会让两个无关进程在同一个 VA 上互相叫醒——那种错法不报错，只偶发多醒。窗口之外（栈、内核直映射区）查不到帧 ⇒ 如实 `-ENOSYS`，不拿 VA 冒充 |
-| 睡眠 | 本内核没有无限睡眠：登记后 `arkrtos_task_block_in_critical(LX_WAIT_SLICE_MS=100 ms)` + `arkrtos_port_svc_restart()`，与 §8.1 同一条可重启系统调用通路。醒来先看 `s_futex_woke`（有人叫过就回 0），再看登记下来的截止时刻（到了就回 `-ETIMEDOUT`），否则重读一次字：值变了就当被叫醒，没变继续睡一个时间片；**不传 timeout 时永不超时**（与 Linux 一致）。超时存的是**截止时刻**、不是时长：相对超时只从第一次进入算起，每次时间片重放重新加一遍的话永远也到不了期。`WAIT` 的 `timeout` 是**相对**的，`WAIT_BITSET` 的 `timeout` 是**绝对**时刻（与 Linux 一致，本内核时钟是单调毫秒）。端口不支持重放时回 `-ENOSYS` 并清槽，**绝不假装睡过**。重放的那一次 a0 已被返回值清成 0（见坑 ②），所以「读哪个字、期望值是多少」都用登记下来的那一份，而不是重放时读到的参数 |
+| 睡眠 | T148 起睡到截止点或无限等：登记与 `arkrtos_task_block_in_critical(lx_block_ms(timed, dl))` 在同一临界区 + `arkrtos_port_svc_restart()`，不再按 100 ms 时间片轮询；没给 timeout 就是无限等（传 0），只由 WAKE/信号叫醒。醒来先看 `s_futex_woke`（有人叫过就回 0），再看登记下来的截止时刻（到了就回 `-ETIMEDOUT`），否则重读一次字：值变了就当被叫醒，没变继续睡到截止点。超时存的是**截止时刻**、不是时长：相对超时只从第一次进入算起，重放不重新加一遍；`WAIT` 的 `timeout` 是**相对**的，`WAIT_BITSET` 的 `timeout` 是**绝对**时刻（与 Linux 一致；带 `FUTEX_CLOCK_REALTIME` 用 64 位墙钟坐标，否则单调毫秒），超长按 `LX_BLOCK_MS_MAX` 分段续上，并按本任务最近的 itimer/POSIX timer 收紧。端口不支持重放时回 `-ENOSYS` 并清槽，**绝不假装睡过**。重放的那一次 a0 已被返回值清成 0（见坑 ②），所以「读哪个字、期望值是多少」都用登记下来的那一份，而不是重放时读到的参数 |
 | `-EAGAIN` / `-EINTR` | 入口读到的字 != `val` ⇒ 立即 `-EAGAIN`（不睡）；有未屏蔽待投递信号 ⇒ 立即 `-EINTR`。重放那一次也再查一遍信号，所以信号能把已经睡着的等待者叫回来 |
 | 等待槽 | 每任务一槽（`s_futex_key / s_futex_used / s_futex_woke / s_futex_uaddr / s_futex_val / s_futex_bitset / s_futex_deadline / s_futex_timed[ARKRTOS_TASK_MAX_NUM]`）。`uaddr`/`val` 记的是「上一次真正睡下时的地址与期望值」——重放时 a0 已经被返回值清成 0，不存下来就只能拿 0 去读字；`bitset` 记位集（普通 WAIT 登记全 1，所以普通 WAKE 能叫醒它），`deadline` 记截止时刻，`timed` 是「有没有超时」的独立标志（**不拿 0 当哨兵**：单调时钟从 0 开始，0 是合法截止时刻）。一个任务睡着时不可能再发起一次 WAIT，一槽够用；任务退出时 `on_task_exit` 清槽（八格一起清），否则任务号复用后新任务会继承一条「已经在等」的旧记录 |
 | `WAKE` / `WAKE_BITSET` | 扫所有任务，同键且登记中的逐个置 `s_futex_woke=1` + `arkrtos_task_wakeup_internal()`，最多 `val` 个，返回实际唤醒数；没有等待者返 0（与 Linux 同）。`WAKE_BITSET` 另按 `val3` 掩码筛：位集为 0 回 `-EINVAL`，只有 `bitset & mask` 非 0 的等待者会被叫醒；普通 `WAKE` 不看位集，所以它能叫醒按位集睡着的人（与 Linux 一致） |
@@ -1021,12 +1051,12 @@ list 再 63 条）、filemap 档 **358 checks**、select 档 **327 checks**，�
 
 | 项 | 现状 |
 |---|---|
-| op | `LOCK_PI`(6) / `UNLOCK_PI`(7) / `TRYLOCK_PI`(8)，与 §8.4 的六档并集九档。`FUTEX_PRIVATE_FLAG`(128) 同样接受并剥掉；`FUTEX_CLOCK_REALTIME`(256) 带超时时如实 `-ENOSYS`（本机没有墙钟） |
+| op | `LOCK_PI`(6) / `UNLOCK_PI`(7) / `TRYLOCK_PI`(8)，与 §8.4 的六档并集九档。`FUTEX_PRIVATE_FLAG`(128) 同样接受并剥掉；`FUTEX_CLOCK_REALTIME`(256) 带超时自 T148 起按 64 位墙钟算 delta（不再 `-ENOSYS`） |
 | 字布局 | 低 30 位 = 持有者 tid（`FUTEX_TID_MASK = 0x3FFFFFFF`）、bit31 `FUTEX_WAITERS = 0x80000000`、bit30 `FUTEX_OWNER_DIED = 0x40000000`。与 Linux 逐位相同——用户态（glibc）直接读这个字判断状态，差一位就是另一套 ABI |
 | 优先级继承 | 登记/排队时把等待者的 `base_priority` 抬到持有者头上，放锁或交接时算回原值，统一走 `arkrtos_ready_reprio()` 这一个入口重排就绪集。**有效优先级的唯一真源是任务的 `base_priority` 加上「谁在等我」这份记录**，不另存一份会被自己中间值污染的快照——否则「抬两次算回一次」这种错误只在多等待者时偶发 |
 | 交接而非叫醒再抢 | `UNLOCK_PI` 与 robust 清理都**直接**把字写成「接手者 tid | 保留位」，所有权当场转移，不「叫醒所有等待者让他们再抢一次」。后者正是优先级反转的成因，也是 PI 与普通 futex 的语义分界：反假绿要卡的正是这一点（退化成叫醒再抢时，QEMU 第 2 段的父进程会读到 `-EAGAIN` 或字里还是死者 tid，是红的读数而不是挂死） |
 | 谁接手 | `lx_pi_top_waiter()`：先比 `base_priority`（数值小者优先），再比任务号（稳定序）。没有等待者就直接清字 |
-| 等待与重放 | 与 §8.4 同一条可重启系统调用通路（100 ms 时间片 + `arkrtos_port_svc_restart()`）；重放同样从等待槽里取回 `uaddr` 与期望值，不看返回值寄存器。`LOCK_PI` 的 `timeout` 是相对时长（与 Linux 一致） |
+| 等待与重放 | 与 §8.4 同一条可重启系统调用通路（T148 起 `lx_block_ms` 睡到截止点/无限等 + `arkrtos_port_svc_restart()`，登记与睡下同一临界区，不再按 100 ms 时间片）；重放同样从等待槽里取回 `uaddr` 与期望值，不看返回值寄存器。`LOCK_PI` 的 `timeout` 是相对时长（与 Linux 一致） |
 | 错误码 | 同一任务重复 `LOCK_PI`、或自己持有时 `TRYLOCK_PI` ⇒ `-EDEADLK`(35)；非持有者 `UNLOCK_PI` ⇒ `-EPERM`；被别人持有且 `TRYLOCK_PI` ⇒ `-EAGAIN` **并置 `WAITERS`**（持有者靠这一位知道有人排队，否则永远不来交接）；睡着后被未屏蔽信号打断 ⇒ `-EINTR` |
 | 死者接手 | 字里带 `OWNER_DIED` 时 `LOCK_PI` 直接接手，并把 `OWNER_DIED` **原样留给接手者**：用户态看到这一位才知道「前一个持有者死在临界区里」，要自己做一致性修复。内核替它清掉就不合规 |
 | 登记时不读别人的地址空间 | PI 登记时把持有者 tid **抄进**内核自己的 `s_futex_pi_owner[]`，不跨进程读对方的字——跨进程读字随时可能读到半写状态，用来判「谁是持有者」不可信 |
@@ -1106,7 +1136,7 @@ robust 参数面 / 退出清理的记账），跨进程面留给 QEMU 那 37 条
 | 返回值 | **唤醒数加搬运数**（含排头），与 `man futex` 的 "woken up or requeued" 同口径：`nr_wake=0` 时调用方也能从返回值看出有没有搬成功 |
 | 重放 | 与 §8.4 同一条可重启通路。排头醒来时 `s_futex_woke` 已置：直接销账并回 0，**不再读字**——所有权是内核刚写进去的，用户态可能已经把它改成 0 或别的位，再读只会误判 |
 | 错误码 | 值不符 `-EAGAIN`；`uaddr2` 为空或没人持有 `-EINVAL`；两个地址任一在窗口外 `-ENOSYS`；读写用户内存失败 `-EFAULT`（写 `uaddr2` 失败时把叫醒撤销，不让排头拿着一个没落到内存里的「所有权」跑起来）；睡着后被信号打断 `-EINTR`；端口不支持重放 `-ENOSYS` |
-| 与 Linux 的差异 | ① **没有 FIFO 等待队列**：排头按 `base_priority`（同级按任务号）选，Linux 按 rtmutex 的排队顺序。对 PI 语义这是更强的一致性（最该跑的先接手），但「谁先到谁先拿」这件事本内核不保证；② 睡眠按 100 ms 时间片重放（本内核没有无限睡眠），对外语义等价；③ `timeout` 只按**相对**时长解释，带 `FUTEX_CLOCK_REALTIME` 如实 `-ENOSYS`（无墙钟）；④ 混合队列按 `s_futex_rqpi` 标记分流——混在同一个字上用普通 `WAIT` 睡下的等待者只会被 `nr_wake` 叫醒、不会被搬走，Linux 对混合队列另有判定；⑤ 重新调度只看 `base_priority`（deadline 类不参与 futex 等待队列排序，见 §8.17） |
+| 与 Linux 的差异 | ① **没有 FIFO 等待队列**：排头按 `base_priority`（同级按任务号）选，Linux 按 rtmutex 的排队顺序。对 PI 语义这是更强的一致性（最该跑的先接手），但「谁先到谁先拿」这件事本内核不保证；② 睡眠与 §8.4 同一条通路（T148 起睡到截止点/无限等，不再按 100 ms 时间片重放）；③ `timeout` 只按**相对**时长解释，带 `FUTEX_CLOCK_REALTIME` 的超时自 T148 起按 64 位墙钟算 delta；④ 混合队列按 `s_futex_rqpi` 标记分流——混在同一个字上用普通 `WAIT` 睡下的等待者只会被 `nr_wake` 叫醒、不会被搬走，Linux 对混合队列另有判定；⑤ 重新调度只看 `base_priority`（deadline 类不参与 futex 等待队列排序，见 §8.17） |
 
 读数（QEMU LA64 这一档 14 条，全部在 `tools/fork_gate.py` 的 futex 档里）：
 
@@ -1153,7 +1183,7 @@ robust 参数面 / 退出清理的记账），跨进程面留给 QEMU 那 37 条
 
 | 项 | 现状 |
 |---|---|
-| 认哪几种 | 没有 `MAP_ANONYMOUS` 就是文件映射；`MAP_FIXED` 自 2026-12-06 起也认（只接受堆窗口内页对齐的地址：未对齐或窗口外 `-EINVAL`，`len` 放不下或越窗 `-ENOMEM`，落址后 `s_heap_cur` 取 `max(游标, 对齐后末尾)`），语义见 §8.5b；`MAP_SHARED` + `MAP_FIXED` 仍 `-ENOSYS`（写回记账与「覆盖别处映射」叠加未验证）；`MAP_PRIVATE` / `MAP_SHARED` 必须且只能给一个；`prot` 必须含 `PROT_READ`，`offset` 必须 4 KB 对齐 |
+| 认哪几种 | 没有 `MAP_ANONYMOUS` 就是文件映射；`MAP_FIXED` 自 2026-12-06 起也认（只接受堆窗口内页对齐的地址：未对齐或窗口外 `-EINVAL`，`len` 放不下或越窗 `-ENOMEM`，落址后 `s_heap_cur` 取 `max(游标, 对齐后末尾)`），语义见 §8.5b；**共享 + `MAP_FIXED` 自 T144 起也认**（影子 diff 合并 + 覆盖旧映射先 flush，§8.21）；`MAP_PRIVATE` / `MAP_SHARED` 必须且只能给一个；`prot` 必须含 `PROT_READ`，`offset` 必须 4 KB 对齐 |
 | 装内容 | `mmap` 当场把文件内容按 128 字节分块读进堆窗口（`arkrtos_vfs_read_at` + `arkrtos_copy_to_user`）；`offset` 生效，**EOF 之后清零**（不伪造 SIGBUS）。映射建立之后文件再变，**映射看不见**——这不是按需回读文件页，是一次性装快照 |
 | 地址 | 与匿名 `mmap` 共用同一套堆游标；失败**不回收**游标（回收会让两段映射共用一页，那是静默错答案），这一段地址就地作废 |
 | 写回认哪几种 | 只有「`MAP_SHARED` + `PROT_WRITE` + `O_RDWR` 打开」的映射记账，每进程 **2 条**（`LX_FILEMAP_MAX`）；私有映射的改动不落盘 |
@@ -1211,7 +1241,7 @@ fail: last 4 of 4 negative returns (oldest first)
 
 | 项 | 现状 |
 |---|---|
-| 走哪条路 | `lx_mmap()` 的非匿名分支：`FILEMAP=1` 且非共享 ⇒ `lx_mmap_file()`，带上 `flags`；共享 + `MAP_FIXED` 仍 `-ENOSYS` |
+| 走哪条路 | `lx_mmap()` 的非匿名分支：`FILEMAP=1` 且非共享 ⇒ `lx_mmap_file()`，带上 `flags`；**共享 + `MAP_FIXED` 自 T144 起也交给 `lx_mmap_file()`（§8.21）** |
 | 地址校验 | `want` 必须页对齐且 `base <= want < limit`（`lx_heap_base()`..`lx_heap_end()`，即堆窗口）；未对齐或落在程序映像/解释器/栈那一侧 ⇒ `-EINVAL`。`len > limit - want` 或回绕 ⇒ `-ENOMEM`。**不挪到别处再返回同一个地址**——那是 Linux 上最典型的「看似成功」错误 |
 | 装内容 | 与 §8.5 同一条路径：按 `LX_IO_CHUNK` 分块 `arkrtos_vfs_read_at` + `arkrtos_copy_to_user`，`offset` 生效、EOF 之后清零、不伪造 SIGBUS |
 | 不做「丢弃」 | 这一档**不**做 §8.7 的「同址丢弃 + 条目重装」：它假设这段地址还没被映射过（`ld.so` 的用法正是先 `mmap` 预留、再原地逐段铺）。没有旧映射就没有要丢的东西，也不假装有能力把只读旧页就地改回可写 |
@@ -1229,12 +1259,12 @@ fail: last 4 of 4 negative returns (oldest first)
 | `钉住段 EOF 之后清零` | EOF 之后是零（不伪造 SIGBUS） |
 | `文件 MAP_FIXED 之后堆游标在段尾之后` | 游标推进到段尾之后（`brk(0)` 读数） |
 | `文件 MAP_FIXED 未页对齐回 -EINVAL` / `落在堆窗口之下回 -EINVAL（不覆盖程序映像）` | 两条拒绝路径 |
-| `共享 + MAP_FIXED 仍如实 -ENOSYS（写回与覆盖叠加未验证）` | 没做的那一档明确拒绝 |
+| `共享 + MAP_FIXED 仍如实 -ENOSYS（写回与覆盖叠加未验证）` | 2026-12-06 当版读数；**T144 起共享 + `MAP_FIXED` 已支持**（§8.21） |
 
 **为什么不当场做成「丢弃 + 重装」**：那需要把「共享对的整对检查」「帧不还池」
 「swap 槽作废」这一整套在文件路径上重做一遍，而 `ld.so` 的用法根本用不到
 「覆盖已有映射」。宁可先只兑现它真要的那一半，把「共享 + `MAP_FIXED`」留成
-诚实的 `-ENOSYS`。真实二进制卡住的下一层缺口，仍然用失败回看环读出来，不靠猜。
+诚实的 `-ENOSYS`（**T144 已补**：共享文件页 + `MAP_SHARED`+`MAP_FIXED` 落地，见 §8.21）。真实二进制卡住的下一层缺口，仍然用失败回看环读出来，不靠猜。
 
 ### 8.6 `mprotect` 页级写保护（`ARKRTOS_USE_PAGING_MPROTECT`，2026-11-23，QEMU LA64 实跑）
 
@@ -1297,8 +1327,8 @@ fork 出的父子共享同一套 VA，返回的帧地址与故障帧地址一模
 丢掉」。`ld.so` 先预留再原地铺、`brk` 收缩后再长，以及任何「先 mmap 占位、再原地
 铺」的写法，靠的都是后者。
 
-**匿名档只认私有。** `MAP_SHARED|MAP_FIXED` 一律 `-ENOSYS`：共享对只有**整对**落在
-丢弃区间里才敢丢（见下）。文件映射 + `MAP_FIXED` 自 2026-12-06 起**也认**，但不走这一节
+**匿名档只认私有。** 匿名 `MAP_SHARED|MAP_FIXED` 一律 `-ENOSYS`：共享对只有**整对**落在
+丢弃区间里才敢丢（见下）。文件映射 + `MAP_FIXED` 自 2026-12-06 起**也认**（共享文件映射 + `MAP_FIXED` 自 T144 起也认，§8.21），但不走这一节
 的「丢弃」语义——它走 `lx_mmap_file()` 的独立分支（§8.5b），只校验落址再把文件内容铺到
 请求的地址上。**不支持就明确拒绝**，绝不「在别处分配一个再把同一个地址还回去」——
 那样程序会以为自己手里就是那块内存，是最难查的假绿。
@@ -2142,10 +2172,10 @@ abort 路径后会看到「cs 还在」而再跑一遍临界区，同一段代�
 `child saw the exact byte pattern -> 0 ok`——只比总条数时，「少写一条、多写一条」仍可能
 凑出同一个数，那是假绿。
 
-**边界。** ① 单核：两个进程同时睡在同一根管道上未验；② 等待粒度 100 ms 时间片；
+**边界。** ① 单核：两个进程同时睡在同一根管道上未验；② 等待粒度：T148 起一次睡到截止点（无 deadline 则无限等），登记与睡下同一临界区；
 ③ 缓冲 256 字节、最多两条管道；④ 阻塞读写要求 port 支持 `arkrtos_port_svc_restart()`
-（无重放能力时读回 `-ENOSYS`、写回已写入的字节数）；⑤ `SA_RESTART` 未实现，
-`-EINTR` 属防御路径。
+（无重放能力时读回 `-ENOSYS`、写回已写入的字节数）；⑤ `SA_RESTART` 自 T90 起已实现（27 个睡眠/等待类黑名单不重启，
+§7），`-EINTR` 属防御路径。
 
 ### 8.16 `fcntl` 记录锁（5 / 6 / 7）：跨进程的字节区间锁（2026-11-27，QEMU LA64 fork 档 32 条 + 宿主 56 条）
 
@@ -2385,8 +2415,8 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
   自己睡醒重放，不是事件通知）；
 * 边缘触发去重不做：每次 `lx_pipe_wake(pi, 0)` 都投一次，与 Linux 的 `SIGIO` 语义同一
   档（Linux 也不保证「每个字节一次」）；
-* 实时信号排队（`sigqueue`）不做；`SA_SIGINFO` 的三参派发与 `si_band` / `si_fd`
-  在 U-31 已做（§8.19），`SIGIO` 仍是普通信号 29；
+* 实时信号排队（`sigqueue`）自 T146 起已有（§7 / §8.21）；`F_SETSIG` 自 T146 起认 32..64（`F_GETSIG` 读回），`SIGIO` 默认仍是普通信号 29；`SA_SIGINFO` 的三参派发与 `si_band` / `si_fd`
+  在 U-31 已做（§8.19）；
 * 进程组（`F_SETOWN` 传负值）**T88 起按 Linux 语义接受，T89 起有进程组/会话记录**
   （`lx_proc_t.sid`、`lx_proc_eff_pgid`/`lx_proc_eff_sid`）：`F_SETOWN` 负值按有效 pgid 存在性校验，
   目标不存在一律 `-ESRCH`，不假装登记上了；`F_SETOWN(0)` 清主人。**T89 起 SIGIO 按
@@ -2698,6 +2728,19 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
    `SA_RESTART`。
 
 
+### 8.21 T141–T148 语义补丁点（速查，逐条细节见 [路线图](Linux二进制100%兼容-口径与路线图.md) §3.2 与 [已知限制](已知限制.md)）
+
+| 批 | 号 / 入口 | 要点 |
+|---|---|---|
+| T141 | `symlinkat`/`linkat`/`readlinkat`/`mknodat`、`newfstatat`/`statx`/ARM stat 族、`getdents64` d_ino/d_type、`openat2` RESOLVE_NO_SYMLINKS 等 15 个号 | 上游 `ark_vfs` 存符号链接目标/硬链接/FIFO/设备节点；`mknodat` 造 FIFO 节点；`O_NOFOLLOW` / `O_CREAT|O_EXCL` 悬空链接语义 |
+| T142 | `mknodat` S_IFIFO 节点 + `openat`/`openat2`、`fstat`/`statx`、`poll`/`ppoll`、`fcntl` 管道容量、`ioctl` FIONREAD | `lx_fifo_open` 复用管道环形缓冲（`LX_FD_FIFO_RW` 同时占两端）；阻塞重放与退出清登记；环 256 B、`F_SETPIPE_SZ` 不扩缩容 |
+| T143 | `/dev/shm` 虚拟目录 + 8 个命名对象（`LX_SHM_MAX`）、`shm_open`/`shm_unlink` 落点 | 目录/对象全语义（`getdents64`、权限/时间、unlink/rename）；对象不落盘、名字一层、容量同 memfd 窗口 |
+| T144 | `mmap` 文件映射 `MAP_SHARED`、`msync`、`MAP_SHARED`+`MAP_FIXED`、12 个入口同步点 | FILEMAP 档 O_RDWR 文件 `MAP_SHARED` 用影子 base 逐字节 diff 合并；`MAP_FIXED` 覆盖旧映射先 flush 收尾；只单核 |
+| T145 | `shmget`(194)/`shmctl`(195)/`shmat`(196)/`shmdt`(197) 默认档软件后端 | 8 KB 四槽 `sw[]` 缓冲、`shmat` 拷进窗口留影子、系统调用边界同步（`SHM_REMAP`、高水位之上挑址） |
+| T146 | 信号 1..64、`rt_sigqueueinfo`/`rt_tgsigqueueinfo`、`F_SETSIG`/`F_GETSIG` | 64 位屏蔽字、每进程 16 条 FIFO 队列、抢占式投递（§7 表与边界已更新） |
+| T147 | `unshare`(97)/`setns`(268)/`clone(.3)` 的 `CLONE_NEWPID` + 全链 pid 翻译入口 | 4 槽子 ns 表、祖先链每 ns 各一号、退出杀子与槽回收；仅 FORK 档有子进程可进子 ns；其余 ns 位仍 `-EPERM` |
+| T148 | `clock_gettime`(113/403)/`clock_settime`(112/404)/`gettimeofday`(169)/`settimeofday`(170)/`nanosleep`(101)/`clock_nanosleep`(115/407)/futex 超时/管道与 FIFO 阻塞；`/proc` 6 个固定名 + 4 个每任务名 | 64 位墙钟 + 惰性 RTC（LA64 LS7A RTC，UTC）、`CLOCK_REALTIME` 可设、睡到截止点（§1.4）；`/proc/mountinfo`/`swaps`/`partitions`/`devices`/`modules`/`cmdline`、`/proc/<pid>/statm`/`environ`/`mountinfo`/`mounts` 见 [已知限制](已知限制.md) |
+
 ## 9 开关与零体积
 
 - `ARKRTOS_USE_LINUX_ABI`（`kernelsrc/include/arkrtos_features.h`、
@@ -2974,9 +3017,12 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
   不额外开线程、不加锁（`read`/`write` 到 ramfs 或管道都是同步搬运）。会「睡下
   再回来」的只有三处：阻塞 `wait4`（§8.1）、阻塞管道 `read`/`write`（U-26，§6 /
   §8.15）、以及 futex 等待（§8.4），它们都走可重启系统调用：睡下时把任务从就绪集
-  摘掉、把 `ERA` 退回 `syscall`，唤醒后重放；不是关中断自旋。管道等待的粒度是
-  调度器时间片（`LX_WAIT_SLICE_MS = 100`），也就是「最多睡 100 ms 再看一次」，
-  不是 Linux 那种精确的 waitqueue 唤醒——这一点在 §6 的边界里写明了。
+  摘掉、把 `ERA` 退回 `syscall`，唤醒后重放；不是关中断自旋。T148 起其中 sleep /
+  管道 / futex 三族是「登记与睡下同一临界区 + 睡到截止点（无 deadline 则无限等）」，
+  由对侧写/读、关端、WAKE 或信号（`lx_sig_post` → `lx_wake_proc_waiters`）叫醒；
+  `wait4`/`waitid` 与其余无对象级唤醒的等待仍是 `LX_WAIT_SLICE_MS = 100` 时间片
+  轮询兜底（按「最多睡 100 ms 再看一次」），不是 Linux 那种精确 waitqueue 唤醒——
+  这一点在 §6 与 §1.4 的边界里写明了。
 - 下一步（若要用真正的 Linux 工具链产物）：动态链接的内核侧与自研装载器已落地
   （2026-11-20，见 [动态链接与PT_INTERP](动态链接与PT_INTERP.md)），但**离 glibc
   还差整条 libc 兼容面**——TLS 初始化
@@ -2994,7 +3040,7 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
   （`ARKRTOS_USE_PAGING_MPROTECT`，§8.6，默认关）、真 `mmap` 语义 `MAP_FIXED` 也有了
   （按需分页档，§8.7，不需另开开关）；线程档也有（`CLONE_THREAD`，§8.10，默认关；
   关档时 `CLONE_VM`/`CLONE_THREAD` 仍拒）、每 App 任务配额也有（§8.11，默认关）；
-  仍没有抢占式信号投递；`fcntl` 的 fd 旗标与状态旗标已有（§8.13，2026-11-27），
+  抢占式信号投递与实时信号 32..64 自 T146 起已有（§7 / §8.21）；`fcntl` 的 fd 旗标与状态旗标已有（§8.13，2026-11-27），
   记录锁已有（§8.16，2026-11-27；8 格表、按路径认文件、无死锁检测），调度策略已有
   （U-28，§8.17，2026-11-27；十二个 `sched_*` 号 + 内核 deadline 类），异步 I/O 仍没有；
   `rseq`/`getcpu` 已有（§8.14，2026-11-27）；

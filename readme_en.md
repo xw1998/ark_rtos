@@ -68,17 +68,31 @@ item in [docs/已知限制.md](docs/已知限制.md). `fork`/`clone` now has ten
 (including PI and robust), file-mapping write-back, page-level `mprotect`, `select`, sockets,
 `CLONE_THREAD` threads and a process quota are stacked tier by tier; the last tier prints 322
 `[fork]` checks, and LOCK 32 plus `[sched]` 63, `[sio]` 38 and `[rseq]` 16 (20 with threads) run in
-every tier. Cross-task signals and a per-process fd table landed with the fork tiers, and
-`MAP_FIXED` (real `mmap` semantics) exists in the demand-paging tier. **What is not supported**:
-FIFO; Unix domain sockets only have a restricted real implementation (named bind / abstract names /
-`listen` / `accept4` / `connect` / DGRAM routing by name / `unlinkat` unlink); no `shm_open`
-(shared mappings are all anonymous); the `shmget` SysV shared-memory family is implemented only in
-the `ARKRTOS_USE_PAGING_SHM` profile (default off); no PID namespaces; `mmap` file mappings are
-still a one-shot snapshot plus whole-file write-back (no concurrent writes to shared file pages),
-and `MAP_SHARED` + `MAP_FIXED` answers `-ENOSYS`; `symlinkat`/`linkat`/`mknodat` and real-time
-`sigqueue` queueing are explicitly not done - those are *unsupported*, not merely untested. An SMP
-`exit_group` kill has a protocol implementation (`ARKRTOS_USE_LINUX_SMP_KILL`, default off) but no
-serial readout yet for a victim running on the secondary core. That gap is tracked as an acceptance
+every tier. Cross-task signals and a per-process fd table landed with the fork tiers.
+T141-T148 then filled in the remaining semantics: symlinks / hard links / node files and `statx`
+(`symlinkat` / `linkat` / `mknodat` and 15 numbers), FIFO named pipes (an `mkfifo` node reuses the
+pipe ring buffer; blocking / replay / exit cleanup), `/dev/shm` named shared memory (the `shm_open` /
+`shm_unlink` landing point: eight named objects plus directory / permission / time semantics), shared
+file pages (`MAP_SHARED` + `MAP_FIXED`: byte-wise diff merge against a shadow base, 12 entry sync
+points), a default-profile software backend for SysV shared memory (8 KB, four slots), real-time
+signals 32..64 with `sigqueue` queueing (16 FIFO entries per process) and preemptive delivery, PID
+namespaces (`unshare` / `setns` / `clone` `CLONE_NEWPID`, a four-slot namespace table), a 64-bit wall
+clock with RTC (LA64 reads the QEMU LS7A RTC) and settable `CLOCK_REALTIME`, and sleeps / pipe /
+FIFO / futex blocking moved to "register and sleep in one critical section, sleep to the deadline"
+instead of 100 ms slices; `/proc` grew to 19 fixed names (mountinfo / swaps / partitions / devices /
+modules / cmdline plus per-task statm / environ and more). **What is not supported**: Unix domain
+sockets only have a restricted real implementation (named bind / abstract names / `listen` /
+`accept4` / `connect` / DGRAM routing by name / `unlinkat` unlink); `/proc` still lacks files whose
+data source the kernel does not have (fd / fdinfo / exe / cwd / root / limits / sched ...);
+`/dev/shm` names are one level deep, objects are not persisted and share the memfd window size;
+FIFO buffers are fixed at 256 B and `F_SETPIPE_SZ` does not resize; a full real-time signal queue
+answers `-EAGAIN` at 16 entries; the PID namespace has only four slots and covers PID alone (USER /
+NS / MNT etc. stay `-EPERM`); the RTC is interpreted as UTC and setting the wall clock does not
+write back to the RTC; the remaining waits without an object wake-up (eventfd / timerfd / select /
+epoll / io_uring / socket control plane / wait4 / flock ...) still fall back to 100 ms slices. An
+SMP `exit_group` kill has a protocol implementation (`ARKRTOS_USE_LINUX_SMP_KILL`, default off) and
+QEMU `-smp 2` now prints `[lxkill] group exit victims=1 waited=1 skipped=0` plus the cross-core reap
+assertion, but the dual-core hardware acceptance is still open. That gap is tracked as an acceptance
 item in [docs/欠账盘点.md](docs/欠账盘点.md); this README never claims "Linux programs are
 supported".
 

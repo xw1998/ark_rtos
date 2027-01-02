@@ -79,9 +79,9 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 98 | `futex` | twelve ops: `WAIT`/`WAKE`/`WAKE_OP`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` with timeout and bitsets, the PI trio `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` and the condition-variable PI variants `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`; key = physical frame + offset in page (`ARKRTOS_USE_LINUX_FUTEX`, 8.4 / 8.4b / 8.4c) | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
 | 99 | `set_robust_list` | register the chain of locks that must be settled if the owner dies: non-null head, 8-byte aligned, length fits `next/futex_offset/pending`, else `-EINVAL` (8.4b) | `set_robust_list with a short length == -EINVAL -> -22 ok` / `set_robust_list on a well formed head == 0 -> 0 ok` |
 | 100 | `get_robust_list` | own pid only (there is no second process identity to query); a foreign pid honestly returns `-ESRCH`, a null out-pointer `-EFAULT` (8.4b) | `get_robust_list(self) == 0 -> 0 ok` / `get_robust_list reports the length we registered -> 24 ok` / `get_robust_list on a foreign pid == -ESRCH -> -3 ok` |
-| 101 | `nanosleep` | `(rqtp, rmtp)` relative sleep: a negative field or `tv_nsec >= 1e9` is `-EINVAL` on entry; 0 ns returns 0 at once; otherwise the call parks in 100 ms slices (`LX_RET_RETRY`) with the **deadline pinned on first entry** so a replay never extends it; an unblocked pending signal gives `-EINTR` with the remaining time written back to `rmtp` (a failed write-back returns `-EFAULT`, which overrides `-EINTR`), see 1.4 | host: `0 ns -> 0`, `1 ns` sleeps 1 ms, 250 ms in three slices 100/100/50, plus one reading each for `-EINVAL`/`-EFAULT`/`-EINTR` |
-| 115 | `clock_nanosleep` | `(clockid, flags, rqtp)`; only `MONOTONIC`/`MONOTONIC_RAW` are accepted, `REALTIME` is explicitly `-ENOSYS` (no wall clock); only the `TIMER_ABSTIME` flag bit is known, any other bit is `-EINVAL` (never ignored); with ABSTIME, `rqtp` is an absolute deadline in kernel milliseconds and needs no cross-replay state | host: a past ABSTIME returns 0 at once, a future one sleeps "the 20 ms still missing", unknown clockid/flags each `-EINVAL` |
-| 113 | `clock_gettime` | `MONOTONIC` from kernel ticks; `REALTIME` returns `-ENOSYS` | `MONOTONIC -> 0 ok` / `REALTIME -> -38 ok` |
+| 101 | `nanosleep` | `(rqtp, rmtp)` relative sleep: a negative field or `tv_nsec >= 1e9` is `-EINVAL` on entry; 0 ns returns 0 at once; **since T148 it sleeps straight to the deadline** (registering and `block_in_critical(lx_block_ms(1, dl))` in the same critical section, no 100 ms slicing; capped at `LX_BLOCK_MS_MAX`) with the **deadline pinned on first entry** so a replay never extends it; an unblocked pending signal gives `-EINTR` with the remaining time written back to `rmtp` (a failed write-back returns `-EFAULT`, which overrides `-EINTR`); see 1.4 | host: `0 ns -> 0`, `1 ns` sleeps 1 ms, 250 ms sleeps in one go and 150 ms remains on wake-up, overlong clamps to 0x3FFFFF, one each of `-EINVAL`/`-EFAULT`/`-EINTR` |
+| 115 | `clock_nanosleep` | `(clockid, flags, rqtp)`; accepts `MONOTONIC`/`MONOTONIC_RAW`/`REALTIME` (REALTIME has used the 64-bit wall clock since T148); only the `TIMER_ABSTIME` flag bit is known, any other bit is `-EINVAL` (never ignored); with ABSTIME, `rqtp` is an absolute deadline on the 64-bit millisecond coordinate (monotonic or wall clock) and needs no cross-replay state | host: a past ABSTIME returns 0 at once, a future one sleeps "the 20 ms still left", under wall clock 3000000000 a target of 3000000003 sleeps 3000 ms, unknown clockid/flags each `-EINVAL` |
+| 113 | `clock_gettime` | `MONOTONIC`/`MONOTONIC_RAW` from kernel milliseconds; `REALTIME` returns the 64-bit wall clock (T148; a board without RTC keeps the T123 "boot uptime + 0 offset" reading); the two coarse ids share the fine source; time32 ids truncate to int32 | `MONOTONIC -> 0 ok` / QEMU `REALTIME sec>=1700000000 (RTC) -> 1 ok` / host `t_t148` groups A-G (set/read back, error surface, lazy RTC, wall-clock sleep, futex wall-clock timeout, timer tightening, cap) |
 | 118 | `sched_setparam` | priority only, policy unchanged; `priority != 0` on `OTHER`/`BATCH`/`IDLE` and anything on `DEADLINE` return `-EINVAL` (as on Linux: use `sched_setattr` for the latter) (section 8.17) | part of the 63 `[sched]` checks; `getparam FIFO priority is 88 -> 88 ok`; error face in the 633 host checks |
 | 119 | `sched_setscheduler` | `pid` / `policy` / `sched_param*`; FIFO/RR land on `100-priority`, OTHER/BATCH on `128+nice`, IDLE on 147; `DEADLINE` has no field for the triplet, so `-EINVAL` (section 8.17) | `getscheduler default -> 0 ok` / `getparam FIFO priority is 88 -> 88 ok` |
 | 120 | `sched_getscheduler` | reads `sched_policy` from the TCB (policy follows the task slot; no private table) (section 8.17) | `getattr policy is DEADLINE -> 6 ok` (same field) |
@@ -242,26 +242,65 @@ they are the translation-layer evidence of section 8.17, which is a different jo
 from the "selection order and budget" evidence for the kernel deadline class (52
 host checks in `test_deadline_class`). Neither can stand in for the other.
 
-### 1.4 Sleeps have no wall clock, park in slices, and report the remaining time when signalled
+### 1.4 64-bit wall clock, settable with an RTC; blocking waits sleep to the deadline and report the remaining time when signalled
 
-**There is no wall clock**, so `clock_gettime(REALTIME)` and
-`clock_nanosleep(CLOCK_REALTIME, ...)` both return `-ENOSYS`: passing boot uptime off
-as "the time of day" would make a program compute a wrong absolute deadline, which is
-worse than an honest refusal. `MONOTONIC` and `MONOTONIC_RAW` are the kernel
-millisecond counter.
+**The wall clock is 64-bit milliseconds** (`s_wall_epoch_ms` is a long long; the
+reading is `arkrtos_kernel_get_time() + epoch offset`): the 2027 Unix millisecond
+value is about 1.79e12 while 32 bits wrap after 49.7 days. The earlier T123 shape
+was "boot uptime + epoch offset"; both the offset and the reading are now 64-bit,
+which removes the 49.7-day wrap and the 2038 second truncation (the time32
+landing spot is still truncated to int32 by the target ABI - that is the time32
+interface's own boundary). **The first wall-clock read asks the port for the RTC
+lazily, once** (`arkrtos_port_rtc_epoch_ms`; a failure is not retried): when the
+port answers, the offset becomes "RTC instant - boot uptime"; a board without an
+RTC uses the weak definition returning non-zero and keeps offset 0 (the reading
+falls back to T123, using uptime as the wall clock). The LA64 port reads the QEMU
+LS7A RTC (MTLB +28 maps `0x100D0100`, `TOYREAD0/1` assemble UTC date/time and
+are range-checked). The RTC instant is interpreted as **UTC**: if a board stores
+local time in the TOY there is no timezone database here to convert it - recorded
+in [known limitations](已知限制.en.md).
 
-**A relative sleep pins its deadline on first entry** (`now + duration`) in a
-per-task slot (`s_sleep[task]`, the same shape futex/select timeouts use). A replay
-after a slice **only reads that deadline**: recomputing `now + duration` on every
-replay would never expire — the classic live-lock of this kind of implementation, and
-the "250 ms in three slices 100/100/50" fixture pins it down (the third slice is 50 ms,
-proving the accounting rather than another full slice).
+**`CLOCK_REALTIME` is settable** (`clock_settime`(112)/`clock_settime64`(404),
+`settimeofday`(170)): this kernel is single-identity (uid 0, no caps model), so
+there is no unprivileged caller to refuse and the Linux privileged-caller
+semantics apply; a clock that was set survives `exec`. The order and bounds follow
+the WSL2 6.18 probes: `clock_settime` checks the clock id first (non-REALTIME is
+`-EINVAL`), then the pointer (`-EFAULT`), then the value (negative `sec` /
+out-of-range `nsec` / `sec > KTIME_SEC_MAX=9223372036` all `-EINVAL` in one
+step); `settimeofday` treats NULL as a no-op, reads `int32 tv[2]` on ILP32 and
+`long long tv[2]` on LP64, and requires `usec in [0,1e6)`; `gettimeofday`(169)
+writes the same two layouts (8 B on ILP32 / 16 B on LP64). `MONOTONIC` and
+`MONOTONIC_RAW` are still the kernel millisecond counter, and the absolute instant
+of `clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME)` is on the wall-clock
+coordinate, converted with a 64-bit delta.
 
-**Expiry is decided with a signed difference, `(int32)(now - deadline) >= 0`**: the
-kernel millisecond counter wraps, and a signed difference is correct for any
-|difference| < 2^31 without an extra comparison branch. Durations past 2^31-1 ms
-(about 24.8 days) clamp to the ceiling — a 32-bit multiply overflow must never turn a
-long sleep into a short one.
+**A sleep pins its deadline on first entry** (`now + duration`) in a per-task
+slot (`s_sleep[task]`, the same shape futex/select timeouts use). A replay **only
+reads that deadline**: recomputing `now + duration` on every replay would never
+expire - the fixture pins this down with "250 ms sleeps in one go; after an early
+wake-up the remaining 150 ms is slept from the pinned deadline". Absolute instants
+take their delta in 64-bit milliseconds (REALTIME uses `lx_wall_now_ms()`, the
+monotonic call uses kernel milliseconds) and then clamp into the 32-bit monotonic
+deadline (ceiling 2^31-1 ms, about 24.8 days); relative durations past 2^31-1 ms
+clamp to the same ceiling - a 32-bit multiply overflow must never turn a long
+sleep into a short one. Expiry is still decided with a signed difference,
+`(int32)(now - deadline) >= 0`.
+
+**Sleeping no longer polls in 100 ms slices** (T148): registering and
+`arkrtos_task_block_in_critical()` sit in the same critical section, and the
+duration comes from `lx_block_ms()` (a deadline - "how much is left"; no deadline
+- 0, wait forever), capped at `LX_BLOCK_MS_MAX = 0x3FFFFF` ms (about 69.9
+minutes, avoiding the uint32 overflow of `ARKRTOS_MS_TO_TICK`) and tightened to
+the task's nearest itimer / POSIX timer (expiry is only settled at syscall
+entry, so without tightening SIGALRM would arrive a whole sleep late); the kernel
+delay chain wakes on expiry, and signal enqueue wakes through
+`lx_wake_proc_waiters()` from `lx_sig_post()`. Pipe reads/writes and the whole
+futex family use the same path (see section 6 / 8.4). The remaining waits with
+no object-level wakeup still poll on the `LX_WAIT_SLICE_MS = 100` slice (eventfd
+/ timerfd / signalfd / inotify / fanotify / userfaultfd / syslog / POSIX mq /
+SysV msg+sem / pselect6 / ppoll / epoll / io_uring / aio / socket control plane
+/ ptrace+job stops / wait4/waitid / flock / record locks) - recorded in
+[known limitations](已知限制.en.md).
 
 **The `timespec` layout follows the syscall number, never the target word size**: ARM
 `162`/`265` are time32 (two 4-byte fields) while `407` is time64 (two 8-byte fields),
@@ -299,9 +338,9 @@ Boundaries (written down, never pretended):
   only range-checked (`tv_nsec >= 1e9`, negative seconds `-EINVAL`) and then
   dropped; `UTIME_OMIT` is left as "confirm the path exists" (a missing path is
   `-ENOENT`, as on Linux) and does not call the facade.
-- **mtime is seconds since boot**, not epoch time - the same stance as
-  `clock_gettime(REALTIME) = -ENOSYS`; it resets on every boot. Recorded in the
-  [known limitations](已知限制.en.md).
+- **mtime is seconds since boot**, not epoch time - the VFS node stores uint32
+  seconds and T148's wall clock does not change that; it resets on every boot.
+  Recorded in the [known limitations](已知限制.en.md).
 - **`utimes`(269) / `futimesat`(326) are not implemented**: they take a
   `struct timeval`, a different layout (not a "32-bit timespec").
 - **16-bit uid/gid ABIs report `-EINVAL` past the range**: ARM `chown`(182) /
@@ -349,8 +388,7 @@ process can split once and be reaped via `wait4`, and with `ARKRTOS_USE_LINUX_TH
 on a `clone(CLONE_THREAD)` group shares one address space (section 8.10), see section 8. Signal delivery now
 crosses tasks (`kill`/`tkill`/`tgkill` resolve the target by pid, 2026-11-23,
 QEMU LA64). `SA_SIGINFO` three-argument dispatch with `siginfo_t` / `ucontext_t`
-exists (U-31, section 8.19, 2026-11-27). There is still no preemptive delivery, no
-real-time signal and no `sigqueue` queueing (section 7). fd inheritance exists in the fork tier: each process owns
+exists (U-31, section 8.19, 2026-11-27). Since T146 there is preemptive delivery (LA64 trap exit and the symmetric-scheduler switch), real-time signals 32..64 and `sigqueue` queueing (16 FIFO entries per process); PID namespaces are real since T147; `/dev/shm` (`shm_open`), shared file pages and `MAP_SHARED`+`MAP_FIXED` since T143/T144; see section 7 and 8.21. fd inheritance exists in the fork tier: each process owns
 its fd table and a pipe end holds its own reference count (section 4/8). `futex`
 has twelve ops behind a switch (sections 8.4 / 8.4b / 8.4c, default off): the key is the
 physical frame plus the offset, since a VA means different frames in parent and
@@ -497,15 +535,19 @@ ring buffer:
 
 `pipe2(..., 0)` hands out a **blocking** pipe (Linux's default); `O_NONBLOCK` gives
 "read/write only as much as fits right now". Blocking is implemented as
-"register + replay": the wait is recorded per **task** (`s_pipe_wait[]`), it
-sleeps `LX_WAIT_SLICE_MS` (100 ms), and on wake the whole syscall is **replayed**
+"register + sleep to the deadline (or forever) + replay": the wait is recorded per
+**task** (`s_pipe_wait[]`), and since T148 registering and
+`arkrtos_task_block_in_critical(lx_block_ms(...))` share one critical section:
+with a deadline it sleeps to it, without one it passes 0 (wait forever), and the
+peer's read/write, end closure or a signal (`lx_sig_post` -> `lx_wake_proc_waiters`)
+wakes it. On wake the whole syscall is **replayed**
 (the argument registers are left untouched and `done` accumulates inside the wait
 slot across replays, so the same bytes are never written twice). Returning
 `LX_RET_RETRY` is the same convention as socket / pselect6.
 
 | event | Ark (blocking default) | Ark (`O_NONBLOCK`) | Linux | note |
 |---|---|---|---|---|
-| read on an empty buffer, writer alive | sleeps until someone writes or a signal arrives | `-EAGAIN` (11) | same as both Ark columns | the peer wakes the waiter actively; the 100 ms slice only covers a lost wakeup |
+| read on an empty buffer, writer alive | sleeps until someone writes or a signal arrives | `-EAGAIN` (11) | same as both Ark columns | the peer wakes the waiter actively (since T148 registering and sleeping share one critical section, so there is no lost-wakeup window and no slice fallback) |
 | read on an empty buffer, all writers closed | returns `0` (EOF), **no sleep** | returns `0` | returns 0 | EOF is a return condition, not a wait condition |
 | write into a full buffer | sleeps until the reader drains, then **writes everything** | short write (actual byte count) | same as both Ark columns | a blocking write is complete: a block over 256 B is split and waits for space |
 | write with every reader closed | `-EPIPE` (32) plus SIGPIPE raised | same | `SIGPIPE` / `-EPIPE` | decided before copying: free space does not change the answer |
@@ -580,10 +622,10 @@ comes back). Those readouts live in the fork tier's `[fork]` block (section 8.15
 ### Boundaries
 
 - 256-byte buffer, `LX_PIPE_MAX 2` pipes, 8 fd slots.
-- The wait granularity is a 100 ms slice: the peer always wakes the waiter
-  actively; the slice only covers "preempted between registering and sleeping, so
-  the wakeup was lost", hence the worst case is one extra slice, never a
-  permanent stall.
+- The wait granularity: since T148 a waiter sleeps once to its deadline (forever
+  without one), registering and sleeping in the same critical section, woken by
+  the peer's read/write, end closure or a signal; the kernel delay chain wakes on
+  expiry. No 100 ms slice polling any more.
 - Blocking needs the port's `arkrtos_port_svc_restart()` (argument replay). A
   port without it never pretends: reads return `-ENOSYS`, writes return the
   **bytes already written** (short write) - data that made it into the ring
@@ -593,8 +635,7 @@ comes back). Those readouts live in the fork tier's `[fork]` block (section 8.15
   "ignore" (SIGCHLD/SIGCONT/SIGURG/SIGWINCH) **do not** interrupt.
 - Single core only: cross-task blocking reads were only exercised on QEMU LA64
   single-core; "two cores sleeping on the same pipe" is unverified on SMP.
-- `SIGPIPE` covers write / the write end; `siginfo` and `SA_RESTART` semantics are
-  absent (the signal layer is still the minimal tier, section 7).
+- `SIGPIPE` covers write / the write end; `SIGPIPE` `siginfo` exists since U-31 (`SI_USER`, `si_pid` self, `si_uid` 0, section 8.19) and `SA_RESTART` since T90 (section 7); the signal surface and real-time queue are in section 7 / 8.21.
 
 ## 7 Signals (`rt_sigaction` 134 / `rt_sigprocmask` 135 / `kill` 129 / `tkill` 130 / `tgkill` 131 / `rt_sigreturn` 139)
 
@@ -605,15 +646,15 @@ Landed 2026-11-21, measured on QEMU LA64 (`example/qemu_loongarch64/elf/linux_si
 
 | item | status |
 |---|---|
-| delivery target | **self or, in the fork tier, another process**: `kill`/`tkill`/`tgkill` resolve the pid to a process slot and its task (2026-11-23). A pid that maps to no live task gives `-ESRCH`; `tgkill` additionally wants `tgid == tid` |
-| numbers | 1..31; 0 is an existence probe (returns 0), >= 32 gives `-EINVAL`; no real-time signals |
-| delivery point | **before the syscall returns to user mode** (the single exit of the dispatcher). No preemptive delivery: a signal only arrives the next time the program enters the kernel |
+| delivery target | self or, in the fork tier, another process: `kill`/`tkill`/`tgkill` resolve the pid to a process slot and its task (2026-11-23; since T147 the pid is translated in the caller's current PID namespace); a pid that maps to no live task gives `-ESRCH`; `tgkill` additionally wants `tgid == tid` |
+| numbers | **1..64** (since T146 `LX_NSIG=65`, 64-bit mask: signal k is bit k-1; SIGKILL/SIGSTOP bits are always cleared). 0 is an existence probe (returns 0), `>64` gives `-EINVAL`; 32..64 are real-time signals (per-process `LX_RTQ_MAX=16` FIFO entries, `-EAGAIN` when full; `rt_sigqueueinfo`/`rt_tgsigqueueinfo` parse `si_signo`/`si_code`/`si_value`) |
+| delivery point | **before the syscall returns to user mode** (the single exit of the dispatcher); **since T146 plus preemptive delivery** `arkrtos_linux_abi_sig_preempt(p_frame)`: at the points that hand the CPU away while the interrupted context is user mode (LA64 `la_trap_c` exit and the symmetric-scheduler switch), it lays the signal frame directly on the interrupted trap frame; only tasks currently holding this ABI process state are targeted; kernel mode is never interrupted and job_stop does not run |
 | handler address | must be a fetchable user address (`copy_from_user(..., 4)` probes it first) |
 | restorer | **required** and non-zero, otherwise `rt_sigaction` gives `-EINVAL` and the old action is not installed - there is no "where to return" path and the address is never guessed |
-| signal frame | 32-byte header (`magic` / `signo` / saved `blocked` / frame length) + `siginfo_t` (128 B) + `ucontext_t` (432 B on LP64, **232 B on ILP32**; section 8.19) + **a snapshot of the whole trap frame** (256 / 528 / 1040 B, the port reports the length; 528 on this board's FPU profile); with `SA_SIGINFO`, `a1`/`a2` point at the middle two blocks (U-31, section 8.19) |
+| signal frame | since T146 a 5-word header (`magic` / `sig` / saved `blocked` low / `fbytes` / saved `blocked` high) + `siginfo_t` (128 B) + `ucontext_t` (432 B on LP64, **232 B on ILP32**; section 8.19) + **a snapshot of the whole trap frame** (256 / 528 / 1040 B, the port reports the length; 528 on this board's FPU profile) + a 16 B `rt_sigreturn` trampoline at the tail (non-ARM only, T123; ARM uses the restorer and requires it non-zero); with `SA_SIGINFO`, `a1`/`a2` point at the middle two blocks (U-31, section 8.19) |
 | placement | computed by the port: `fsp = (current kernel sp - frame - 128) & ~15`, then checked against the task stack bottom (64 B margin) |
 | `sigreturn` | validates `magic` and frame length, restores the whole frame; **the privilege level in the user frame is ignored** (no privilege escalation) |
-| default actions | ignored {17,18,23,28}; stop-family {19,20,21,22} treated as ignored and counted separately (there is nothing to stop); everything else `exit(128 + signo)` |
+| default actions | DFL ignores {17,18,23,28}; DFL stops {19..22} (real stop in the FORK tier since T90/T92, counted as stop_ignored without job control); SIGCONT clears the stop bits; everything else `exit(128 + signo)` |
 | `SIG_IGN` | really dropped and counted |
 | `SIGKILL` / `SIGSTOP` | cannot be installed (`-EINVAL`) and cannot be masked (the bits are cleared in `rt_sigprocmask`) |
 
@@ -687,9 +728,8 @@ a 13/13 green gate and a format gate clean on 392 files.
 target's `sig_pending`; if the target is parked in a blocking `wait4`,
 `arkrtos_task_wakeup_internal()` wakes it, and the signal is delivered on the way
 out of its next syscall. Self-delivery still goes through the same path.
-- **No preemptive delivery**: only at the syscall return point. A program that
-  never enters the kernel keeps the signal pending (`kill` returns 0, no handler).
-- No real-time signals. **Since T90 `SA_RESTART` is implemented**: a restartable
+- **Preemptive delivery (T146)**: `arkrtos_linux_abi_sig_preempt(p_frame)` lays the signal frame directly on the interrupted user-mode trap frame at the LA64 trap exit and the symmetric-scheduler switch, without waiting for the target to enter the kernel; kernel mode is never interrupted.
+- **Real-time signals 32..64 with queueing (T146)**: per-process `LX_RTQ_MAX=16` FIFO entries (`-EAGAIN` when full, old entries never overwritten), `sigqueue` carries `si_value`, `F_SETSIG` accepts 32..64. **Since T90 `SA_RESTART` is implemented**: a restartable
   syscall interrupted by a user handler with `SA_RESTART` is transparently replayed
   when the port supports `arkrtos_port_svc_restart` and the call is not at a ptrace
   stop; 27 sleep/wait syscalls are blacklisted and never restart, and without port
@@ -702,8 +742,8 @@ out of its next syscall. Self-delivery still goes through the same path.
   `siginfo` and three-argument dispatch
   exist (U-31, section 8.19): with `SA_SIGINFO` the handler receives
   `(signo, siginfo_t *, ucontext_t *)`, with `si_code` / `si_pid` / `si_band` /
-  `si_fd` filled by source; the same signal is **not queued** (only its latest
-  source is kept) and `si_uid` is always 0.
+  `si_fd` filled by source; standard signals 1..31 are **not queued** (only the latest
+  source is kept), real-time signals 32..64 are FIFO-queued since T146; `si_uid` is always 0.
 - In non-FORK tiers the stop-family defaults (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) are treated as ignored:
   there is no other process to stop. **Since T90 the FORK tier has simplified job control**:
   `SIGSTOP` (`SIG_DFL`) stops, `SIGCONT` continues, `SIGKILL` kills a stopped process, and `wait4`
@@ -870,8 +910,8 @@ and marks it shared **at mmap time**:
 | When pages are made | **at mmap time**. Deferring to the fork lets both sides fault in their own frames, which turns "shared" into two private allocations - that implementation reports no error at all, it just silently stops sharing |
 | Bookkeeping | a separate table (`s_pg_pair_shr[space][idx]`). `ref > 1` only says "somebody shares it", it cannot tell "shared because COW copied it" from "shared on purpose" |
 | fork | a shared pair only gets `ref++`: not dropped to read-only, not stack-privatised, not copied; refill and space install put the entry back writable; the write fault and `write_space` skip the pair |
-| Inheritance | inherited through `fork` only. No `shm_open`; a shared mapping is always anonymous. With the switch off `MAP_SHARED` is always `-ENOSYS` |
-| Refused forms | missing `MAP_ANONYMOUS`, `PRIVATE\|SHARED` together, and `MAP_SHARED` with `MAP_FIXED` are all `-ENOSYS` (this kernel's rule: unsupported means `ENOSYS`, not `EINVAL`) |
+| Inheritance | inherited through `fork` only. **Since T143 `/dev/shm` named objects (`shm_open` / `shm_unlink`) and since T144 shared file pages exist in the ABI layer (section 8.21)**; this section is the anonymous shared-page SHM tier, and with the switch off anonymous `MAP_SHARED` is still `-ENOSYS` |
+| Refused forms | missing `MAP_ANONYMOUS`, `PRIVATE\|SHARED` together, and **anonymous** `MAP_SHARED` with `MAP_FIXED` are all `-ENOSYS` (file/memfd `MAP_SHARED`+`MAP_FIXED` is accepted since T144, see 8.21; this kernel's rule: unsupported means `ENOSYS`, not `EINVAL`) |
 
 Readouts (`tools/fork_gate.py`, fork+COW+SHM tier, 60 checks): the SHM section has
 8 - two refused forms returning `-38`, `mmap(MAP_SHARED|ANON) > 0`,
@@ -944,12 +984,12 @@ argument -> `-EINVAL`, bad `uaddr2` -> `-EFAULT`.
 
 | Item | Current state |
 |---|---|
-| ops | `WAIT`(0) / `WAKE`(1) / `WAKE_OP`(5) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10). `WAKE_OP` arrived in T86 (op/cmp encoding, non-atomic `uaddr2` read-modify-write, compare-gated wake on `uaddr2` plus `val`-limited wake on `uaddr1`; boundaries in the intro above and T86 criteria section 1.2); `FUTEX_PRIVATE_FLAG`(128) is **accepted and stripped** - the key is physical anyway, so private and inter-process are the same thing here; `FUTEX_CLOCK_REALTIME`(256) is only legal with `WAIT_BITSET`, and since this machine has no wall clock it honestly returns `-ENOSYS` **when a timeout is present** (uptime is never passed off as an absolute instant); the PI trio `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) is covered in 8.4b and the
+| ops | `WAIT`(0) / `WAKE`(1) / `WAKE_OP`(5) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10). `WAKE_OP` arrived in T86 (op/cmp encoding, non-atomic `uaddr2` read-modify-write, compare-gated wake on `uaddr2` plus `val`-limited wake on `uaddr1`; boundaries in the intro above and T86 criteria section 1.2); `FUTEX_PRIVATE_FLAG`(128) is **accepted and stripped** - the key is physical anyway, so private and inter-process are the same thing here; `FUTEX_CLOCK_REALTIME`(256) is only legal with `WAIT_BITSET`; since T148 a timeout is a 64-bit wall-clock absolute instant used for the delta (no longer `-ENOSYS`); the PI trio `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) is covered in 8.4b and the
 condition-variable PI variants `WAIT_REQUEUE_PI`(11)/`CMP_REQUEUE_PI`(12) in 8.4c;
 still honestly `-ENOSYS` are `FUTEX_FD`(2), 13/14 and the fd
 classes - no guessing |
 | key | **physical frame number + offset in page**, not the VA. Each process owns its own 8 KB pair window, so the same VA names different frames in parent and child; a VA key would let two unrelated processes wake each other on the same address - a bug that reports no error and only wakes one waiter too many. Outside the window (stack, kernel direct map) no frame resolves, so it is `-ENOSYS` rather than a fake VA key |
-| sleep | no infinite sleep exists here: the task registers, calls `arkrtos_task_block_in_critical(LX_WAIT_SLICE_MS = 100 ms)` and `arkrtos_port_svc_restart()`, the same restartable-syscall path as 8.1. On wake it checks `s_futex_woke` first (someone called, return 0), then the registered deadline (reached means `-ETIMEDOUT`), otherwise re-reads the word: changed means woken, unchanged means another slice. **Without a timeout it never times out** (as in Linux). The timeout is stored as a **deadline**, not a duration: a relative timeout counts from the first entry only, because re-adding it on every slice replay would never expire. `WAIT` takes the timeout as **relative**, `WAIT_BITSET` as an **absolute** instant (as in Linux; this kernel's clock is monotonic milliseconds). A port without restart support returns `-ENOSYS` and clears the slot - it never pretends it slept. On a replay `a0` has already been clobbered to 0 by the return value (trap 2), so which word to read and what value to expect come from the registered copy, never from the replayed arguments |
+| sleep | since T148 it sleeps to the deadline or forever: registering and `arkrtos_task_block_in_critical(lx_block_ms(timed, dl))` share one critical section plus `arkrtos_port_svc_restart()`, with no 100 ms slice polling; no timeout means wait forever (passes 0), woken only by WAKE or a signal. On wake it checks `s_futex_woke` first (someone called, return 0), then the registered deadline (reached means `-ETIMEDOUT`), otherwise re-reads the word: changed means woken, unchanged means keep sleeping to the deadline. The timeout is stored as a **deadline**, not a duration: a relative timeout counts from the first entry only and is not re-added on replay; `WAIT`'s `timeout` is **relative**, `WAIT_BITSET`'s `timeout` is **absolute** (as in Linux; with `FUTEX_CLOCK_REALTIME` it is on the 64-bit wall clock, otherwise monotonic milliseconds); an overlong wait is split at `LX_BLOCK_MS_MAX` and continued, and tightened to the task's nearest itimer/POSIX timer. A port without restart support returns `-ENOSYS` and clears the slot - **never pretending to have slept**. On the replay `a0` has been clobbered to 0 (trap 2), so "which word, which expected value" come from the registered copy, never from the replayed arguments |
 | `-EAGAIN` / `-EINTR` | word != `val` at entry gives `-EAGAIN` at once; an unblocked pending signal gives `-EINTR` at once, and the replay checks again so a signal can break a sleeper out |
 | wait slot | one per task (`s_futex_key / s_futex_used / s_futex_woke / s_futex_uaddr / s_futex_val / s_futex_bitset / s_futex_deadline / s_futex_timed[ARKRTOS_TASK_MAX_NUM]`). `uaddr`/`val` remember the address and expected value of the last real sleep, because on a replay `a0` has been clobbered to 0 and without them the only thing left to read is address 0; `bitset` remembers the bit mask (a plain WAIT registers all ones, so a plain `WAKE` can wake it), `deadline` the instant, and `timed` whether a timeout exists (a **separate flag, never 0 as a sentinel**, since the monotonic clock starts at 0 and 0 is a legal deadline). A sleeping task cannot start a second WAIT, so one slot is enough; `on_task_exit` clears all eight, otherwise a reused task id would inherit an "already waiting" record |
 | `WAKE` / `WAKE_BITSET` | scans every task; for each registered one on the same key it sets `s_futex_woke = 1` and calls `arkrtos_task_wakeup_internal()`, up to `val` of them, returning how many were woken; no waiter returns 0 (as in Linux). `WAKE_BITSET` additionally filters on the `val3` mask: an empty mask is `-EINVAL`, and only waiters with `bitset & mask` non-zero are woken; a plain `WAKE` ignores bit masks, so it can wake a bitset sleeper (as in Linux) |
@@ -1124,19 +1164,19 @@ low-priority owner (priority inversion).
 
 | Item | Current state |
 |---|---|
-| ops | `LOCK_PI`(6) / `UNLOCK_PI`(7) / `TRYLOCK_PI`(8), nine ops together with the six in 8.4 (the two condition-variable variants are 8.4c). `FUTEX_PRIVATE_FLAG`(128) is accepted and stripped; `FUTEX_CLOCK_REALTIME`(256) with a timeout honestly returns `-ENOSYS` (no wall clock) |
+| ops | `LOCK_PI`(6) / `UNLOCK_PI`(7) / `TRYLOCK_PI`(8), nine ops together with the six in 8.4 (the two condition-variable variants are 8.4c). `FUTEX_PRIVATE_FLAG`(128) is accepted and stripped; `FUTEX_CLOCK_REALTIME`(256) with a timeout uses the 64-bit wall clock for the delta since T148 (no longer `-ENOSYS`) |
 | word layout | low 30 bits = owner tid (`FUTEX_TID_MASK = 0x3FFFFFFF`), bit 31 `FUTEX_WAITERS = 0x80000000`, bit 30 `FUTEX_OWNER_DIED = 0x40000000`. Bit-for-bit the Linux layout - glibc reads this word directly, so one bit off is a different ABI |
 | priority inheritance | queueing raises the waiter's `base_priority` onto the owner and release/hand-over computes it back, all through the single `arkrtos_ready_reprio()` entry that reorders the ready set. **The task's `base_priority` plus the "who waits on me" table is the only source of truth**; no cached "effective priority" snapshot that can be poisoned by an intermediate value - otherwise "raised twice, discounted once" only shows up with several waiters |
 | hand-over, not wake-then-race | `UNLOCK_PI` and robust cleanup **write the word directly** as "taker tid | kept bits", so ownership moves at once. Waking every waiter to race again is exactly the cause of priority inversion and the semantic line between PI and plain futex - and the anti-false-green check targets it: if the implementation degenerates to wake-then-race, the parent in QEMU group 2 reads `-EAGAIN` or still finds the dead child's tid, i.e. a red readout rather than a hang |
 | who takes over | `lx_pi_top_waiter()`: lower `base_priority` first, then lower task id (stable order). With no waiter the word is simply cleared |
-| wait and replay | the same restartable-syscall path as 8.4 (100 ms slice + `arkrtos_port_svc_restart()`); the replay takes `uaddr` and the expected value from the wait slot, never from the return register. `LOCK_PI`'s `timeout` is a relative duration, as in Linux |
+| wait and replay | the same restartable-syscall path as 8.4 (since T148 `lx_block_ms` sleeps to the deadline / forever + `arkrtos_port_svc_restart()`, registering and sleeping in the same critical section, no 100 ms slice); the replay takes `uaddr` and the expected value from the wait slot, never from the return register. `LOCK_PI`'s `timeout` is a relative duration, as in Linux |
 | errors | `LOCK_PI` twice, or `TRYLOCK_PI` while holding it, gives `-EDEADLK`(35); `UNLOCK_PI` by a non-owner gives `-EPERM`; `TRYLOCK_PI` on a word owned by someone else gives `-EAGAIN` **and sets `WAITERS`** (the owner learns somebody queues, otherwise it never hands over); a sleeping task hit by an unblocked signal gets `-EINTR` |
 | dead-owner takeover | a word carrying `OWNER_DIED` is taken over directly by `LOCK_PI`, and `OWNER_DIED` is **left for the taker**: user mode (glibc) only learns "the previous owner died in the critical section" from that bit and has to repair its data. Clearing it in the kernel would be non-conforming |
 | no cross-address-space reads at registration | PI registration **copies** the owner tid into the kernel's own `s_futex_pi_owner[]` instead of reading the other process's word - a cross-process read can catch a half-written value and is untrustworthy for deciding who owns |
 | robust chain | `set_robust_list(head, len)`: non-null `head`, 8-byte aligned, `len >= 12` (`next` / `futex_offset` / `list_op_pending`), else `-EINVAL`. Each entry is `{ next | PI bit }` where the lowest bit of `next` marks a PI mutex; `futex_offset` is a **byte offset from the node itself** (`offsetof` semantics), not an element count - trap (1) below |
 | exit cleanup | in `on_task_exit` it first runs `lx_robust_exit()` (rewriting user memory: every chained word becomes `OWNER_DIED`, PI entries handed over by PI rules) and only then `lx_futex_forget()` (drops the kernel registration). The order cannot be swapped - dropping the registration first loses the waiter information needed for the hand-over. The chain is truncated at `ROBUST_LIST_LIMIT = 2048`: dying inside the exit hook stops the whole system, which is worse than missing one entry |
 | cross-process boundary | `get_robust_list(pid, ...)` accepts only `pid == self`; a foreign pid honestly returns `-ESRCH` (there is no queryable second process identity, and no pretending to read another address space); a null out-pointer is `-EFAULT` |
-| differences from Linux | the condition-variable PI variants `WAIT_REQUEUE_PI`(11) / `CMP_REQUEUE_PI`(12) are not in this batch - they have their own implementation (8.4c); `FUTEX_CLOCK_REALTIME` with a timeout is `-ENOSYS`; waiter choice looks at `base_priority` only - the deadline class applies to ready-set selection, not to futex waiter ordering (see 8.17) |
+| differences from Linux | the condition-variable PI variants `WAIT_REQUEUE_PI`(11) / `CMP_REQUEUE_PI`(12) are not in this batch - they have their own implementation (8.4c); `FUTEX_CLOCK_REALTIME` with a timeout uses the 64-bit wall clock since T148; waiter choice looks at `base_priority` only - the deadline class applies to ready-set selection, not to futex waiter ordering (see 8.17) |
 
 Readouts (37 of the 147 in the fork+COW+SHM+futex tier; the host side has another 63 in
 `t_futex_pi()`):
@@ -1222,7 +1262,7 @@ the kernel writes the mutex word **to the waiter's tid on the spot** and then wa
 | return value | **woken plus requeued** (head included), the `man futex` "woken up or requeued" convention: with `nr_wake=0` the caller can still tell from the return value whether the move succeeded |
 | replay | the same restartable path as 8.4. When the head wakes, `s_futex_woke` is already set: the slot is cleared and 0 returned, **without re-reading the word** - the kernel has just written the ownership, and user mode may already have changed it to 0 or another bit, so re-reading could only misjudge |
 | error codes | value mismatch `-EAGAIN`; `uaddr2` null or unowned `-EINVAL`; either address outside the window `-ENOSYS`; user-memory faults `-EFAULT` (a failed write to `uaddr2` also cancels the wake-up, so nobody runs with an ownership that never reached memory); a signal while parked `-EINTR`; a port without restart support `-ENOSYS` |
-| differences from Linux | (1) **no FIFO wait queue**: the head is chosen by `base_priority` (task id as tie-break), while Linux follows the rtmutex queue order. For PI semantics this is a stronger property (the task that should run first takes over), but "first come, first served" is not guaranteed here; (2) sleeping is 100 ms slice replay (no infinite sleep in this kernel), externally equivalent; (3) `timeout` is **relative** only; `FUTEX_CLOCK_REALTIME` honestly returns `-ENOSYS` (no wall clock); (4) mixed queues are split by the `s_futex_rqpi` flag - a waiter that went to sleep on the same word with a plain `WAIT` is only woken up to `nr_wake` times and never moved, whereas Linux has its own judgement for mixed queues; (5) rescheduling looks at `base_priority` only; the deadline class does not order futex waiters (see 8.17) |
+| differences from Linux | (1) **no FIFO wait queue**: the head is chosen by `base_priority` (task id as tie-break), while Linux follows the rtmutex queue order. For PI semantics this is a stronger property (the task that should run first takes over), but "first come, first served" is not guaranteed here; (2) sleeping is the same path as 8.4 (since T148 sleeping to the deadline or forever, no 100 ms slice replay); (3) `timeout` is **relative** only; `FUTEX_CLOCK_REALTIME` timeouts use the 64-bit wall clock since T148; (4) mixed queues are split by the `s_futex_rqpi` flag - a waiter that went to sleep on the same word with a plain `WAIT` is only woken up to `nr_wake` times and never moved, whereas Linux has its own judgement for mixed queues; (5) rescheduling looks at `base_priority` only; the deadline class does not order futex waiters (see 8.17) |
 
 Readouts (the 14 QEMU LA64 checks of this batch, all inside `tools/fork_gate.py`'s futex tier):
 
@@ -1276,7 +1316,7 @@ content back, and `msync` has nothing to mean. With
 
 | item | current state |
 |---|---|
-| accepted shapes | no `MAP_ANONYMOUS` means a file mapping; `MAP_FIXED` with a file mapping is still `-ENOSYS` (discard-then-re-read needs write-back semantics); exactly one of `MAP_PRIVATE` / `MAP_SHARED`; `prot` must include `PROT_READ`; `offset` must be 4 KB aligned |
+| accepted shapes | no `MAP_ANONYMOUS` means a file mapping; `MAP_FIXED` with a file mapping is accepted since 2026-12-06 (section 8.5b; T144 added the shared form and old-mapping takeover, section 8.21); exactly one of `MAP_PRIVATE` / `MAP_SHARED`; `prot` must include `PROT_READ`; `offset` must be 4 KB aligned |
 | filling | at `mmap` time the file content is copied into the heap window in 128-byte chunks (`arkrtos_vfs_read_at` + `arkrtos_copy_to_user`); `offset` applies; **bytes past EOF read as zero** (no faked SIGBUS). Changes to the file after the mapping are **not** visible - this is a one-shot snapshot, not demand paging from the file |
 | address | shares the same heap cursor as anonymous `mmap`; the cursor is **not** rolled back on failure (rolling back would let two mappings share a page - a silent wrong answer) |
 | write-back bookkeeping | only "`MAP_SHARED` + `PROT_WRITE` + opened `O_RDWR`" mappings, at most **2 per process** (`LX_FILEMAP_MAX`); private mappings never reach the file |
@@ -1390,8 +1430,8 @@ statement that this range now belongs to the caller. `ld.so` reserving and then
 laying out in place, `brk` shrinking and growing again, and any "map a placeholder,
 then fill it in place" scheme all rest on the second one.
 
-**Anonymous private only.** `MAP_SHARED|MAP_FIXED` and `MAP_FIXED` on a file
-mapping are both `-ENOSYS`: a shared pair can only be discarded when the **whole
+**Anonymous private only (anonymous shared + `MAP_FIXED` still `-ENOSYS`).** `MAP_FIXED` on a file
+mapping is accepted since 2026-12-06, and shared file mappings + `MAP_FIXED` since T144 (section 8.21); an anonymous shared pair can only be discarded when the **whole
 pair** lies inside the span (see below), and discard-then-re-read on a file needs
 write-back semantics this kernel does not have. **Unsupported means refuse**, never
 "allocate elsewhere and hand back the same address" - the program would believe it
@@ -2352,11 +2392,10 @@ went into the mandatory list of `judge()`:
 check short, one check extra" produce the same number, which is false green.
 
 **Boundaries.** (1) Single core: two processes sleeping on the same pipe at the
-same time is unverified; (2) wait granularity is a 100 ms slice; (3) 256-byte
+same time is unverified; (2) wait granularity: since T148 one sleep to the deadline (forever without one), registering and sleeping in the same critical section; (3) 256-byte
 buffer, at most two pipes; (4) blocking reads and writes need the port to provide
 `arkrtos_port_svc_restart()` (without replay a read gives `-ENOSYS` and a write
-gives the bytes already written); (5) `SA_RESTART` is not implemented and `-EINTR`
-is a defensive path.
+gives the bytes already written); (5) `SA_RESTART` is implemented since T90 (27 sleep/wait syscalls are blacklisted from restarting, section 7) and `-EINTR` is a defensive path.
 
 ### 8.16 `fcntl` record locks (5 / 6 / 7): byte-range locks across processes (2026-11-27, 32 QEMU LA64 fork-tier checks + 56 host checks)
 
@@ -2650,8 +2689,8 @@ fd becomes readable (including EOF after every writer closed)** and nothing else
   "space became available" event (a blocking write sleeps and replays, it is not notified);
 * no edge-triggered de-duplication: every `lx_pipe_wake(pi, 0)` delivers once, the same tier
   as Linux `SIGIO` (Linux does not promise one per byte either);
-* no real-time signal queueing (`sigqueue`); `SA_SIGINFO` three-argument dispatch and
-  `si_band` / `si_fd` now exist (U-31, section 8.19), and `SIGIO` is still plain signal 29;
+* real-time signal queueing (`sigqueue`) exists since T146 (section 7 / 8.21), and `F_SETSIG` accepts 32..64 since T146 (`F_GETSIG` reads it back); `SA_SIGINFO` three-argument dispatch and
+  `si_band` / `si_fd` now exist (U-31, section 8.19), and `SIGIO` is still plain signal 29 by default;
 * process groups are accepted since T88 (Linux semantics) and since T89 there is a real
   process-group/session record (`lx_proc_t.sid`, `lx_proc_eff_pgid`/`lx_proc_eff_sid`):
   a negative `F_SETOWN` is checked against effective pgid existence, a missing target is
@@ -2901,6 +2940,19 @@ on QEMU directly: `si_signo` differed per run and `si_fd` turned into an unrelat
 **Copy the fields out inside the handler and judge the copy**; the QEMU fixture's `on_sigio`
 / `on_sigpipe` in `linux_fork.c` now snapshot on entry, and the fingerprint of a partial
 overlap was `si_band` staying correct while the rest went wrong.
+
+### 8.21 T141-T148 patch points (quick reference; item details in the [roadmap](Linux二进制100%兼容-口径与路线图.md) section 3.2 and [已知限制](已知限制.md))
+
+| batch | numbers / entries | highlights |
+|---|---|---|
+| T141 | `symlinkat`/`linkat`/`readlinkat`/`mknodat`, `newfstatat`/`statx`/ARM stat family, `getdents64` d_ino/d_type, `openat2` RESOLVE_NO_SYMLINKS, 15 numbers | upstream `ark_vfs` stores symlink targets/hard links/FIFO/device nodes; `mknodat` creates FIFO nodes; `O_NOFOLLOW` / `O_CREAT|O_EXCL` dangling-link semantics |
+| T142 | `mknodat` S_IFIFO node + `openat`/`openat2`, `fstat`/`statx`, `poll`/`ppoll`, `fcntl` pipe size, `ioctl` FIONREAD | `lx_fifo_open` reuses the pipe ring buffer (`LX_FD_FIFO_RW` holds both ends); blocking replay and exit cleanup; 256 B ring, `F_SETPIPE_SZ` does not resize |
+| T143 | `/dev/shm` virtual directory + 8 named objects (`LX_SHM_MAX`), the `shm_open`/`shm_unlink` landing point | full directory/object semantics (`getdents64`, permissions/time, unlink/rename); objects are not persisted, names are one level, capacity same as the memfd window |
+| T144 | file mapping `MAP_SHARED`, `msync`, `MAP_SHARED`+`MAP_FIXED`, 12 entry sync points | in the FILEMAP profile an O_RDWR file `MAP_SHARED` merges byte-wise diffs against a shadow base; `MAP_FIXED` flushes the old mapping before taking over; single-core only |
+| T145 | `shmget`(194)/`shmctl`(195)/`shmat`(196)/`shmdt`(197) default-profile software backend | 8 KB / four slots in a `sw[]` buffer, `shmat` copies into the window with a shadow, synchronized at syscall boundaries (`SHM_REMAP`, picking addresses above the high-water mark) |
+| T146 | signals 1..64, `rt_sigqueueinfo`/`rt_tgsigqueueinfo`, `F_SETSIG`/`F_GETSIG` | 64-bit mask, 16 FIFO entries per process, preemptive delivery (section 7 table and boundaries updated) |
+| T147 | `unshare`(97)/`setns`(268)/`clone(.3)` `CLONE_NEWPID` + every pid-translating entry | four-slot child ns table, one number per ancestor namespace, kill-children-on-exit and slot reclamation; only the FORK profile has child processes that can join a child ns; the other ns bits stay `-EPERM` |
+| T148 | `clock_gettime`(113/403)/`clock_settime`(112/404)/`gettimeofday`(169)/`settimeofday`(170)/`nanosleep`(101)/`clock_nanosleep`(115/407)/futex timeouts/pipe and FIFO blocking; 6 fixed `/proc` names + 4 per-task names | 64-bit wall clock + lazy RTC (LA64 LS7A RTC, UTC), settable `CLOCK_REALTIME`, sleep to the deadline (section 1.4); `/proc/mountinfo`/`swaps`/`partitions`/`devices`/`modules`/`cmdline`, `/proc/<pid>/statm`/`environ`/`mountinfo`/`mounts` in [已知限制](已知限制.md) |
 
 ## 9 Switch and zero footprint
 
@@ -3240,9 +3292,14 @@ writes are measured in the fork tier. The real-time behaviour is unchanged — e
 Linux-ABI path completes synchronously inside the SVC with no extra thread and no
 lock. Three paths "sleep and come back": blocking `wait4` (section 8.1), blocking
 pipe `read`/`write` (U-26, sections 6 / 8.15) and a futex wait (section 8.4); all
-are built as restartable syscalls: the task
-is removed from the ready set, `ERA` is backed up onto the `syscall`, and the
-call is replayed after the wakeup - it is not an interrupts-off spin. Dynamic linking has its
+are built as restartable syscalls: the task is removed from the ready set, `ERA` is
+backed up onto the `syscall`, and the call is replayed after the wakeup - it is not
+an interrupts-off spin. Since T148 the sleep / pipe / futex three families are
+"register and sleep in the same critical section + sleep to the deadline (or
+forever)", woken by the peer's read/write, end closure, WAKE or a signal
+(`lx_sig_post` -> `lx_wake_proc_waiters`); `wait4`/`waitid` and the remaining
+waits without an object-level wakeup still poll on the `LX_WAIT_SLICE_MS = 100`
+slice. Dynamic linking has its
 own switch (`ARKRTOS_USE_DYNLOAD`) and a minimal in-tree loader, but running glibc
 binaries is still out of reach. Fork exists (section 8): per-process fd tables
 with inheritance, cross-task `SIGCHLD` and a blocking `wait4` all have QEMU LA64
@@ -3256,7 +3313,7 @@ condition-variable PI variants, plus timeout, `ARKRTOS_USE_LINUX_FUTEX`, section
 semantics `MAP_FIXED` (demand tier, section 8.7, no extra switch), a thread tier
 (`CLONE_THREAD`, section 8.10, default off - with it off `CLONE_VM`/`CLONE_THREAD` are
 still refused) and a per-App task quota (section 8.11, default off); preemptive signal
-delivery is still absent. `fcntl` fd flags and status flags exist (section 8.13,
+delivery and real-time signals 32..64 exist since T146 (section 7 / 8.21). `fcntl` fd flags and status flags exist (section 8.13,
 2026-11-27), record locks exist (section 8.16, 2026-11-27; an 8-slot table, paths as
 identity, no deadlock detection) while async I/O does not. `rseq`/`getcpu`
 landed the same day (section 8.14, 2026-11-27), and so did scheduling policies

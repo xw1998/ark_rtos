@@ -35,10 +35,11 @@
      `arkrtos_elf.c` / la64 port / `elf/linux_hello.c` 全编得过。
   E. 号表对账：源里的 `LX_SYS_*` 与 asm-generic 的 Linux UAPI 号逐条相等；
      LA64 的分界是「`syscall` 立即数 == 0」，RV32 的分界是 0x10..0x22 留给 Ark。
-  F. QEMU 真读数：`[linux]` 的 17 条 check 全 ` ok`（一条 FAIL 都不许）、
+  F. QEMU 真读数：`[linux]` 的 18 条 check 全 ` ok`（一条 FAIL 都不许；
+     T148 起含「墙钟秒 >= 1700000000」真读 RTC 一条）、
      `PASS: every syscall answered as specified`、`exit code 7`；`[pipe]` 的
      30 条、`[sig]` 的 36 条、`[dup]` 的 56 条同理（PASS 行 + 退出码
-     55 / 138 / 56）；并且同一次启动里 hello/modhello/FS 的读数仍在（兼容层
+     55 / 138 / 58）；并且同一次启动里 hello/modhello/FS 的读数仍在（兼容层
      不许把别人的演示搞坏）。
   G. 解析器自检：把合成坏日志喂给同一个判据（去掉 PASS、把退出码改成 3、
      插一行 FAIL、少一条 check），每种坏法都必须被判红。

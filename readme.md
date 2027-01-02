@@ -56,14 +56,23 @@ applied`、两次 `exit code 105`，坏夹具（JUMP_SLOT 指向不存在的符�
 futex（含 PI 与 robust）、文件映射写回、`mprotect` 页级写保护、`select`、socket、
 `CLONE_THREAD` 线程、进程配额逐档叠进），末档 `[fork]` 322 条 check，另有 LOCK 32 条与
 `[sched]` 63 条、`[sio]` 38 条、`[rseq]` 16（线程档 20）条每档都跑；跨任务信号与每进程 fd
-表随 fork 档落地，`MAP_FIXED`（真 `mmap` 语义）在按需分页档也做了。**不支持的边界**：FIFO
-没有；Unix domain socket 只有受限真实现（命名 bind / 抽象名 / `listen` / `accept4` /
-`connect` / DGRAM 按名字路由 / `unlinkat` 摘名）；`shm_open` 没有（共享映射一律匿名）；
-`shmget` 那组 SysV 共享内存只在 `ARKRTOS_USE_PAGING_SHM` 档里实现（默认关）；PID 命名空间
-没有；`mmap` 的文件映射仍是一次性快照 + 整文件写回（没有共享文件页的并发写），`MAP_SHARED` +
-`MAP_FIXED` 如实 `-ENOSYS`；`symlinkat`/`linkat`/`mknodat` 与实时信号排队（`sigqueue`）
-明确不做——这些是**不支持**，不是还没测。SMP 下的 `exit_group` 强杀协议有实现
-（`ARKRTOS_USE_LINUX_SMP_KILL`，默认关），但「受害者正在次核上跑」的串口现场读数还没有。
+表随 fork 档落地。T141–T148 又把剩下的语义面补齐：符号链接/硬链接/节点文件与 `statx`（`symlinkat` /
+`linkat` / `mknodat` 等 15 个号）、FIFO 命名管道（`mkfifo` 节点复用管道环形缓冲：阻塞 / 重放 / 退出清登记）、
+`/dev/shm` 命名共享内存（`shm_open` / `shm_unlink` 落点：8 个命名对象 + 目录/权限/时间语义）、
+文件映射的共享页（`MAP_SHARED` + `MAP_FIXED`：影子 base 逐字节 diff 合并，12 个入口同步点）、
+SysV 共享内存默认档也有软件后端（8 KB 四槽）、实时信号 32..64 与 `sigqueue` 排队（每进程 16 条 FIFO）
+加抢占式投递、PID 命名空间（`unshare` / `setns` / `clone` 的 `CLONE_NEWPID`，4 槽 ns 表）、
+64 位墙钟 + RTC（LA64 读 QEMU LS7A RTC）+ 可设 `CLOCK_REALTIME`，睡眠 / 管道 / FIFO / futex 阻塞改成
+「登记与睡下同一临界区、一次睡到截止点」不再按 100 ms 时间片轮询；`/proc` 补到 19 个固定名
+（mountinfo / swaps / partitions / devices / modules / cmdline 与每任务 statm / environ 等）。
+**不支持的边界**：Unix domain socket 只有受限真实现（命名 bind / 抽象名 / `listen` / `accept4` /
+`connect` / DGRAM 按名字路由 / `unlinkat` 摘名）；`/proc` 仍缺内核没有数据源的文件（fd / fdinfo /
+exe / cwd / root / limits / sched 等）；`/dev/shm` 名字只一层、对象不落盘、容量同 memfd 窗口；
+FIFO 缓冲固定 256 B、`F_SETPIPE_SZ` 不扩缩容；实时信号队列满 16 条回 `-EAGAIN`；PID 命名空间只有
+4 槽且只做 PID 一种（USER / NS / MNT 等仍 `-EPERM`）；RTC 按 UTC 解释、设墙钟不回写 RTC；其余无对象级
+唤醒的等待（eventfd / timerfd / select / epoll / io_uring / socket 控制面 / wait4 / flock 等）仍按
+100 ms 时间片轮询兜底。SMP 下的 `exit_group` 强杀协议有实现（`ARKRTOS_USE_LINUX_SMP_KILL`，默认关），
+QEMU `-smp 2` 已拿到 `[lxkill] group exit victims=1 waited=1 skipped=0` 与跨核回收断言读数，真机双核验收仍待。
 这条差距按验收条款登记在 [欠账盘点](docs/欠账盘点.md)，不写成"已经支持 Linux 程序"。
 
 **它对外的承诺只有一条：让 MCU 像手机一样安装、升级、卸载应用与驱动。**
