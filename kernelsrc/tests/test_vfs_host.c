@@ -525,6 +525,29 @@ static void test_not_ready(void)
         CK_I(arkrtos_vfs_app_statfs("/tmp/x", &sp), ARK_E_INVAL);
         CK_I(arkrtos_vfs_app_statfs("/tmp/x", NULL), ARK_E_INVAL);
     }
+
+    /* T141 的 8 个门面：没 init 一律 INVAL，不假装成功也不报别的码 */
+    {
+        arkrtos_vfs_app_meta_t meta;
+        unsigned long long ino = 1ull;
+        char lbuf[8];
+        uint32 llen = 7u;
+
+        memset(&meta, 0, sizeof(meta));
+        memset(lbuf, 0, sizeof(lbuf));
+        CK_I(arkrtos_vfs_app_lstat_meta("/tmp/x", &meta), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_ino_of("/tmp/x", &ino), ARK_E_INVAL);
+        CK(ino == 0ull);
+        CK_I(arkrtos_vfs_app_readlink("/tmp/x", lbuf, (uint32)sizeof(lbuf), &llen),
+             ARK_E_INVAL);
+        CK_I(llen, 0u);
+        CK_I(arkrtos_vfs_app_symlink("/tmp/t", "/tmp/l"), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_link("/tmp/a", "/tmp/b", 0u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_mknod("/tmp/p", ARKRTOS_VFS_S_IFIFO | 0600u, 0u),
+             ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_lchown("/tmp/x", 1u, 2u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_lutimes("/tmp/x", 5u), ARK_E_INVAL);
+    }
 }
 
 /* ============================================================
@@ -723,6 +746,28 @@ static void test_mount_volume(void)
     CK_I(g_autostart_calls, 1);
     CK_I(arkrtos_vfs_umount("/mnt/lfs"), 0);
 #endif
+
+    /* 挂载点原文放不进 g_vol_target（64 字节）：核心规范化（重复 '/' 折叠）
+     * 后能挂上，但保存卷目标时放不下——必须回滚挂点与卷，不留半挂状态。
+     * 长串尾随 '/' 规范化后仍是 /mnt/lfs，只触发 p_copy 这一道边界。 */
+    {
+        char longt[96];
+        int before = arkrtos_vfs_mount_count();
+        int mount_calls_before = g_fs_mount_calls;
+        int unmount_calls_before = g_fs_unmount_calls;
+
+        memcpy(longt, "/mnt/lfs", 9u);          /* 含结尾 0 */
+        memset(&longt[8], '/', 80u);
+        longt[88] = '\0';
+        CK_I(arkrtos_vfs_mount_volume("nor0", 0u, 0u, longt), ARK_E_NAMETOOLONG);
+        CK_I(arkrtos_vfs_mount_count(), before);
+        CK_I(g_fs_mount_calls, mount_calls_before + 1);
+        CK_I(g_fs_unmount_calls, unmount_calls_before + 1);
+        CK_I(g_fs_mounted, 0);
+        /* 回滚干净：短名再挂能成功（卷槽位与挂点都没有被占住） */
+        CK_I(arkrtos_vfs_mount_volume("nor0", 0u, 0u, "/mnt/lfs"), 0);
+        CK_I(arkrtos_vfs_umount("/mnt/lfs"), 0);
+    }
 #endif
 }
 
@@ -906,6 +951,270 @@ static void test_facade_io(void)
         CK_I(arkrtos_vfs_app_chmod("/tmp", 0750u), 0);
         CK_I(arkrtos_vfs_app_utimes("/tmp", 4321u), 0);
     }
+}
+
+/* ============================================================
+ * 4a. T141 特殊节点与元数据门面
+ *     lstat_meta / ino_of / readlink / symlink / link / mknod /
+ *     lchown / lutimes：参数校验、错误面，以及「链接本身 vs 跟随目标」。
+ * ============================================================ */
+static void test_app_special_nodes(void)
+{
+    arkrtos_vfs_app_meta_t meta;
+    arkrtos_vfs_app_meta_t tgt;
+    unsigned long long ino;
+    unsigned long long ino_a;
+    unsigned long long ino_sl;
+    char lbuf[16];
+    uint32 llen;
+
+    env_reset();
+    CK_I(arkrtos_vfs_write_file("/tmp/a.txt", (const uint8 *)"hello", 5u), 0);
+
+    /* ---- lstat_meta：参数、不存在、普通文件 ---- */
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta(NULL, &meta), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lstat_meta("", &meta), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/a.txt", NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lstat_meta("/nope", &meta), ARK_E_NOENT);
+
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/a.txt", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFREG) != 0u);
+    CK_I(meta.size, 5u);
+    CK_I(meta.nlink, 1u);
+    CK(meta.ino != 0ull);
+    ino_a = meta.ino;
+
+    /* ---- ino_of：lstat 语义；参数与失败路径 ---- */
+    ino = 0ull;
+    CK_I(arkrtos_vfs_app_ino_of("/tmp/a.txt", &ino), 0);
+    CK(ino == ino_a);
+    CK_I(arkrtos_vfs_app_ino_of("/tmp/a.txt", NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_ino_of(NULL, &ino), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_ino_of("", &ino), ARK_E_INVAL);
+    ino = 0x1234ull;
+    CK_I(arkrtos_vfs_app_ino_of("/nope", &ino), ARK_E_NOENT);
+    CK(ino == 0ull);                /* 失败置 0，不留下旧读数 */
+
+    /* ---- symlink：参数、父目录、名字占用 ---- */
+    CK_I(arkrtos_vfs_app_symlink(NULL, "/tmp/sl"), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_symlink("a.txt", NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_symlink("", "/tmp/sl"), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_symlink("a.txt", ""), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_symlink("a.txt", "/nope/sl"), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_symlink("a.txt", "/tmp/sl"), 0);
+    CK_I(arkrtos_vfs_app_symlink("a.txt", "/tmp/sl"), ARK_E_EXIST);
+    CK_I(arkrtos_vfs_app_symlink("a.txt", "/tmp/a.txt"), ARK_E_EXIST);
+
+    /* 链接本身（lstat 语义）与跟随后的目标必须是两份答案 */
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFLNK) != 0u);
+    CK_I(meta.size, 5u);            /* 链接文本 "a.txt" 的长度 */
+    CK_I(meta.nlink, 1u);
+    CK(meta.ino != 0ull);
+    CK(meta.ino != ino_a);          /* 链接报自己的 inode */
+    ino_sl = meta.ino;
+
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/sl", &tgt), 0);
+    CK(((tgt.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFREG) != 0u);
+    CK_I(tgt.size, 5u);
+    CK(tgt.ino == ino_a);
+
+    CK_I(arkrtos_vfs_app_ino_of("/tmp/sl", &ino), 0);
+    CK(ino == ino_sl);              /* ino_of 不跟随末级符号链接 */
+
+    /* ---- readlink：完整、截断（out_len 仍是全长）、只问长度、out_len 可 NULL ---- */
+    memset(lbuf, 0, sizeof(lbuf));
+    llen = 99u;
+    CK_I(arkrtos_vfs_app_readlink("/tmp/sl", lbuf, (uint32)sizeof(lbuf), &llen), 0);
+    CK_I(llen, 5u);
+    CK(memcmp(lbuf, "a.txt", 5) == 0);
+
+    memset(lbuf, 'X', sizeof(lbuf));
+    llen = 0u;
+    CK_I(arkrtos_vfs_app_readlink("/tmp/sl", lbuf, 2u, &llen), 0);
+    CK_I(llen, 5u);                 /* 截断时仍报完整长度 */
+    CK(memcmp(lbuf, "a.", 2) == 0);
+    CK(lbuf[2] == 'X');             /* 只写 cap 个字节，不越界 */
+
+    llen = 0u;
+    CK_I(arkrtos_vfs_app_readlink("/tmp/sl", NULL, 0u, &llen), 0);
+    CK_I(llen, 5u);                 /* buf=NULL cap=0：只问长度 */
+
+    memset(lbuf, 0, sizeof(lbuf));
+    CK_I(arkrtos_vfs_app_readlink("/tmp/sl", lbuf, (uint32)sizeof(lbuf), NULL), 0);
+    CK(memcmp(lbuf, "a.txt", 5) == 0);
+
+    llen = 77u;
+    CK_I(arkrtos_vfs_app_readlink(NULL, lbuf, 2u, &llen), ARK_E_INVAL);
+    CK_I(llen, 0u);
+    llen = 77u;
+    CK_I(arkrtos_vfs_app_readlink("", lbuf, 2u, &llen), ARK_E_INVAL);
+    CK_I(llen, 0u);
+    CK_I(arkrtos_vfs_app_readlink("/tmp/sl", NULL, 2u, &llen), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_readlink("/nope", lbuf, (uint32)sizeof(lbuf), &llen),
+         ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_readlink("/tmp/a.txt", lbuf, (uint32)sizeof(lbuf), &llen),
+         ARK_E_INVAL);              /* 存在，但不是符号链接 */
+
+    /* ---- link：参数与错误面 ---- */
+    CK_I(arkrtos_vfs_app_link(NULL, "/tmp/hl", 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_link("", "/tmp/hl", 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_link("/tmp/a.txt", NULL, 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_link("/tmp/a.txt", "", 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_link("/nope", "/tmp/hl", 0u), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_link("/tmp", "/tmp/hld", 0u), ARK_E_PERM);   /* 目录不可硬链 */
+    CK_I(arkrtos_vfs_app_link("/tmp/a.txt", "/nope/hl", 0u), ARK_E_NOENT);
+
+    /* 普通文件的硬链接：共享 inode，两边 nlink 都变 2 */
+    CK_I(arkrtos_vfs_app_link("/tmp/a.txt", "/tmp/hl", 0u), 0);
+    CK_I(arkrtos_vfs_app_link("/tmp/a.txt", "/tmp/hl", 0u), ARK_E_EXIST);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/hl", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFREG) != 0u);
+    CK(meta.ino == ino_a);
+    CK_I(meta.size, 5u);
+    CK_I(meta.nlink, 2u);
+    CK_I(arkrtos_vfs_app_ino_of("/tmp/hl", &ino), 0);
+    CK(ino == ino_a);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/a.txt", &meta), 0);
+    CK_I(meta.nlink, 2u);
+    /* 硬链接别名不是符号链接：readlink 报 INVAL */
+    CK_I(arkrtos_vfs_app_readlink("/tmp/hl", lbuf, 2u, &llen), ARK_E_INVAL);
+
+    /* follow=0：链的是符号链接本身（同 inode 的第二个符号链接，nlink=2） */
+    CK_I(arkrtos_vfs_app_link("/tmp/sl", "/tmp/sl2", 0u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl2", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFLNK) != 0u);
+    CK(meta.ino == ino_sl);
+    CK_I(meta.nlink, 2u);
+    memset(lbuf, 0, sizeof(lbuf));
+    CK_I(arkrtos_vfs_app_readlink("/tmp/sl2", lbuf, (uint32)sizeof(lbuf), &llen), 0);
+    CK_I(llen, 5u);
+    CK(memcmp(lbuf, "a.txt", 5) == 0);
+
+    /* follow=1：跟随到 /tmp/a.txt，建的是普通文件的硬链接（nlink 变 3） */
+    CK_I(arkrtos_vfs_app_link("/tmp/sl", "/tmp/sl3", 1u), 0);
+    CK_I(arkrtos_vfs_app_ino_of("/tmp/sl3", &ino), 0);
+    CK(ino == ino_a);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/a.txt", &meta), 0);
+    CK_I(meta.nlink, 3u);           /* 原文件 + hl + sl3 */
+
+    /* ---- mknod：参数、类型校验、三类节点与 rdev ---- */
+    CK_I(arkrtos_vfs_app_mknod(NULL, ARKRTOS_VFS_S_IFIFO | 0600u, 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_mknod("", ARKRTOS_VFS_S_IFIFO | 0600u, 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_mknod("/tmp/fifo1", ARKRTOS_VFS_S_IFREG | 0600u, 0u),
+         ARK_E_INVAL);              /* 只接受 FIFO/CHR/BLK */
+    CK_I(arkrtos_vfs_app_mknod("/tmp/fifo1", 0600u, 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_mknod("/nope/fifo", ARKRTOS_VFS_S_IFIFO | 0600u, 0u),
+         ARK_E_NOENT);
+
+    CK_I(arkrtos_vfs_app_mknod("/tmp/fifo1", ARKRTOS_VFS_S_IFIFO | 0640u, 0u), 0);
+    CK_I(arkrtos_vfs_app_mknod("/tmp/fifo1", ARKRTOS_VFS_S_IFIFO | 0600u, 0u),
+         ARK_E_EXIST);
+    CK_I(arkrtos_vfs_app_mknod("/tmp/a.txt", ARKRTOS_VFS_S_IFIFO | 0600u, 0u),
+         ARK_E_EXIST);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/fifo1", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFIFO) != 0u);
+    CK(((meta.mode & ARKRTOS_VFS_S_PERM) == 0640u) != 0u);
+    CK_I(meta.size, 0u);
+    CK_I(meta.rdev, 0u);
+    CK_I(meta.nlink, 1u);
+    CK_I(arkrtos_vfs_app_open("/tmp/fifo1", ARKRTOS_VFS_O_RDONLY), ARK_E_NXIO);
+
+    CK_I(arkrtos_vfs_app_mknod("/tmp/ttyx", ARKRTOS_VFS_S_IFCHR | 0600u, 0x1234u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/ttyx", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFCHR) != 0u);
+    CK_I(meta.rdev, 0x1234u);
+
+    CK_I(arkrtos_vfs_app_mknod("/tmp/blk0", ARKRTOS_VFS_S_IFBLK | 0600u, 0x5678u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/blk0", &meta), 0);
+    CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFBLK) != 0u);
+    CK_I(meta.rdev, 0x5678u);
+
+    /* ---- lchown：改链接自己的属主，不碰目标；chown 才跟随 ---- */
+    CK_I(arkrtos_vfs_app_lchown(NULL, 1u, 2u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lchown("", 1u, 2u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lchown("/nope", 1u, 2u), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_lchown("/tmp/sl", 11u, 22u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), 0);
+    CK_I(meta.uid, 11u);
+    CK_I(meta.gid, 22u);
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/sl", &tgt), 0);
+    CK_I(tgt.uid, 0u);              /* 目标 /tmp/a.txt 没被动过 */
+    CK_I(tgt.gid, 0u);
+    /* 0xFFFFFFFF 表示「这个字段不变」 */
+    CK_I(arkrtos_vfs_app_lchown("/tmp/sl", 0xFFFFFFFFu, 33u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), 0);
+    CK_I(meta.uid, 11u);
+    CK_I(meta.gid, 33u);
+    /* 对照：chown 跟随符号链接，改的是目标 */
+    CK_I(arkrtos_vfs_app_chown("/tmp/sl", 55u, 66u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), 0);
+    CK_I(meta.uid, 11u);
+    CK_I(meta.gid, 33u);
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/sl", &tgt), 0);
+    CK_I(tgt.uid, 55u);
+    CK_I(tgt.gid, 66u);
+    /* 普通文件上 lchown 与 chown 等价（落到 ramfs 的 chown） */
+    CK_I(arkrtos_vfs_app_lchown("/tmp/a.txt", 3u, 4u), 0);
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/a.txt", &tgt), 0);
+    CK_I(tgt.uid, 3u);
+    CK_I(tgt.gid, 4u);
+
+    /* ---- lutimes：改链接自己的 mtime，不碰目标；utimes 才跟随 ---- */
+    CK_I(arkrtos_vfs_app_lutimes(NULL, 100u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lutimes("", 100u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_lutimes("/nope", 100u), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_utimes("/tmp/a.txt", 321u), 0);
+    CK_I(arkrtos_vfs_app_lutimes("/tmp/sl", 777u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), 0);
+    CK_I(meta.mtime, 777u);
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/sl", &tgt), 0);
+    CK_I(tgt.mtime, 321u);          /* 目标的 mtime 没被 lutimes 改 */
+    CK_I(arkrtos_vfs_app_utimes("/tmp/sl", 888u), 0);   /* 跟随 */
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/sl", &tgt), 0);
+    CK_I(tgt.mtime, 888u);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), 0);
+    CK_I(meta.mtime, 777u);
+    /* 普通文件上 lutimes 与 utimes 等价 */
+    CK_I(arkrtos_vfs_app_lutimes("/tmp/a.txt", 999u), 0);
+    memset(&tgt, 0, sizeof(tgt));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/a.txt", &tgt), 0);
+    CK_I(tgt.mtime, 999u);
+
+    /* 清理：特殊节点表只有 16 槽且 env_reset 不清它，全部 unlink 掉，
+     * 并确认路径确实消失（下一个用例不该看到残留）。 */
+    CK_I(arkrtos_vfs_app_unlink("/tmp/sl"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/tmp/sl2"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/tmp/sl3"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/tmp/hl"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/tmp/fifo1"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/tmp/ttyx"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/tmp/blk0"), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/sl", &meta), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/fifo1", &meta), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_lstat_meta("/tmp/hl", &meta), ARK_E_NOENT);
 }
 
 /* ============================================================
@@ -1537,6 +1846,7 @@ int main(void)
     test_mount_info();
     test_mount_volume();
     test_facade_io();
+    test_app_special_nodes();
     test_facade_write_at();
     test_app_statfs();
     test_app_open();
