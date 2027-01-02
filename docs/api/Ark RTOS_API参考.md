@@ -61,14 +61,14 @@
 - [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（34 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（109 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（110 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
 - [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（27 项）
 - [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
-- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（14 项）
+- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（15 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
 - [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（19 项）
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
@@ -7041,6 +7041,21 @@ uint32 arkrtos_port_get_time_ms(void);
 64 位 rdtime.d，不依赖节拍或中断，因此陷入与关中断期间照常前进；
 返回 uint32，约 49.7 天回绕（与旧 tick 毫秒钟契约一致）。
 
+### `int32  arkrtos_port_rtc_epoch_ms(unsigned long long *p_utc_ms);`
+
+```c
+int32  arkrtos_port_rtc_epoch_ms(unsigned long long *p_utc_ms);
+```
+
+**读取板载实时时钟（RTC）的 UTC 纪元时刻（T148）**
+- `p_utc_ms`：出参：Unix 纪元毫秒（自 1970-01-01T00:00:00Z 起的 64 位毫秒）
+**返回**：0 = 读到合法时刻并写入 *p_utc_ms；-1 = 本 port 没有 RTC 或读数不可用
+由 arkrtos_linux_abi.c 的墙钟首次读数路径惰性调用一次：成功则墙钟
+= 开机时长 + (RTC - 当时开机时长)，之后按单调时钟走时；失败（含
+没有提供这条符号的 port，由 ABI 层的弱定义顶住）保持 T123 的
+「纪元偏移 0」口径。LA64（QEMU virt）读 ls7a-rtc 的 TOY 寄存器，
+按 UTC 解释（没有时区库，不做本地时换算）。
+
 ### `uint32 arkrtos_port_get_cycle_clock(void);`
 
 ```c
@@ -8735,6 +8750,20 @@ uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 [start_ip, start_ip + post_commit) 里」这一种现场；其余一律不动帧。
 默认档（ARKRTOS_USE_LINUX_ABI=0）编译成 0，port 里的调用点也在
 #if 里，默认镜像不产生符号、不产生费用。
+
+### `uint32 arkrtos_linux_abi_sig_preempt(void *p_frame);`
+
+```c
+uint32 arkrtos_linux_abi_sig_preempt(void *p_frame);
+```
+
+**抢占式信号投递：port/调度器在「即将把控制权交回用户态、且打断的是**
+用户态」的切换点调用（LA64 是 la_trap_c 出口、对称调度是
+sms_sym_switch），直接在被打断点的 trap 帧上铺信号帧
+- `p_frame`：被打断上下文的 trap 帧
+**返回**：恒 0（调用方只关心帧有没有被改）
+只投给当前占用本 ABI 进程状态的任务；不跑 job_stop（停止类默认
+动作按忽略计数）；默认档（ARKRTOS_USE_LINUX_ABI=0）编译成 0。
 
 ### `void arkrtos_linux_abi_rseq_cpu_update(int32 task_id);`
 
