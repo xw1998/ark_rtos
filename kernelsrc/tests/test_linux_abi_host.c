@@ -28446,9 +28446,11 @@ static void t_t17(t_ctx *c)
     (void)call(c, T_NR_SETNS, (unsigned long)pfd, (unsigned long)T17_CLONE_NEWNS,
                0UL, 0UL);
     ck_ret(c, -T_EPERM, "T17: setns(pidfd, NEWNS) -> -EPERM");
+    /* T147：NEWPID 已经实现 —— setns(pidfd, NEWPID) 对「当前 ns 的后代」
+     * 成功（自己的 pidfd 就是当前 ns，返回 0）；非后代才 EINVAL。 */
     (void)call(c, T_NR_SETNS, (unsigned long)pfd, (unsigned long)T17_CLONE_NEWPID,
                0UL, 0UL);
-    ck_ret(c, -T_EPERM, "T17: setns(pidfd, NEWPID) -> -EPERM");
+    ck_ret(c, 0, "T17: setns(pidfd(self), NEWPID) -> 0");
 
     /* ========================= quotactl(60) ========================= */
     fresh(c);
@@ -90938,6 +90940,1041 @@ static void t_t146(t_ctx *c)
     g_restart_rc = -1;
 }
 
+/* ============================ T147：PID 命名空间 ============================
+ * 判据：root ns 号恒等；unshare/setns 的状态机（已有子 ns 时再 unshare -EINVAL、
+ * 其余 ns 位 EPERM、未知位 EINVAL）；子进程落进子 ns 后 getpid/gettid/
+ * set_tid_address/getppid、kill/tkill/tgkill、prlimit64/robust_get/kcmp/
+ * process_vm/migrate_pages/move_pages/getpriority/setpriority/ioprio/pgid/sid
+ * 都按「当前 ns 里的号」查表与回号；fork 档还验 map 分配、后代 ns、ns 池用满
+ * -EAGAIN 与回收、装载器失败回滚、init 退出杀 ns 内任务、pidfd 翻译与 dead ns。
+ * 偏移沿用已有块（T_SET_OFF / T_SIQ_OFF / T_SI_PID / T13_INFO_OFF 等）。 */
+#define T_NR_GETTID            (178u)
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* FORK 档每个子用例开头：清进程表（reset 不清任务表）再备装载器桩。 */
+static void t147_tcb_clear(void)
+{
+    int32 i;
+
+    for(i = 1; i <= (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i - 1].status     = ARKRTOS_TASK_INVALID;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i - 1].generation = 0u;
+#endif
+    }
+}
+
+static void t147_fork_prep(t_ctx *c)
+{
+    fresh(c);
+    t147_tcb_clear();
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    g_elf_fork_stack_calls = 0;
+    g_elf_fork_stack_rc = ARKRTOS_ELF_OK;
+}
+
+/* 让宿主的任务表认为 pid 这个子任务活着（gen=0，与 clone 时记进 s_child 的一致）。 */
+static void t147_mark_child(int32 pid)
+{
+    arkrtos_task_table[pid - 1].generation = 0u;
+    t13_tcb_set(pid, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t147(t_ctx *c)
+{
+    int32  i;
+    int32  pfd;
+    uint32 fds[2];
+
+    /* 本用例是最后一个：前面各 T 用例可能往任务表里留过状态，先归一化。 */
+    for(i = 1; i <= (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i - 1].status     = ARKRTOS_TASK_INVALID;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i - 1].generation = 0u;
+#endif
+    }
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+
+    /* ---------- A：root ns 恒等（全档） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 A: root ns getpid = 7");
+    (void)call(c, T_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 A: root ns gettid = 7");
+    (void)call(c, T_NR_SET_TID, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 A: root ns set_tid_address = 7");
+    (void)call(c, T_NR_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 A: root ns getppid = 0");
+
+    /* ---------- B：unshare(NEWPID) 状态机（全档） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 B: unshare(NEWPID) -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 B: 未 fork 再 unshare(NEWPID) -> -T_EINVAL");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWPID | T17_CLONE_NEWNS), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 B: unshare(NEWPID|NEWNS) -> -T_EPERM");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWUSER | T17_CLONE_NEWPID), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 B: unshare(NEWUSER|NEWPID) -> -T_EPERM");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWPID | T17_CLONE_IO), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 B: unshare(NEWPID|CLONE_IO) -> -T_EINVAL");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE, 0xFFFFFFFFUL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 B: unshare(0xFFFFFFFF) -> -T_EINVAL");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWPID | T17_CLONE_VM |
+                               T17_CLONE_THREAD | T17_CLONE_SIGHAND),
+               0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 B: unshare(NEWPID|VM|THREAD|SIGHAND) -> 0");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWPID | T17_CLONE_FILES), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 B: unshare(NEWPID|FILES) -> 0");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWPID | T17_EMPTY_MNTNS), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 B: unshare(NEWPID|EMPTY_MNTNS) -> -T_EPERM");
+
+    /* ---------- C：任务退出清 pidns 状态（全档） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 C: unshare(NEWPID) -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 C: 再 unshare(NEWPID) -> -T_EINVAL");
+    arkrtos_linux_abi_on_task_exit(9);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 C: 别的任务退出不清我的 pidns -> 仍 -T_EINVAL");
+    arkrtos_linux_abi_on_task_exit(7);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 C: 自己退出清 pidns 后可再 unshare(NEWPID) -> 0");
+    fresh(c);
+
+    /* ---------- D：setns(pidfd(self), NEWPID) 与 root 的 children 复位 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 D: pidfd_open(self) -> fd >= 3");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 D: setns(pidfd(self), NEWPID) -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 D: unshare(NEWPID) -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 D: 再 unshare(NEWPID) -> -T_EINVAL");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 D: setns 把 children 拉回当前 ns -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 D: 复位后再 unshare(NEWPID) -> 0");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWNS, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 D: setns(pidfd, NEWNS) -> -T_EPERM");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWUSER, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 D: setns(pidfd, NEWUSER) -> -T_EPERM");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 D: setns(pidfd, 0) -> -T_EINVAL");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 D: setns(pidfd, 0x1000) -> -T_EINVAL");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)(T17_CLONE_NEWPID | T17_CLONE_NEWNS), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 D: setns(pidfd, NEWPID|NEWNS) -> -T_EPERM");
+    (void)call(c, T_NR_SETNS, 99UL, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T147 D: setns(bad fd) -> -T_EBADF");
+    (void)call(c, T_NR_SETNS, 0UL, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 D: setns(std fd 0) -> -T_EINVAL");
+    (void)call(c, T_NR_SETNS, 1UL, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 D: setns(std fd 1) -> -T_EINVAL");
+    /* 普通 fd（不是 pidfd 也不是 ns 句柄）-> 最后的 else -EINVAL */
+    (void)call(c, T_NR_PIPE2, u_ptr(T13_BUF_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 D: pipe2 造普通 fd");
+    u_get(T13_BUF_OFF, fds, 8u);
+    (void)call(c, T_NR_SETNS, (unsigned long)fds[0],
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 D: setns(普通 fd) -> -T_EINVAL");
+    fresh(c);
+
+    /* ---------- E：root ns 错误路径（全档） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_PR, 7UL, (unsigned long)T_RLIMIT_NOFILE, 0UL, 0UL);
+    ck_ret(c, 0, "T147 E: prlimit64(7) 自己的 pid -> 0");
+    (void)call(c, T_NR_PR, 8UL, (unsigned long)T_RLIMIT_NOFILE, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 E: prlimit64(8) 别人 -> -T_EPERM");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 7UL, u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF + 8u), 0UL);
+    ck_ret(c, 0, "T147 E: robust_get(7) -> 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 0UL, "T147 E: robust head = 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + 8u), 0UL, "T147 E: robust len = 0");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 9UL, u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF + 8u), 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: robust_get(9) -> -T_ESRCH");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: robust_get 先查 pid 再查指针 -> -T_ESRCH");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 7UL, 0UL,
+               u_ptr(T_DATA_OFF + 8u), 0UL);
+    ck_ret(c, -T_EFAULT, "T147 E: robust_get(7) 空 head 指针 -> -T_EFAULT");
+    (void)call5(c, T_NR_KCMP, 0x1234UL, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: kcmp(不存在,7) -> -T_ESRCH");
+    (void)call5(c, T_NR_KCMP, 7UL, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 E: kcmp(7,8) 非自己 -> -T_EPERM");
+    (void)call5(c, T_NR_KCMP, 7UL, 7UL, 0UL, 0x30UL, 0x31UL);
+    ck_ret(c, -T_EBADF, "T147 E: kcmp 坏 fd -> -T_EBADF");
+    (void)call(c, T_NR_GETPRIORITY, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 E: getpriority(which=1) -> -T_EINVAL");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 20, "T147 E: getpriority(0,7) = 20");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 7UL,
+               (unsigned long)(int32)(-20), 0UL);
+    ck_ret(c, 0, "T147 E: setpriority(0,7,-20) -> 0");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 40, "T147 E: getpriority(0,0) = 40");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 0UL, 99UL, 0UL);
+    ck_ret(c, 0, "T147 E: setpriority(0,0,99) 钳位 -> 0");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 E: getpriority(0,0) 钳到 19 -> 1");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: getpriority(0,8) -> -T_ESRCH");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: setpriority(0,8) -> -T_ESRCH");
+    (void)call(c, T_NR_IOPRIO_SET, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 E: ioprio_set(which=0) -> -T_EINVAL");
+    (void)call(c, T_NR_IOPRIO_GET, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 E: ioprio_get(which=0) -> -T_EINVAL");
+    (void)call(c, T_NR_IOPRIO_SET, 1UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: ioprio_set(1,8) -> -T_ESRCH");
+    (void)call(c, T_NR_IOPRIO_SET, 1UL, 0UL, 0x1234UL, 0UL);
+    ck_ret(c, 0, "T147 E: ioprio_set(1,0,0x1234) -> 0");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0x1234, "T147 E: ioprio_get(1,0) = 0x1234");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 0x1234, "T147 E: ioprio_get(1,7) = 0x1234");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: ioprio_get(1,8) -> -T_ESRCH");
+
+    u_put32(T_XLST_OFF, 0x41424344u);
+    u_put32(T_DATA_OFF, 0u);
+    iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 1UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_XLST_OFF), 1UL);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 0x1234UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, -T_ESRCH, "T147 E: process_vm_readv(不存在) -> -T_ESRCH");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 1, "T147 E: process_vm_readv(7) -> 1");
+    ck_u(u_get32(T_DATA_OFF) & 0xFFu, 0x44UL, "T147 E: readv 读到首字节 0x44");
+    u_put32(T_DATA_OFF, 0x52u);
+    u_put32(T_XLST_OFF, 0xAAAAAAAAu);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 1, "T147 E: process_vm_writev(7) -> 1");
+    ck_u(u_get32(T_XLST_OFF) & 0xFFu, 0x52UL, "T147 E: writev 写入首字节 0x52");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 0x1234UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 E: process_vm_readv lcnt=0 先于 pid 查表 -> 0");
+    (void)call(c, T_NR_MIGRATE_PAGES, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 E: migrate_pages(7) -> 0");
+    (void)call(c, T_NR_MIGRATE_PAGES, 0x1234UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: migrate_pages(不存在) -> -T_ESRCH");
+    (void)call(c, T_NR_MIGRATE_PAGES, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 E: migrate_pages(-1) -> -T_EINVAL");
+    (void)call5(c, T_NR_MOVE_PAGES, 0x1234UL, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: move_pages(不存在) -> -T_ESRCH");
+    (void)call5(c, T_NR_MOVE_PAGES, 7UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 E: move_pages(7,count=0) -> 0");
+    u_put32(T_XLST_OFF, 0x5A5A5A5Au);
+    (void)call5(c, T_NR_MOVE_PAGES, 7UL, 1UL, u_ptr(T_DATA_OFF), 0UL,
+                u_ptr(T_XLST_OFF));
+    ck_ret(c, 0, "T147 E: move_pages(7,count=1) -> 0");
+    ck_u((unsigned long)u_get32(T_XLST_OFF), 0UL, "T147 E: move_pages 状态字清零");
+    (void)call(c, T_NR_TKILL, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 E: tkill(7,0) -> 0");
+    (void)call(c, T_NR_TKILL, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: tkill(8,0) -> -T_ESRCH");
+    (void)call(c, T_NR_TGKILL, 7UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 E: tgkill(7,7,0) -> 0");
+    (void)call(c, T_NR_TGKILL, 8UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: tgkill(8,8,0) -> -T_ESRCH");
+    (void)call(c, T_NR_TGKILL, 7UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: tgkill(7,8,0) -> -T_ESRCH");
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 8UL, 10UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: rt_sigqueueinfo(8) -> -T_ESRCH");
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 0UL, 10UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: rt_sigqueueinfo(0) -> -T_ESRCH");
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, 8UL, 8UL, 10UL, u_ptr(T_SIQ_OFF));
+    ck_ret(c, -T_ESRCH, "T147 E: rt_tgsigqueueinfo(8,8) -> -T_ESRCH");
+    (void)call(c, T_NR_KILL, 33UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: kill(33) root 越界 -> -T_ESRCH");
+    (void)call(c, T_NR_KILL, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 E: kill(8) 无此任务状态 -> -T_ESRCH");
+
+    /* ---------- F：root ns 检查 pgid/sid 与 kill 组查表（全档） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: getpgid(0) = 7");
+    (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: getsid(0) = 7");
+    (void)call(c, T_NR_GETPGID, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: getpgid(7) = 7");
+    (void)call(c, T_NR_GETSID, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: getsid(7) = 7");
+    (void)call(c, T_NR_GETPGID, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 F: getpgid(999) -> -T_ESRCH");
+    (void)call(c, T_NR_SETPGID, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 F: setpgid(999,0) -> -T_ESRCH");
+    (void)call(c, T_NR_SETPGID, 0UL, (unsigned long)(int32)(-1), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 F: setpgid(0,-1) -> -T_EINVAL");
+    (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 F: setpgid(0,0) -> 0");
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: setpgid 后 getpgid(0) = 7");
+    (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 F: 组长 setsid -> -T_EPERM");
+    arkrtos_task_table[7].status = ARKRTOS_TASK_READY;   /* 让任务 8 视为活着 */
+    (void)call(c, T_NR_GETPGID, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 8, "T147 F: 任务 8 无进程槽 getpgid(8) 回自身 8");
+    (void)call(c, T_NR_GETSID, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 8, "T147 F: 任务 8 无进程槽 getsid(8) 回自身 8");
+    (void)call(c, T_NR_SETPGID, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 F: setpgid(0,8) 加入存活组 -> 0");
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 8, "T147 F: 加入组 8 后 getpgid(0) = 8");
+    (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: setsid 成功回自身号 7");
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: setsid 后 getpgid(0) = 7");
+    (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 F: setsid 后 getsid(0) = 7");
+    arkrtos_task_table[7].status = ARKRTOS_TASK_INVALID;
+    (void)call(c, T_NR_KILL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 F: kill(0,0) 自己的组 -> 0");
+    (void)call(c, T_NR_KILL, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 F: kill(8,0) 已无状态 -> -T_ESRCH");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 F: kill(-1,0) 无别的可见存活任务 -> -T_ESRCH");
+
+    /* ---------- H：io_uring WAITID 的 pid 查表分支（全档） ---------- */
+    {
+        int           ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        t70_spec      s;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        s = t74_wid_spec(99, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5399ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+                "T147 H: uring WAITID P_PID 99 查表无号 -> -T_ECHILD");
+        s = t74_wid_spec(99, T74_P_PGID, 0ull, (uint32)T_WEXITED, 0x539aull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+                "T147 H: uring WAITID P_PGID 99 查表无号 -> -T_ECHILD");
+        fresh(c);
+    }
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---------- G1：unshare(NEWPID) 后 fork 的子进程映射与 ns 内翻译 ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G1: 父在 root ns 看到子 pid 2");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G1: 装载器调用一次");
+    (void)call(c, T_NR_KILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: root kill(2,0) 探测到子 -> 0");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: root kill(-1,0) 广播命中子 -> 0");
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T13_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T147 G1: root wait4(2,WNOHANG) 活子 -> 0");
+    (void)call(c, T_NR_KILL, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: root kill(1) 无状态任务 -> -T_ESRCH");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 getpid = 1");
+    (void)call(c, T_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 gettid = 1");
+    (void)call(c, T_NR_SET_TID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 set_tid_address = 1");
+    (void)call(c, T_NR_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 getppid = 0");
+    (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 setsid 回 ns 号 1");
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 getpgid = 1");
+    (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 getsid = 1");
+    (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 G1: 子 ns 内再 setsid -> -T_EPERM");
+    (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 getpgid(2 不存在) -> -T_ESRCH");
+    (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 setpgid(0,0) -> 0");
+    (void)call(c, T_NR_KILL, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 kill(1,0) -> 0");
+    (void)call(c, T_NR_KILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 kill(2,0) -> -T_ESRCH");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-2), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 kill(-2,0) -> -T_ESRCH");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 kill(-1,0) 无别的可见任务 -> -T_ESRCH");
+    (void)call(c, T_NR_TKILL, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 tkill(1,0) -> 0");
+    (void)call(c, T_NR_TKILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 tkill(2,0) -> -T_ESRCH");
+    (void)call(c, T_NR_TGKILL, 1UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 tgkill(1,1,0) -> 0");
+    (void)call(c, T_NR_TGKILL, 2UL, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 tgkill(2,2,0) -> -T_ESRCH");
+    (void)call(c, T_NR_PR, 1UL, (unsigned long)T_RLIMIT_NOFILE, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 prlimit64(1) -> 0");
+    (void)call(c, T_NR_PR, 2UL, (unsigned long)T_RLIMIT_NOFILE, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 G1: 子 ns 内 prlimit64(2) -> -T_EPERM");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 1UL, u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF + 8u), 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 robust_get(1) -> 0");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 2UL, u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF + 8u), 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 robust_get(2) -> -T_ESRCH");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 20, "T147 G1: 子 ns 内 getpriority(1) 默认 20");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 1UL, 5UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 setpriority(1,5) -> 0");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 15, "T147 G1: 子 ns 内 getpriority(0) = 15");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 getpriority(2) -> -T_ESRCH");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 setpriority(2) -> -T_ESRCH");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 ioprio_get(1) 默认 0");
+    (void)call(c, T_NR_IOPRIO_SET, 1UL, 1UL, 0x66UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 ioprio_set(1,0x66) -> 0");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 0x66, "T147 G1: 子 ns 内 ioprio_get(1) = 0x66");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 ioprio_get(2) -> -T_ESRCH");
+    (void)call(c, T_NR_IOPRIO_SET, 1UL, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 ioprio_set(2) -> -T_ESRCH");
+
+    /* process_vm / migrate / move_pages / kcmp / pidfd 的号都用 ns 内号 */
+    u_put32(T_XLST_OFF, 0x41424344u);
+    u_put32(T_DATA_OFF, 0u);
+    iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 1UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_XLST_OFF), 1UL);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 1UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 1, "T147 G1: 子 ns 内 process_vm_readv(1) -> 1");
+    ck_u(u_get32(T_DATA_OFF) & 0xFFu, 0x44UL, "T147 G1: 子 ns readv 首字节 0x44");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 process_vm_readv(2) -> -T_ESRCH");
+    (void)call(c, T_NR_MIGRATE_PAGES, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 migrate_pages(1) -> 0");
+    (void)call(c, T_NR_MIGRATE_PAGES, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 migrate_pages(2) -> -T_ESRCH");
+    (void)call5(c, T_NR_MOVE_PAGES, 1UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 move_pages(1,count=0) -> 0");
+    (void)call5(c, T_NR_MOVE_PAGES, 2UL, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 move_pages(2) -> -T_ESRCH");
+    (void)call5(c, T_NR_KCMP, 1UL, 1UL, 0UL, 0x30UL, 0x31UL);
+    ck_ret(c, -T_EBADF, "T147 G1: 子 ns 内 kcmp(1,1) 坏 fd -> -T_EBADF");
+    (void)call5(c, T_NR_KCMP, 1UL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 kcmp(1,2) -> -T_ESRCH");
+    (void)call(c, T_NR_PIDFD_OPEN, 1UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T147 G1: 子 ns 内 pidfd_open(1) 得 fd");
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 pidfd_open(2) -> -T_ESRCH");
+
+    /* 信号来源号按收件人所在 ns 记 */
+    u_put32(T_SET_OFF + 0u, 0x00000200u);
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T147 G1: 子 ns 内屏蔽 SIGUSR1 -> 0");
+    (void)call(c, T_NR_KILL, 1UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 kill(1,SIGUSR1) 挂起 -> 0");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 0u, 0xAAAA5555u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, 8UL);
+    ck_ret(c, 10, "T147 G1: 子 ns 内取到 SIGUSR1");
+    ck_u((unsigned long)u_get32(T_SIQ_OFF + T_SI_PID), 1UL,
+         "T147 G1: 信号来源 si_pid = ns 内 1");
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 1UL, 10UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, 0, "T147 G1: 子 ns 内 rt_sigqueueinfo(1) -> 0");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 0u, 0xAAAA5555u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, 8UL);
+    ck_ret(c, 10, "T147 G1: 子 ns 内取到 queueinfo 的 SIGUSR1");
+    ck_u((unsigned long)u_get32(T_SIQ_OFF + 0u), 10UL,
+         "T147 G1: queueinfo si_signo = 10");
+    ck_u((unsigned long)u_get32(T_SIQ_OFF + T_SI_PID), 1UL,
+         "T147 G1: queueinfo si_pid = 1");
+    ck_u((unsigned long)u_get32(T_SIQ_OFF + 8u), 0xFFFFFFFFUL,
+         "T147 G1: queueinfo si_code = -1");
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 2UL, 10UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 rt_sigqueueinfo(2) -> -T_ESRCH");
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, 1UL, 1UL, 10UL, u_ptr(T_SIQ_OFF));
+    ck_ret(c, 0, "T147 G1: 子 ns 内 rt_tgsigqueueinfo(1,1) -> 0");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, 8UL);
+    ck_ret(c, 10, "T147 G1: 子 ns 内取到 tgsigqueueinfo 的 SIGUSR1");
+    ck_u((unsigned long)u_get32(T_SIQ_OFF + T_SI_PID), 1UL,
+         "T147 G1: tgsigqueueinfo si_pid = 1");
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, 2UL, 2UL, 10UL, u_ptr(T_SIQ_OFF));
+    ck_ret(c, -T_ESRCH, "T147 G1: 子 ns 内 rt_tgsigqueueinfo(2,2) -> -T_ESRCH");
+
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T147 G1: 回 root 后 getpid = 7");
+    (void)call(c, T_NR_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: 回 root 后 getppid = 0");
+    (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G1: root getpgid(2) = 2");
+    (void)call(c, T_NR_GETSID, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G1: root getsid(2) = 2");
+    (void)call(c, T_NR_SETPGID, 2UL, 7UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 G1: root setpgid(2,7) 跨会话 -> -T_EPERM");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-2), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G1: root kill(-2,0) 发给组 2 -> 0");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-3), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G1: root kill(-3,0) 空组 -> -T_ESRCH");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 7, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T147 G1: root wait4(2) 回收 -> 2");
+    ck_u((unsigned long)u_get32(T13_STATUS_OFF), 7UL << 8,
+         "T147 G1: wait4 状态字 = 7<<8");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ---------- G2：嵌套 pid ns，父子各自看见不同的号 ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: root unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G2: root fork 子 2 -> 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G2: 子 ns1 内 getpid = 1");
+    (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns1 内 setpgid(0,0) -> 0");
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G2: ns1 内 getpgid(0) = 1");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: 子 ns1 内 unshare(NEWPID) 建 ns2 -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G2: ns1 内再 unshare(NEWPID) -> -T_EINVAL");
+    t147_mark_child(3);
+    g_elf_fork_child = 3;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G2: ns1 内 fork 子 3，父看到 pid 2");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G2: 装载器调用一次");
+    arkrtos_current_task_id = 3;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G2: ns2 内 getpid = 1");
+    (void)call(c, T_NR_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns2 内 getppid = 0（父不在 ns2）");
+    (void)call(c, T_NR_KILL, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns2 内 kill(1,0) -> 0");
+    (void)call(c, T_NR_KILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G2: ns2 内 kill(2,0) -> -T_ESRCH");
+    (void)call(c, T_NR_PR, 1UL, (unsigned long)T_RLIMIT_NOFILE, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns2 内 prlimit64(1) -> 0");
+    (void)call(c, T_NR_PIDFD_OPEN, 1UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 G2: ns2 内 pidfd_open(1) 得 fd");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns2 内 setns(pidfd(self), NEWPID) -> 0");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G2: 回 ns1 后 getpid = 1");
+    (void)call(c, T_NR_KILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns1 内 kill(2,0) 指向子 3 -> 0");
+    (void)call(c, T_NR_KILL, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G2: ns1 内 kill(3,0) 无此号 -> -T_ESRCH");
+    (void)call(c, T_NR_TKILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns1 内 tkill(2,0) -> 0");
+    (void)call(c, T_NR_TGKILL, 2UL, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G2: ns1 内 tgkill(2,2,0) -> 0");
+    (void)call(c, T_NR_TKILL, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G2: ns1 内 tkill(3,0) -> -T_ESRCH");
+    (void)call(c, T_NR_PR, 2UL, (unsigned long)T_RLIMIT_NOFILE, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T147 G2: ns1 内 prlimit64(2) -> -T_EPERM");
+    (void)call(c, T_NR_WAIT4, 3UL, u_ptr(T13_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T147 G2: ns1 内 wait4(3 无此号) -> -T_ECHILD");
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-5),
+               u_ptr(T13_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T147 G2: ns1 内 wait4(-5 无组) -> -T_ECHILD");
+    (void)call5(c, T_NR_WAITID, 1UL, 3UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T147 G2: ns1 内 waitid P_PID(3) -> -T_ECHILD");
+    (void)call5(c, T_NR_WAITID, 2UL, 7UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T147 G2: ns1 内 waitid P_PGID(7) -> -T_ECHILD");
+
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 5, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T147 G2: ns1 内 wait4(2) 回 ns1 号 2");
+    ck_u((unsigned long)u_get32(T13_STATUS_OFF), 5UL << 8,
+         "T147 G2: ns1 wait4 状态字 = 5<<8");
+
+    t147_mark_child(4);
+    g_elf_fork_child = 4;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T147 G2: ns1 内 fork 子 4，父看到 pid 3");
+    arkrtos_current_task_id = 4;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G2: ns2 内 getpid 第二个子 = 2");
+    arkrtos_current_task_id = 2;
+    t13_tcb_set(4, (int32)ARKRTOS_TASK_INVALID, 11, 1u, 1u);
+    for(i = 0; i < 32; i++)
+    {
+        g_user[T13_INFO_OFF + (uint32)i] = 0xFFu;
+    }
+    (void)call5(c, T_NR_WAITID, 1UL, 3UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T147 G2: ns1 内 waitid P_PID(3) 收(reaped) -> 0");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + 0u), 17UL, "T147 G2: si_signo = SIGCHLD");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_KILLED,
+         "T147 G2: si_code = CLD_KILLED");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_PID), 3UL,
+         "T147 G2: si_pid = ns1 内 3");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_STATUS), 11UL,
+         "T147 G2: si_status = 11");
+
+    t147_mark_child(5);
+    g_elf_fork_child = 5;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T147 G2: ns1 内 fork 子 5，父看到 pid 4");
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_INVALID, 6, 1u, 0u);
+    (void)call5(c, T_NR_WAITID, 2UL, 1UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T147 G2: ns1 内 waitid P_PGID(1) 收 -> 0");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_EXITED,
+         "T147 G2: si_code = CLD_EXITED");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_PID), 4UL,
+         "T147 G2: si_pid = ns1 内 4");
+    ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_STATUS), 6UL,
+         "T147 G2: si_status = 6");
+    fresh(c);
+
+    /* ---------- G3a：pid ns 槽池 4 槽用满 -EAGAIN 与回收复用 ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: unshare(NEWPID) 建 ns1 -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G3a: fork 子 2 进 ns1 -> 2");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 G3a: root pidfd_open(self) 得 fd");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T147 G3a: root wait4(2) 回收 -> 2");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: root setns(self,NEWPID) 复位 children -> 0");
+    /* 第二个 ns：unshare + fork 后 wait4（子进程槽仍引用 ns，不回收） */
+    t147_mark_child(3);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: unshare(NEWPID) 建 ns2 -> 0");
+    g_elf_fork_child = 3;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T147 G3a: fork 子 3 进 ns2 -> 3");
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 3UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T147 G3a: root wait4(3) 回收 -> 3");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: setns 复位 children（第 2 次）-> 0");
+    /* 第三个 ns */
+    t147_mark_child(4);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: unshare(NEWPID) 建 ns3 -> 0");
+    g_elf_fork_child = 4;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T147 G3a: fork 子 4 进 ns3 -> 4");
+    t13_tcb_set(4, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 4UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 4, "T147 G3a: root wait4(4) 回收 -> 4");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: setns 复位 children（第 3 次）-> 0");
+    /* 第四个 ns：池满 */
+    t147_mark_child(5);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: unshare(NEWPID) 建 ns4 -> 0");
+    g_elf_fork_child = 5;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T147 G3a: fork 子 5 进 ns4 -> 5");
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 5UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 5, "T147 G3a: root wait4(5) 回收 -> 5");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: setns 复位 children（第 4 次）-> 0");
+    /* 4 个 ns 槽全被迟留的进程槽引用：clone(NEWPID) -> EAGAIN 且不调装载器 */
+    t147_mark_child(6);
+    g_elf_fork_child = 6;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T147 G3a: ns 池满 clone(NEWPID) -> -T_EAGAIN");
+    ck_u((unsigned long)g_elf_fork_calls, 0u, "T147 G3a: 池满时不调装载器");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T147 G3a: ns 池满 unshare(NEWPID) -> -T_EAGAIN");
+    /* 退出迟留的子 2：它占的进程槽与 ns 槽都还池 */
+    arkrtos_current_task_id = 7;
+    arkrtos_linux_abi_on_task_exit(2);
+    t147_mark_child(6);
+    g_elf_fork_child = 6;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 6, "T147 G3a: 回收后 clone(NEWPID) 子 6 -> 6");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G3a: 回收后装载器调用一次");
+    /* 退出迟留的子 3 再腾一个槽：root unshare 成功；已 unshare 未 fork 时
+     * clone(NEWPID) -> EINVAL，不占 pslot、不调装载器 */
+    arkrtos_current_task_id = 7;
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(3);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3a: 腾槽后 unshare(NEWPID) -> 0");
+    t147_mark_child(8);
+    g_elf_fork_child = 8;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G3a: pidns != children 时 clone(NEWPID) -> -T_EINVAL");
+    ck_u((unsigned long)g_elf_fork_calls, 0u, "T147 G3a: EINVAL 时不调装载器");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 8, "T147 G3a: 不带 NEWPID 的 clone 落 children 所指 ns -> 8");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G3a: 这次装载器调用一次");
+    fresh(c);
+
+    /* ---------- G3b：装载器失败 / 坏子任务号时 ns 槽与 pslot 回滚 ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    g_elf_fork_child = 2;
+    g_elf_fork_rc = ARKRTOS_ELF_ERR_NOMEM;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "T147 G3b: 装载器 NOMEM -> -T_ENOMEM");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G3b: 装载器被问了一次");
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    t147_mark_child(3);
+    g_elf_fork_child = 3;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T147 G3b: 失败回滚后重试 clone(NEWPID) -> 3");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G3b: 重试装载器一次");
+    g_elf_fork_child = 0;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G3b: 装载器回子任务 0 -> -T_EINVAL");
+    g_elf_fork_child = 33;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G3b: 装载器回子任务 33 -> -T_EINVAL");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G3b: 坏子号这次也调过装载器");
+    t147_mark_child(4);
+    g_elf_fork_child = 4;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0x20000011UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T147 G3b: 两次坏子号回滚后仍可 clone(NEWPID) -> 4");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T147 G3b: 装载器调用一次");
+    fresh(c);
+
+    /* ---------- G3c：init 退出杀 ns 内子任务、后代 ns 作废、dead ns 拒绝 ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3c: root unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G3c: fork 子 2（ns1 init）-> 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G3c: ns1 init getpid = 1");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G3c: init 再 unshare(NEWPID) 建 ns2 -> 0");
+    t147_mark_child(3);
+    g_elf_fork_child = 3;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G3c: ns1 init fork 子 3（ns2 init）-> 父见 2");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_exit_code = -1;
+    arkrtos_current_task_id = 2;
+    arkrtos_linux_abi_on_task_exit(2);
+    arkrtos_current_task_id = 7;
+    /* root 的 children 还指着已死的 ns1：不带 NEWPID 的 clone -> EAGAIN 不 fork */
+    t147_mark_child(4);
+    g_elf_fork_child = 4;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T147 G3c: children 指 dead ns 时 clone -> -T_EAGAIN");
+    ck_u((unsigned long)g_elf_fork_calls, 0u, "T147 G3c: dead ns 不调装载器");
+    /* root 打开 dead ns 里还挂着的任务 3 的 pidfd：setns -> EINVAL */
+    (void)call(c, T_NR_PIDFD_OPEN, 3UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 G3c: pidfd_open(3) 得 fd");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G3c: setns 到 dead ns -> -T_EINVAL");
+    /* 任务 3 收到 SIGKILL：下一个 syscall 的返回路径按默认动作终止 */
+    arkrtos_current_task_id = 3;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_exit_code = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 1, "T147 G3c: ns init 退出给子投 SIGKILL（退出一次）");
+    ck_u((unsigned long)g_exit_bysig, 9UL, "T147 G3c: 信号是 SIGKILL(9)");
+    ck_u((unsigned long)g_exit_code, 137UL, "T147 G3c: 退出码 128+9");
+    arkrtos_current_task_id = 7;
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(3);
+    fresh(c);
+
+    /* ---------- G4：pidfd 翻译、gone -> ESRCH、ns 内 setns ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G4: unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G4: fork 子 2 -> 2");
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 G4: root pidfd_open(2) 得 fd");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_PIDFD_OPEN, 1UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T147 G4: 子 ns 内 pidfd_open(1) 得 fd");
+    {
+        int32 cfd = (int32)c->ret;
+
+        (void)call(c, T_NR_SETNS, (unsigned long)cfd,
+                   (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+        ck_ret(c, 0, "T147 G4: 子 ns 内 setns(pidfd(self), NEWPID) -> 0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)cfd, 0UL, 0UL, 0UL);
+    }
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G4: setns 复位 children 后 unshare(NEWPID) -> 0");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G4: root setns(pidfd(子), NEWPID) -> 0");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T147 G4: pidfd 指向已退出任务 -> -T_ESRCH");
+    (void)call(c, T_NR_PIPE2, u_ptr(T13_BUF_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G4: pipe2 造非 pidfd 普通 fd");
+    u_get(T13_BUF_OFF, fds, 8u);
+    (void)call(c, T_NR_SETNS, (unsigned long)fds[0],
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G4: setns(普通 fd) -> -T_EINVAL");
+    fresh(c);
+
+    /* ---------- G5：同一 ns 多任务时 init 退出只杀活着的那一个 ---------- */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G5: root unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G5: fork 子 2（ns init）-> 2");
+    arkrtos_current_task_id = 2;
+    t147_mark_child(3);
+    g_elf_fork_child = 3;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G5: ns 内 fork 子 3 -> 2");
+    t147_mark_child(4);
+    g_elf_fork_child = 4;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T147 G5: ns 内 fork 子 4 -> 3");
+    t13_tcb_set(4, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_exit_code = -1;
+    arkrtos_current_task_id = 2;
+    arkrtos_linux_abi_on_task_exit(2);
+    arkrtos_current_task_id = 3;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_exit_code = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 1, "T147 G5: ns 内活任务收到 SIGKILL 退出一次");
+    ck_u((unsigned long)g_exit_bysig, 9UL, "T147 G5: SIGKILL(9)");
+    arkrtos_current_task_id = 4;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_exit_code = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 0, "T147 G5: ns 内 INVALID 任务不投 SIGKILL");
+
+    /* ---------- G6：setns 到非后代 ns（兄弟 ns）被拒 ----------
+     * 场景：root→ns1，fork 子 2；子 2 unshare 建 ns2 并 fork 子 3（ns2 的
+     * init）；子 2 用 setns(pidfd(self)) 把 children 复位回 ns1，再 unshare
+     * 建 ns3、fork 子 4（ns3，继承父的 fd 表，里头有指向子 3 的 pidfd）。
+     * 子 4 在 ns3 内拿这个 pidfd setns(NEWPID) 指向 ns2 —— ns2 是 ns3 的
+     * 兄弟（同为 ns1 的子），descendant 沿父链走到 ns1（parent=0）回 0
+     * → -EINVAL。 */
+    t147_fork_prep(c);
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G6: root unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G6: root fork 子 2 -> 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G6: ns1 内 unshare(NEWPID) 建 ns2 -> 0");
+    t147_mark_child(3);
+    g_elf_fork_child = 3;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G6: ns1 内 fork 子 3（ns2 init）-> 父见 2");
+    (void)call(c, T_NR_PIDFD_OPEN, 1UL, 0UL, 0UL, 0UL);
+    fds[0] = (uint32)c->ret;
+    ck(c->ret_written && ((int32)fds[0] >= 3),
+       "T147 G6: ns1 内 pidfd_open(1) 指向自己得 fd");
+    (void)call(c, T_NR_SETNS, (unsigned long)fds[0],
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G6: setns(pidfd(self), NEWPID) 复位 children 回 ns1 -> 0");
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 G6: ns1 内 pidfd_open(2) 指向子 3 得 fd");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G6: ns1 内再 unshare(NEWPID) 建 ns3 -> 0");
+    t147_mark_child(4);
+    g_elf_fork_child = 4;
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T147 G6: ns1 内 fork 子 4（ns3 init）-> 父见 3");
+    arkrtos_current_task_id = 4;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G6: ns3 内 getpid = 1");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G6: ns3 内 setns(pidfd 指向兄弟 ns2) -> -T_EINVAL");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T147 G6: 被拒后仍在 ns3 getpid = 1");
+
+    /* ---------- G7：子 ns 内 setns 指向 root ns 的任务 -> -EINVAL ----------
+     * 8 号只在任务表里活着、没有任何进程槽（lx_pidns_of_task 回 root 0）；
+     * root 给它开 pidfd，unshare(NEWPID) 后 fork 出子 2（继承 fd 表）。
+     * 子 2 在 ns1 内 setns(NEWPID) 指向这个 root ns 任务：root 不是 ns1 的
+     * 后代 → descendant(0, ns1) 沿父链第一步 cur 就是 0，循环不进入，回 0
+     * → -EINVAL。 */
+    t147_fork_prep(c);
+    t147_mark_child(8);
+    (void)call(c, T_NR_PIDFD_OPEN, 8UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(c->ret_written && (pfd >= 3), "T147 G7: root pidfd_open(8 无进程槽) 得 fd");
+    t147_mark_child(2);
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T147 G7: root unshare(NEWPID) -> 0");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T147 G7: root fork 子 2（继承 root 的 fd 表）-> 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd,
+               (unsigned long)T17_CLONE_NEWPID, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T147 G7: ns1 内 setns(pidfd 指向 root ns 任务) -> -T_EINVAL");
+    arkrtos_current_task_id = 7;
+    fresh(c);
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    for(i = 1; i <= (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i - 1].status     = ARKRTOS_TASK_INVALID;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i - 1].generation = 0u;
+#endif
+    }
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+}
 
 int main(void)
 {
@@ -91151,6 +92188,7 @@ int main(void)
     t_t145(&c);
 #endif
     t_t146(&c);
+    t_t147(&c);
 
     if(g_fails != 0)
     {

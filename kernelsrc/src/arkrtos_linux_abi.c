@@ -1131,6 +1131,9 @@ static uint32 lx_nr_norm(uint32 nr)
  * 有界而不是无限：无限等待在那些情形下就是死锁。 */
 #define LX_WAIT_SLICE_MS            (100u)
 
+/* T147：同时存在的 PID 命名空间槽上限（root ns 不占槽、号恒等）。 */
+#define LX_PIDNS_MAX                (4u)
+
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 /* fork 的记账上限：同时「生出来了但还没被 reap」的子进程个数。满了就
  * -EAGAIN（在真正 fork 之前判），不是生完再丢记录。 */
@@ -1147,6 +1150,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_CLONE_VFORK              (0x00004000u)
 #define LX_CLONE_THREAD             (0x00010000u)
 #define LX_CLONE_NEWNS              (0x00020000u)
+#define LX_CLONE_NEWPID             (0x20000000u)
 #define LX_CLONE_SYSVSEM            (0x00040000u)
 #define LX_CLONE_SETTLS             (0x00080000u)
 #define LX_CLONE_PARENT_SETTID      (0x00100000u)
@@ -2921,10 +2925,29 @@ typedef struct
     unsigned long  brk_cur;
     unsigned long  mmap_barrier;
 
+    /* T147：所在的 PID 命名空间槽号（0 = root，号恒等）；pidns_children 是
+     * 「下一次 fork/clone 的子进程落在哪个 ns」（unshare/setns(NEWPID) 只
+     * 改它，不改自己的 pidns，与 Linux 同）。 */
+    uint8          pidns;
+    uint8          pidns_children;
+
     lx_ptimer_t    timer[LX_PTIMER_MAX];
 } lx_proc_t;
 
 static lx_proc_t s_proc[LX_PROC_MAX];
+
+/* T147：PID 命名空间表。map[] 下标 = 内部任务号-1，值 = 本 ns 里的 PID
+ * （0 = 不属于本 ns）。每个任务在祖先链上每个 ns 各有一个号（Linux 同）。 */
+typedef struct lx_pidns_s
+{
+    uint8  used;
+    uint8  dead;
+    int16  parent;                  /* 父 ns 槽号（1 起，0 = root） */
+    int32  next_pid;
+    uint16 map[ARKRTOS_TASK_MAX_NUM];
+} lx_pidns_t;
+
+static lx_pidns_t s_pidns[LX_PIDNS_MAX];
 #if (ARKRTOS_USE_LINUX_FORK != 1)
 /* 单进程档没有进程槽表：记下「当前是谁占着 s_proc[0]」，抢占式投递
  * （tick 出口）只有它能投，别把信号塞进一个已经退出的任务。 */
@@ -5413,6 +5436,8 @@ static void lx_proc_zero(uint32 slot)
     s_proc[slot].heap_cur     = 0ul;
     s_proc[slot].brk_cur      = 0ul;
     s_proc[slot].mmap_barrier = 0ul;
+    s_proc[slot].pidns          = 0u;
+    s_proc[slot].pidns_children = 0u;
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     s_proc[slot].tgid     = 0;
     s_proc[slot].tgid_gen = 0u;
@@ -5597,6 +5622,438 @@ static int32 lx_pgrp_exists(int32 pg)
         }
     }
     return 0;
+}
+
+/* T147：PID 命名空间。root ns 不占槽、号恒等（= 内部任务号）；子 ns 的号
+ * 记在 map[] 里。号在 join（fork/clone 子进程或线程进 ns）时分配：初号 1
+ * 给该 ns 的 init，之后递增；离开 ns/退出时清号。 */
+static int32 lx_sig_send(int32 pid, uint32 sig, int32 code,
+                         unsigned long long value);
+
+static lx_pidns_t *lx_pidns_at(uint32 code)
+{
+    if((code == 0u) || (code > (uint32)LX_PIDNS_MAX))
+    {
+        return 0;
+    }
+    return &s_pidns[code - 1u];
+}
+
+static void lx_pidns_reset(uint32 i)
+{
+    uint32 t;
+
+    if(i >= (uint32)LX_PIDNS_MAX)
+    {
+        return;
+    }
+    s_pidns[i].used     = 0u;
+    s_pidns[i].dead     = 0u;
+    s_pidns[i].parent   = 0;
+    s_pidns[i].next_pid = 1;
+    for(t = 0u; t < (uint32)ARKRTOS_TASK_MAX_NUM; t++)
+    {
+        s_pidns[i].map[t] = 0u;
+    }
+}
+
+/* 任务所在的 ns 槽号；没有进程状态（或非 FORK 档）按 root 算。 */
+static uint32 lx_pidns_of_task(int32 task_id)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 slot = lx_proc_find(task_id);
+
+    if(slot < 0)
+    {
+        return 0u;
+    }
+    return (uint32)s_proc[(uint32)slot].pidns;
+#else
+    (void)task_id;
+    return 0u;
+#endif
+}
+
+static uint32 lx_pidns_cur(void)
+{
+    return lx_pidns_of_task((int32)arkrtos_current_task_id);
+}
+
+/* 内部任务号 -> ns_code 里的 PID；0 = 不在这个 ns 里（或号无效）。 */
+static int32 lx_pid_nr(uint32 ns_code, int32 task_id)
+{
+    lx_pidns_t *p;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0;
+    }
+    if(ns_code == 0u)
+    {
+        return task_id;         /* root ns：号就是任务号，恒等 */
+    }
+    p = lx_pidns_at(ns_code);
+    if((p == 0) || (p->used == 0u))
+    {
+        return 0;
+    }
+    return (int32)p->map[task_id - 1];
+}
+
+/* ns_code 里的 PID -> 内部任务号；0 = 没有这个号。 */
+static int32 lx_pid_find(uint32 ns_code, int32 pid)
+{
+    lx_pidns_t *p;
+    uint32 t;
+
+    if(pid <= 0)
+    {
+        return 0;
+    }
+    if(ns_code == 0u)
+    {
+        return (pid <= (int32)ARKRTOS_TASK_MAX_NUM) ? pid : 0;
+    }
+    p = lx_pidns_at(ns_code);
+    if((p == 0) || (p->used == 0u))
+    {
+        return 0;
+    }
+    for(t = 0u; t < (uint32)ARKRTOS_TASK_MAX_NUM; t++)
+    {
+        if((int32)p->map[t] == pid)
+        {
+            return (int32)(t + 1u);
+        }
+    }
+    return 0;
+}
+
+static int32 lx_pidns_new(uint32 parent_code)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_PIDNS_MAX; i++)
+    {
+        if(s_pidns[i].used == 0u)
+        {
+            lx_pidns_reset(i);
+            s_pidns[i].used     = 1u;
+            s_pidns[i].parent   = (int16)parent_code;
+            s_pidns[i].next_pid = 1;
+            return (int32)(i + 1u);
+        }
+    }
+    return -1;
+}
+
+static uint32 lx_pidns_children_cur(void)
+{
+    return (uint32)lx_proc_curp()->pidns_children;
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* 任务退出/被回收：把它在所有 ns 里的号清掉（号随进程消失）。 */
+static void lx_pidns_clear_task(int32 task_id)
+{
+    uint32 k;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    for(k = 0u; k < (uint32)LX_PIDNS_MAX; k++)
+    {
+        s_pidns[k].map[task_id - 1] = 0u;
+    }
+}
+#endif
+
+/* 还有没有人引用这个 ns：任一进程槽以它为活动 ns 或「子进程将落的 ns」。 */
+static int32 lx_pidns_referenced(uint32 code)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_PROC_MAX; i++)
+    {
+        if(s_proc_used[i] == 0u)
+        {
+            continue;
+        }
+        if((s_proc[i].pidns == code) || (s_proc[i].pidns_children == code))
+        {
+            return 1;
+        }
+    }
+#else
+    if((s_proc[0].pidns == code) || (s_proc[0].pidns_children == code))
+    {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+/* 回收空槽：没有号、没有子 ns、也没有进程槽引用它。一轮不收敛就再来一轮
+ * （子槽先回收，父槽下一轮才能空出来）。 */
+static void lx_pidns_reap(void)
+{
+    uint32 round;
+    uint32 k;
+    uint32 t;
+    uint32 p;
+    int32  changed;
+    int32  empty;
+    int32  has_child;
+
+    for(round = 0u; round <= (uint32)LX_PIDNS_MAX; round++)
+    {
+        changed = 0;
+        for(k = 0u; k < (uint32)LX_PIDNS_MAX; k++)
+        {
+            if(s_pidns[k].used == 0u)
+            {
+                continue;
+            }
+            empty = 1;
+            for(t = 0u; t < (uint32)ARKRTOS_TASK_MAX_NUM; t++)
+            {
+                if(s_pidns[k].map[t] != 0u)
+                {
+                    empty = 0;
+                    break;
+                }
+            }
+            has_child = 0;
+            for(p = 0u; p < (uint32)LX_PIDNS_MAX; p++)
+            {
+                if((p != k) && (s_pidns[p].used != 0u) &&
+                   (s_pidns[p].parent == (int16)(k + 1u)))
+                {
+                    has_child = 1;
+                    break;
+                }
+            }
+            if((empty != 0) && (has_child == 0) &&
+               (lx_pidns_referenced(k + 1u) == 0))
+            {
+                lx_pidns_reset(k);
+                changed = 1;
+            }
+        }
+        if(changed == 0)
+        {
+            break;
+        }
+    }
+}
+
+/* target 是 anc 本身或它的后代；anc==0 是 root（谁都是它的后代）。 */
+static int32 lx_pidns_descendant(uint32 target, uint32 anc)
+{
+    uint32 cur;
+    uint32 guard;
+    lx_pidns_t *p;
+    int16 par;
+
+    if(anc == 0u)
+    {
+        return 1;
+    }
+    if(target == anc)
+    {
+        return 1;
+    }
+    cur   = target;
+    guard = 0u;
+    while((cur != 0u) && (guard < ((uint32)LX_PIDNS_MAX + 1u)))
+    {
+        p = lx_pidns_at(cur);
+        if((p == 0) || (p->used == 0u))
+        {
+            return 0;
+        }
+        par = p->parent;
+        if(par == 0)
+        {
+            return 0;
+        }
+        cur = (uint32)par;
+        if(cur == anc)
+        {
+            return 1;
+        }
+        guard++;
+    }
+    return 0;
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* clone(NEWPID) 失败回滚：把刚建的空 ns 槽还回去。 */
+static void lx_pidns_drop(uint32 code)
+{
+    lx_pidns_t *p = lx_pidns_at(code);
+
+    if((p != 0) && (p->used != 0u))
+    {
+        lx_pidns_reset(code - 1u);
+    }
+}
+
+/* 新任务进入 ns_code：它自己和祖先链上每个 ns 各拿一个本地号。 */
+static void lx_pidns_join(uint32 ns_code, int32 task_id)
+{
+    uint32 cur;
+    uint32 guard;
+    lx_pidns_t *p;
+    int32 pid;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    cur   = ns_code;
+    guard = 0u;
+    while((cur != 0u) && (guard < ((uint32)LX_PIDNS_MAX + 1u)))
+    {
+        p = lx_pidns_at(cur);
+        if((p == 0) || (p->used == 0u))
+        {
+            break;
+        }
+        pid = (int32)p->next_pid;
+        if((pid < 1) || (pid > 65000))
+        {
+            pid = 1;
+        }
+        p->map[task_id - 1] = (uint16)pid;
+        p->next_pid = (uint16)((pid >= 65000) ? 1 : (pid + 1));
+        cur = (uint32)p->parent;
+        guard++;
+    }
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_THREAD == 1)
+static uint32 lx_proc_others_live(uint32 slot, int32 task_id);
+
+/* 一个线程退出了（组里还有人）：清它的号；如果它是组长且组里还有人，
+ * 组长号（tgid，组里 getpid 都回它）要保留到最后一员退出。 */
+static void lx_pidns_thread_exit(int32 task_id)
+{
+    uint32 ns = lx_pidns_of_task(task_id);
+    int32  slot;
+
+    if(ns == 0u)
+    {
+        return;
+    }
+    slot = lx_proc_find(task_id);
+    if(slot >= 0)
+    {
+        if((s_proc[(uint32)slot].tgid == task_id) &&
+           (lx_proc_others_live((uint32)slot, task_id) != 0u))
+        {
+            return;
+        }
+    }
+    lx_pidns_clear_task(task_id);
+    lx_pidns_reap();
+}
+#endif
+
+/* 进程退出（或线程组最后一员退出）：如果它是某个 ns 的 1 号（init），那个
+ * ns 里的所有任务都要收到 SIGKILL，ns 标记 dead、号表清空（槽保留防复用）；
+ * 后代 ns 一并作废。 */
+static void lx_pidns_exit(int32 task_id)
+{
+    uint32 k;
+    uint32 j;
+    int32  t;
+    int32  leader = task_id;
+    int32  is_init;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_THREAD == 1)
+    {
+        int32 s0 = lx_proc_find(task_id);
+
+        if((s0 >= 0) && (s_proc[(uint32)s0].tgid > 0))
+        {
+            leader = s_proc[(uint32)s0].tgid;
+        }
+    }
+#endif
+    for(k = 0u; k < (uint32)LX_PIDNS_MAX; k++)
+    {
+        if(s_pidns[k].used == 0u)
+        {
+            continue;
+        }
+        is_init = (lx_pid_nr(k + 1u, task_id) == 1) ? 1 : 0;
+        if((leader != task_id) && (lx_pid_nr(k + 1u, leader) == 1))
+        {
+            is_init = 1;
+        }
+        if(is_init == 0)
+        {
+            continue;
+        }
+        s_pidns[k].dead = 1u;
+        for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
+        {
+            if((t == task_id) || (t == leader))
+            {
+                continue;
+            }
+            if(lx_pid_nr(k + 1u, t) == 0)
+            {
+                continue;
+            }
+            if(arkrtos_task_table[t - 1].status == ARKRTOS_TASK_INVALID)
+            {
+                continue;
+            }
+            (void)lx_sig_send(t, (uint32)LX_SIGKILL, LX_SI_USER, 0ull);
+        }
+        for(j = 0u; j < (uint32)LX_PIDNS_MAX; j++)
+        {
+            uint32 m;
+
+            if((s_pidns[j].used == 0u) ||
+               (lx_pidns_descendant(j + 1u, k + 1u) == 0))
+            {
+                continue;
+            }
+            s_pidns[j].dead = 1u;
+            for(m = 0u; m < (uint32)ARKRTOS_TASK_MAX_NUM; m++)
+            {
+                s_pidns[j].map[m] = 0u;
+            }
+        }
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        int32 s1 = lx_proc_find(task_id);
+
+        if(s1 >= 0)
+        {
+            s_proc[(uint32)s1].pidns          = 0u;
+            s_proc[(uint32)s1].pidns_children = 0u;
+        }
+    }
+#else
+    if((s_abi_owner == 0) || (s_abi_owner == task_id))
+    {
+        s_proc[0].pidns          = 0u;
+        s_proc[0].pidns_children = 0u;
+    }
+#endif
+    lx_pidns_reap();
 }
 
 /* 32 项动作表：1..31 有效，0 号不用。一个任务一份（fd 表也是这个口径：
@@ -12363,6 +12820,7 @@ static int32 lx_sig_post(uint32 slot, uint32 sig, int32 code, int32 pid,
                          int32 fd, unsigned long long value)
 {
     lx_proc_t *pr = &s_proc[slot];
+    int32 spid = (pid > 0) ? lx_pid_nr((uint32)pr->pidns, pid) : pid;
 
     if(sig >= 32u)
     {
@@ -12373,13 +12831,13 @@ static int32 lx_sig_post(uint32 slot, uint32 sig, int32 code, int32 pid,
         pr->rtq[pr->rtq_n].sig   = (uint8)sig;
         pr->rtq[pr->rtq_n].code  = (int16)code;
         pr->rtq[pr->rtq_n].fd    = (int16)fd;
-        pr->rtq[pr->rtq_n].pid   = pid;
+        pr->rtq[pr->rtq_n].pid   = spid;
         pr->rtq[pr->rtq_n].value = value;
         pr->rtq_n++;
         if((pr->sig_pending & lx_sig_bit(sig)) == 0ull)
         {
             pr->si[sig].code  = (int16)code;
-            pr->si[sig].pid   = pid;
+            pr->si[sig].pid   = spid;
             pr->si[sig].fd    = (int16)fd;
             pr->si[sig].value = value;
             pr->sig_pending |= lx_sig_bit(sig);
@@ -12388,7 +12846,7 @@ static int32 lx_sig_post(uint32 slot, uint32 sig, int32 code, int32 pid,
     else
     {
         pr->si[sig].code  = (int16)code;
-        pr->si[sig].pid   = pid;
+        pr->si[sig].pid   = spid;
         pr->si[sig].fd    = (int16)fd;
         pr->si[sig].value = value;
         pr->sig_pending |= lx_sig_bit(sig);
@@ -12810,6 +13268,7 @@ static int32 lx_kill(void *p_ctx)
     int32  t;
     int32  hit = 0;
     int32  ok  = 0;
+    uint32 ns  = lx_pidns_cur();
 
     if(sig >= (uint32)LX_NSIG)
     {
@@ -12817,14 +13276,22 @@ static int32 lx_kill(void *p_ctx)
     }
     if(pid >= 1)
     {
-        return lx_sig_send(pid, sig, LX_SI_USER, 0ull);
+        int32 tgt = lx_pid_find(ns, pid);
+
+        if(tgt == 0)
+        {
+            s_sig_refused++;
+            return -LX_ESRCH;
+        }
+        return lx_sig_send(tgt, sig, LX_SI_USER, 0ull);
     }
     if(pid == -1)
     {
         /* T92：kill(-1) 广播。非 FORK 档除自身外没有可达存活任务，自然 -ESRCH。 */
         for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
         {
-            if((t == self) || (t == 1))
+            if((t == self) || (lx_pid_nr(ns, t) == 1) ||
+               (lx_pid_nr(ns, t) == 0))
             {
                 continue;
             }
@@ -12853,10 +13320,25 @@ static int32 lx_kill(void *p_ctx)
         }
         return 0;
     }
-    grp = (pid == 0) ? (long long)lx_proc_eff_pgid(self) : (-(long long)pid);
+    if(pid == 0)
+    {
+        grp = (long long)lx_proc_eff_pgid(self);
+    }
+    else
+    {
+        int32 tgrp = lx_pid_find(ns, (int32)(0u - (uint32)pid));
+
+        if(tgrp == 0)
+        {
+            s_sig_refused++;
+            return -LX_ESRCH;
+        }
+        grp = (long long)tgrp;
+    }
     for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
     {
-        if((lx_pid_is_living(t) != 0) && ((long long)lx_proc_eff_pgid(t) == grp))
+        if((lx_pid_is_living(t) != 0) && (lx_pid_nr(ns, t) != 0) &&
+           ((long long)lx_proc_eff_pgid(t) == grp))
         {
             hit = 1;
             if(sig == 0u)
@@ -12879,8 +13361,21 @@ static int32 lx_kill(void *p_ctx)
 
 static int32 lx_tkill(void *p_ctx)
 {
-    return lx_sig_send((int32)ARKRTOS_SVC_ARG(p_ctx, 0u),
-                       (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u), LX_SI_TKILL, 0ull);
+    int32 tid = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 tgt;
+
+    if(tid > 0)
+    {
+        tgt = lx_pid_find(lx_pidns_cur(), tid);
+        if(tgt == 0)
+        {
+            s_sig_refused++;
+            return -LX_ESRCH;
+        }
+        tid = tgt;
+    }
+    return lx_sig_send(tid, (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u),
+                       LX_SI_TKILL, 0ull);
 }
 
 /* tgkill(tgid, tid, sig)：两个号都必须是自己；只有一个任务，两者相等。 */
@@ -12889,11 +13384,22 @@ static int32 lx_tgkill(void *p_ctx)
     int32 tgid = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     int32 tid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     uint32 sig = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32 tgt;
 
     if(tgid != tid)
     {
         s_sig_refused++;
         return -LX_ESRCH;
+    }
+    if(tid > 0)
+    {
+        tgt = lx_pid_find(lx_pidns_cur(), tid);
+        if(tgt == 0)
+        {
+            s_sig_refused++;
+            return -LX_ESRCH;
+        }
+        tid = tgt;
     }
     return lx_sig_send(tid, sig, LX_SI_TKILL, 0ull);
 }
@@ -13068,12 +13574,19 @@ static int32 lx_rt_sigqueueinfo(void *p_ctx)
     int32  code = 0;
     unsigned long long value = 0ull;
     int32  rc   = lx_sigqueue_check(sig, uinfo, &code, &value);
+    int32  tgt;
 
     if(rc != 0)
     {
         return rc;
     }
-    return lx_sig_send(pid, sig, code, value);
+    tgt = lx_pid_find(lx_pidns_cur(), pid);
+    if(tgt == 0)
+    {
+        s_sig_refused++;
+        return -LX_ESRCH;
+    }
+    return lx_sig_send(tgt, sig, code, value);
 }
 
 static int32 lx_rt_tgsigqueueinfo(void *p_ctx)
@@ -13097,7 +13610,16 @@ static int32 lx_rt_tgsigqueueinfo(void *p_ctx)
     {
         return rc;
     }
-    return lx_sig_send(tid, sig, code, value);
+    {
+        int32 tgt = lx_pid_find(lx_pidns_cur(), tid);
+
+        if(tgt == 0)
+        {
+            s_sig_refused++;
+            return -LX_ESRCH;
+        }
+        return lx_sig_send(tgt, sig, code, value);
+    }
 }
 
 
@@ -23559,9 +24081,12 @@ static int32 lx_prlimit64(void *p_ctx)
 
     /* 只认 0（= 自己）与自己的 pid：跨进程改上限要有权限模型，本内核没有，
      * 就如实 -EPERM，而不是把「别人的」当成「自己的」改了。 */
-    if((pid != 0) && (pid != (int32)arkrtos_current_task_id))
+    if(pid != 0)
     {
-        return -LX_EPERM;
+        if(lx_pid_find(lx_pidns_cur(), pid) != (int32)arkrtos_current_task_id)
+        {
+            return -LX_EPERM;
+        }
     }
     if(unew != 0u)
     {
@@ -23623,7 +24148,7 @@ static int32 lx_getgroups(void *p_ctx)
  * 档时就是 0（Linux 的 1 号进程也是 0，语义一致）。 */
 static int32 lx_getppid(void)
 {
-    return (int32)lx_proc_curp()->ppid;
+    return lx_pid_nr(lx_pidns_cur(), (int32)lx_proc_curp()->ppid);
 }
 
 /* sysinfo(179)：只走 64 位 asm-generic 的目标布局（112 字节）。ARM EABI 那
@@ -24452,15 +24977,35 @@ static int32 lx_unshare(void *p_ctx)
             return -LX_EINVAL;
         }
     }
-    /* 命名空间：本内核没有任何命名空间对象，ns_capable 一律失败 → EPERM。
+    /* 命名空间：NEWPID 已实现（T147，只影响之后 fork/clone 的子进程，与
+     * Linux 同）；其余命名空间对象本内核没有，ns_capable 一律失败 → EPERM。
      * NEWUSER 走 unshare_userns，本层同样没有 user ns → EPERM。 */
-    if((f & (uint32)(LX_T17_NS_ALL & ~LX_T17_CLONE_NEWUSER)) != 0u)
+    if((f & (uint32)(LX_T17_NS_ALL &
+                    ~(LX_T17_CLONE_NEWUSER | LX_T17_CLONE_NEWPID))) != 0u)
     {
         return -LX_EPERM;
     }
     if((f & LX_T17_CLONE_NEWUSER) != 0u)
     {
         return -LX_EPERM;
+    }
+    if((f & (uint32)LX_T17_CLONE_NEWPID) != 0u)
+    {
+        int32 nn;
+
+        /* 与 Linux 实测一致：上次 unshare(NEWPID) 之后还没 fork 过，再 unshare
+         * 一次 → -EINVAL（子 ns 已经被「下一次子进程」占着）。 */
+        if(lx_proc_curp()->pidns != lx_proc_curp()->pidns_children)
+        {
+            return -LX_EINVAL;
+        }
+        nn = lx_pidns_new(lx_pidns_children_cur());
+        if(nn < 0)
+        {
+            return -LX_EAGAIN;
+        }
+        lx_proc_curp()->pidns_children = (uint8)nn;
+        lx_pidns_reap();
     }
     /* 剩下的共享位（FILES/FS/SYSVSEM，单任务下的 VM/THREAD/SIGHAND）：本内核
      * 进程状态槽只有一份，按「真·空操作」成功。 */
@@ -24496,6 +25041,45 @@ static int32 lx_setns(void *p_ctx)
            ((flags & ~(unsigned long)(uint32)LX_T17_NS_ALL) != 0ul))
         {
             return -LX_EINVAL;
+        }
+        if(flags == (unsigned long)(uint32)LX_T17_CLONE_NEWPID)
+        {
+            int32  oi   = 0;
+            uint8  gone = 0u;
+            int32  rc;
+            uint32 cur_ns;
+            uint32 target_ns;
+            lx_pidns_t *tp;
+
+            rc = lx_pidfd_lookup(fd, &oi, &gone);
+            if(rc != 0)
+            {
+                return rc;
+            }
+            if(gone != 0u)
+            {
+                return -LX_ESRCH;
+            }
+            /* 与 Linux 同：setns(NEWPID) 只改「之后子进程落在哪个 ns」；
+             * 调用者自己仍留在原 ns。目标 ns 必须是当前 ns 的后代（root
+             * 可进任意 ns）。 */
+            cur_ns    = lx_pidns_cur();
+            target_ns = lx_pidns_of_task(s_pidfd[oi].pid);
+            if(lx_pidns_descendant(target_ns, cur_ns) == 0)
+            {
+                return -LX_EINVAL;
+            }
+            if(target_ns != 0u)
+            {
+                tp = lx_pidns_at(target_ns);
+                if((tp == 0) || (tp->used == 0u) || (tp->dead != 0u))
+                {
+                    return -LX_EINVAL;
+                }
+            }
+            lx_proc_curp()->pidns_children = (uint8)target_ns;
+            lx_pidns_reap();
+            return 0;
         }
         return -LX_EPERM;
     }
@@ -25080,13 +25664,24 @@ static void lx_proc_store_sid(int32 pid, int32 v)
 
 static int32 lx_setpgid(void *p_ctx)
 {
-    int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    int32 pgid = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
-    int32 self = (int32)arkrtos_current_task_id;
+    int32  pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  pgid = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  self = (int32)arkrtos_current_task_id;
+    uint32 ns   = lx_pidns_cur();
 
     if(pid == 0)
     {
         pid = self;
+    }
+    else
+    {
+        int32 tp = lx_pid_find(ns, pid);
+
+        if(tp == 0)
+        {
+            return -LX_ESRCH;
+        }
+        pid = tp;
     }
     if(lx_pid_is_living(pid) == 0)
     {
@@ -25099,6 +25694,16 @@ static int32 lx_setpgid(void *p_ctx)
     if(pgid == 0)
     {
         pgid = pid;
+    }
+    else
+    {
+        int32 tpg = lx_pid_find(ns, pgid);
+
+        if(tpg == 0)
+        {
+            return -LX_EPERM;
+        }
+        pgid = tpg;
     }
     if(pid != self)
     {
@@ -25141,34 +25746,56 @@ static int32 lx_setpgid(void *p_ctx)
 
 static int32 lx_getpgid(void *p_ctx)
 {
-    int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    int32 self = (int32)arkrtos_current_task_id;
+    int32  pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  self = (int32)arkrtos_current_task_id;
+    uint32 ns   = lx_pidns_cur();
 
     if(pid == 0)
     {
         pid = self;
     }
+    else
+    {
+        int32 tp = lx_pid_find(ns, pid);
+
+        if(tp == 0)
+        {
+            return -LX_ESRCH;
+        }
+        pid = tp;
+    }
     if(lx_pid_is_living(pid) == 0)
     {
         return -LX_ESRCH;
     }
-    return lx_proc_eff_pgid(pid);
+    return lx_pid_nr(ns, lx_proc_eff_pgid(pid));
 }
 
 static int32 lx_getsid(void *p_ctx)
 {
-    int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    int32 self = (int32)arkrtos_current_task_id;
+    int32  pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  self = (int32)arkrtos_current_task_id;
+    uint32 ns   = lx_pidns_cur();
 
     if(pid == 0)
     {
         pid = self;
     }
+    else
+    {
+        int32 tp = lx_pid_find(ns, pid);
+
+        if(tp == 0)
+        {
+            return -LX_ESRCH;
+        }
+        pid = tp;
+    }
     if(lx_pid_is_living(pid) == 0)
     {
         return -LX_ESRCH;
     }
-    return lx_proc_eff_sid(pid);
+    return lx_pid_nr(ns, lx_proc_eff_sid(pid));
 }
 
 static int32 lx_setsid(void *p_ctx)
@@ -25180,7 +25807,7 @@ static int32 lx_setsid(void *p_ctx)
     if(lx_proc_eff_pgid(self) == self) { return -LX_EPERM; }
     lx_proc_store_pgid(self, 0);    /* 新会话：自己当组长（0 = 自己） */
     lx_proc_store_sid(self, 0);
-    return self;
+    return lx_pid_nr(lx_pidns_cur(), self);
 }
 /* getresuid(148) / getresgid(150)：本内核只有 0 号身份，三个出参都写 0。
  * Linux 允许任一指针为 NULL（只问其中几个），非 NULL 的写 0；坏指针 -EFAULT。 */
@@ -25236,9 +25863,12 @@ static int32 lx_getpriority(void *p_ctx)
     {
         return -LX_EINVAL;          /* 没有进程组/用户对象 */
     }
-    if((who != 0) && (who != self))
+    if(who != 0)
     {
-        return -LX_ESRCH;
+        if(lx_pid_find(lx_pidns_cur(), who) != self)
+        {
+            return -LX_ESRCH;
+        }
     }
     /* setpriority 已把值钳在 -20..19，这里直接回，不再重复钳（重复钳是
      * 走不到的死分支）。 */
@@ -25259,9 +25889,12 @@ static int32 lx_setpriority(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if((who != 0) && (who != self))
+    if(who != 0)
     {
-        return -LX_ESRCH;
+        if(lx_pid_find(lx_pidns_cur(), who) != self)
+        {
+            return -LX_ESRCH;
+        }
     }
     if(nice < -20) { nice = -20; }
     if(nice > 19)  { nice = 19;  }
@@ -25673,9 +26306,12 @@ static int32 lx_ioprio_set(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if((who != 0) && (who != self))
+    if(who != 0)
     {
-        return -LX_ESRCH;
+        if(lx_pid_find(lx_pidns_cur(), who) != self)
+        {
+            return -LX_ESRCH;
+        }
     }
     lx_proc_curp()->ioprio = (uint16)(val & 0xFFFFu);
     return 0;
@@ -25691,9 +26327,12 @@ static int32 lx_ioprio_get(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if((who != 0) && (who != self))
+    if(who != 0)
     {
-        return -LX_ESRCH;
+        if(lx_pid_find(lx_pidns_cur(), who) != self)
+        {
+            return -LX_ESRCH;
+        }
     }
     return (int32)lx_proc_curp()->ioprio;
 }
@@ -29239,6 +29878,7 @@ static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stac
     int32  slot;
     int32  child = 0;
     int32  rc;
+    uint32 th_ns = 0u;
 
     if((flags & ~(uint32)LX_CLONE_THREAD_OK) != 0u)
     {
@@ -29299,6 +29939,8 @@ static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stac
     {
         return -LX_EINVAL;
     }
+    th_ns = lx_pidns_cur();
+    lx_pidns_join(th_ns, child);
 
     if((flags & (uint32)LX_CLONE_CHILD_CLEARTID) != 0u)
     {
@@ -29306,7 +29948,7 @@ static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stac
     }
 
     {
-        int32 tid = child;
+        int32 tid = lx_pid_nr(th_ns, child);
 
         if(((flags & (uint32)LX_CLONE_PARENT_SETTID) != 0u) && (ptid != 0ul))
         {
@@ -29318,7 +29960,7 @@ static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stac
         }
     }
 
-    return child;
+    return lx_pid_nr(th_ns, child);
 }
 
 #if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
@@ -29592,6 +30234,8 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     int32  slot;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     int32  pslot = -1;
+    int32  ns_new = -1;
+    uint32 child_ns = 0u;
 #endif
     int32  rc;
 
@@ -29610,7 +30254,8 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     }
 #endif
     if(((flags & ~((uint32)0xFFu | (uint32)LX_CLONE_FORK_OK |
-                   (uint32)LX_CLONE_VM | (uint32)LX_CLONE_VFORK)) != 0u) ||
+                   (uint32)LX_CLONE_VM | (uint32)LX_CLONE_VFORK |
+                   (uint32)LX_CLONE_NEWPID)) != 0u) ||
        (((flags & 0xFFu) != 0u) &&
         ((flags & 0xFFu) != (uint32)LX_SIGCHLD_FLAG)) ||
        (((flags & (uint32)LX_CLONE_VM) != 0u) !=
@@ -29671,6 +30316,38 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     {
         return -LX_EAGAIN;
     }
+    /* T147：子进程落在哪个 PID ns。CLONE_NEWPID 建一个全新的子 ns（初号 1
+     * 给这个孩子，它就是那个 ns 的 init）；否则落在父槽的 pidns_children
+     * （unshare/setns(NEWPID) 设的，root 档缺省 0 = root ns）。失败要在真正
+     * fork 之前收掉 ns 槽。 */
+    if((flags & (uint32)LX_CLONE_NEWPID) != 0u)
+    {
+        if(lx_proc_curp()->pidns != lx_proc_curp()->pidns_children)
+        {
+            lx_proc_free((uint32)pslot);
+            return -LX_EINVAL;
+        }
+        ns_new = lx_pidns_new(lx_pidns_children_cur());
+        if(ns_new < 0)
+        {
+            lx_proc_free((uint32)pslot);
+            return -LX_EAGAIN;
+        }
+        child_ns = (uint32)ns_new;
+    }
+    else
+    {
+        lx_pidns_t *cns;
+
+        child_ns = lx_pidns_children_cur();
+        cns = (child_ns != 0u) ? lx_pidns_at(child_ns) : 0;
+        if((child_ns != 0u) &&
+           ((cns == 0) || (cns->used == 0u) || (cns->dead != 0u)))
+        {
+            lx_proc_free((uint32)pslot);
+            return -LX_EAGAIN;
+        }
+    }
 #endif
 
     if(child_stack != 0ul)
@@ -29685,6 +30362,10 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     {
 #if (ARKRTOS_USE_LINUX_FORK == 1)
         lx_proc_free((uint32)pslot);
+        if(ns_new > 0)
+        {
+            lx_pidns_drop((uint32)ns_new);
+        }
 #endif
 #if (ARKRTOS_USE_APP_QUOTA == 1)
         if(rc == ARKRTOS_ELF_ERR_QUOTA)
@@ -29700,12 +30381,21 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
         /* 装载器不会给出这种值；真给了就如实报错，不登记一条假记账。 */
 #if (ARKRTOS_USE_LINUX_FORK == 1)
         lx_proc_free((uint32)pslot);
+        if(ns_new > 0)
+        {
+            lx_pidns_drop((uint32)ns_new);
+        }
 #endif
         return -LX_EINVAL;
     }
 
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     lx_proc_fork_child((uint32)pslot, child, (int32)arkrtos_current_task_id);
+    lx_pidns_clear_task(child);
+    lx_pidns_join(child_ns, child);
+    s_proc[(uint32)pslot].pidns          = (uint8)child_ns;
+    s_proc[(uint32)pslot].pidns_children = (uint8)child_ns;
+    lx_pidns_reap();
 #endif
 
     s_child[slot].used       = 1u;
@@ -29720,7 +30410,7 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
      * 由 arkrtos_linux_abi_on_task_exit 清零。 */
     if(((flags & (uint32)LX_CLONE_PARENT_SETTID) != 0u) && (ptid != 0ul))
     {
-        int32 tid = child;
+        int32 tid = lx_pid_nr(lx_pidns_cur(), child);
         (void)arkrtos_copy_to_user((void *)ptid, &tid, 4u);
     }
     if(((flags & (uint32)LX_CLONE_CHILD_CLEARTID) != 0u) && (ctid != 0ul))
@@ -29729,11 +30419,11 @@ static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
     }
     if(((flags & (uint32)LX_CLONE_CHILD_SETTID) != 0u) && (ctid != 0ul))
     {
-        (void)lx_fork_child_settid(space, ctid, child);
+        (void)lx_fork_child_settid(space, ctid, lx_pid_nr(child_ns, child));
     }
 #endif
 
-    return child;
+    return lx_pid_nr(lx_pidns_cur(), child);
 }
 
 /* clone(220) 的外壳：把 a0..a4 原样交给 lx_clone_core。clone3 走同一条内核
@@ -31231,6 +31921,8 @@ static int32 lx_wait4(void *p_ctx)
     int32  me      = (int32)arkrtos_current_task_id;
     uint8  match_pgid = 0u;
     uint32 want_pgid  = 0u;
+    uint32 ns         = lx_pidns_cur();
+    int32  match_none = 0;
 
     if((options & ~((uint32)LX_WNOHANG | (uint32)LX_WUNTRACED |
                     (uint32)LX_WCONTINUED |
@@ -31253,8 +31945,30 @@ static int32 lx_wait4(void *p_ctx)
     }
     else if(pid < -1)
     {
+        int32 tgrp = lx_pid_find(ns, (int32)(0u - (uint32)pid));
+
         match_pgid = 1u;
-        want_pgid  = (uint32)(0u - (uint32)pid);
+        if(tgrp == 0)
+        {
+            match_none = 1;
+        }
+        else
+        {
+            want_pgid = (uint32)tgrp;
+        }
+    }
+    else if(pid > 0)
+    {
+        int32 tpid = lx_pid_find(ns, pid);
+
+        if(tpid == 0)
+        {
+            match_none = 1;
+        }
+        else
+        {
+            pid = tpid;
+        }
     }
 
     #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -31268,6 +31982,10 @@ static int32 lx_wait4(void *p_ctx)
         ARKRTOS_EXIT_CRITICAL(crit0);
     }
     #endif
+    if(match_none != 0)
+    {
+        return -LX_ECHILD;
+    }
 
     /* 阻塞是循环重扫，不是「睡下就信唤醒」：子进程可能在父进程睡下之前
      * 就已经 exit（退出钩子的唤醒投给了一个还没睡的父进程），也可能死在
@@ -31307,7 +32025,7 @@ static int32 lx_wait4(void *p_ctx)
                     pt99->reported = 1u;
                 }
                 ARKRTOS_EXIT_CRITICAL(crit);
-                return st99;
+                return lx_pid_nr(ns, st99);
             }
         }
         /* T100：非父 tracer 的 tracee 退出事件（tracee 不在 s_child[] 里）。
@@ -31349,7 +32067,7 @@ static int32 lx_wait4(void *p_ctx)
                 crit = ARKRTOS_ENTER_CRITICAL();
                 lx_pt_exit_clear((uint32)ex100 - 1u);
                 ARKRTOS_EXIT_CRITICAL(crit);
-                return ex100;
+                return lx_pid_nr(ns, ex100);
             }
         }
         for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
@@ -31420,7 +32138,7 @@ static int32 lx_wait4(void *p_ctx)
                         }
                     }
                     ARKRTOS_EXIT_CRITICAL(crit);
-                    return st;
+                    return lx_pid_nr(ns, st);
                 }
             }
             #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -31459,7 +32177,7 @@ static int32 lx_wait4(void *p_ctx)
                     s_job[st - 1].reported = 1u;
                 }
                 ARKRTOS_EXIT_CRITICAL(crit);
-                return st;
+                return lx_pid_nr(ns, st);
             }
             #endif
 
@@ -31477,8 +32195,12 @@ static int32 lx_wait4(void *p_ctx)
             #if (ARKRTOS_USE_EXIT_CODE == 1)
             if(p_task->exit_code_set == 0u)
             {
+                int32 ep = s_child[i].pid;
+
                 s_child[i].used = 0u;
                 ARKRTOS_EXIT_CRITICAL(crit);
+                lx_pidns_clear_task(ep);
+                lx_pidns_reap();
                 return -LX_EIO;
             }
             #endif
@@ -31515,7 +32237,13 @@ static int32 lx_wait4(void *p_ctx)
             crit = ARKRTOS_ENTER_CRITICAL();
             s_child[i].used = 0u;
             ARKRTOS_EXIT_CRITICAL(crit);
-            return st;
+            {
+                int32 rpid = lx_pid_nr(ns, st);
+
+                lx_pidns_clear_task(st);
+                lx_pidns_reap();
+                return rpid;
+            }
         }
 
         if(alive == 0)
@@ -31600,6 +32328,8 @@ static int32 lx_waitid(void *p_ctx)
     uint32 want_pid = 0u;
     uint32 want_pgid = 0u;
     uint8  match_pgid = 0u;
+    uint32 ns       = lx_pidns_cur();
+    int32  match_none = 0;
 
     if((options & ~(uint32)(LX_WNOHANG | LX_WEXITED | LX_WSTOPPED |
                             LX_WCONTINUED | LX_WNOWAIT)) != 0u)
@@ -31623,7 +32353,18 @@ static int32 lx_waitid(void *p_ctx)
         {
             return -LX_EINVAL;
         }
-        want_pid = (uint32)id;
+        {
+            int32 tpid = lx_pid_find(ns, id);
+
+            if(tpid == 0)
+            {
+                match_none = 1;
+            }
+            else
+            {
+                want_pid = (uint32)tpid;
+            }
+        }
     }
     else if(idtype == (int32)LX_P_PGID)
     {
@@ -31632,7 +32373,23 @@ static int32 lx_waitid(void *p_ctx)
         {
             return -LX_EINVAL;
         }
-        want_pgid = (id == 0) ? (uint32)lx_proc_eff_pgid(me) : (uint32)id;
+        if(id == 0)
+        {
+            want_pgid = (uint32)lx_proc_eff_pgid(me);
+        }
+        else
+        {
+            int32 tgrp = lx_pid_find(ns, id);
+
+            if(tgrp == 0)
+            {
+                match_none = 1;
+            }
+            else
+            {
+                want_pgid = (uint32)tgrp;
+            }
+        }
         match_pgid = 1u;
     }
     else if(idtype == (int32)LX_P_PIDFD)
@@ -31662,6 +32419,10 @@ static int32 lx_waitid(void *p_ctx)
     if(me <= 0)
     {
         return -LX_ECHILD;          /* 内核上下文不可能有儿子 */
+    }
+    if(match_none != 0)
+    {
+        return -LX_ECHILD;
     }
 
     {
@@ -31778,11 +32539,20 @@ static int32 lx_waitid(void *p_ctx)
             #if (ARKRTOS_USE_EXIT_CODE == 1)
             if(p_task->exit_code_set == 0u)
             {
+                int32 ep = s_child[i].pid;
+                int32 ew = 0;
+
                 if((options & (uint32)LX_WNOWAIT) == 0u)
                 {
                     s_child[i].used = 0u;
+                    ew = 1;
                 }
                 ARKRTOS_EXIT_CRITICAL(crit);
+                if(ew != 0)
+                {
+                    lx_pidns_clear_task(ep);
+                    lx_pidns_reap();
+                }
                 return -LX_EIO;         /* 退出码没上报：不编 0 */
             }
             #endif
@@ -31875,7 +32645,7 @@ static int32 lx_waitid(void *p_ctx)
                 lx_sig_wr32(info, LX_SI_OFF_SIGNO, (uint32)LX_SIGCHLD_FLAG);
                 lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
                 lx_sig_wr32(info, LX_SI_OFF_CODE, found_code);
-                lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)found_pid);
+                lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)lx_pid_nr(ns, found_pid));
                 lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
                 lx_sig_wr32(info, LX_SI_OFF_STATUS, found_status);
                 /* 拷在临界区外做（copy_to_user 可能触发缺页）。写不进去就
@@ -31937,6 +32707,8 @@ static int32 lx_waitid(void *p_ctx)
                     crit = ARKRTOS_ENTER_CRITICAL();
                     s_child[(uint32)found_slot].used = 0u;
                     ARKRTOS_EXIT_CRITICAL(crit);
+                    lx_pidns_clear_task(found_pid);
+                    lx_pidns_reap();
                 }
             }
             return 0;                   /* waitid 成功回 0，不是 pid */
@@ -32087,11 +32859,20 @@ static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
 #if (ARKRTOS_USE_EXIT_CODE == 1)
         if(p_task->exit_code_set == 0u)
         {
+            int32 ep = s_child[i].pid;
+            int32 ew = 0;
+
             if((options & (uint32)LX_WNOWAIT) == 0u)
             {
                 s_child[i].used = 0u;
+                ew = 1;
             }
             ARKRTOS_EXIT_CRITICAL(crit);
+            if(ew != 0)
+            {
+                lx_pidns_clear_task(ep);
+                lx_pidns_reap();
+            }
             return -LX_EIO;
         }
 #endif
@@ -33923,9 +34704,12 @@ static int32 lx_robust_get(void *p_ctx)
     {
         return -LX_EFAULT;
     }
-    if((pid != 0) && (pid != me))
+    if(pid != 0)
     {
-        return -LX_ESRCH;
+        if(lx_pid_find(lx_pidns_cur(), pid) != me)
+        {
+            return -LX_ESRCH;
+        }
     }
     if((pp == 0ul) || (pl == 0ul))
     {
@@ -43201,7 +43985,15 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             {
                 return -LX_EINVAL;
             }
-            want_pid = (uint32)id;
+            {
+                int32 tp = lx_pid_find(lx_pidns_cur(), id);
+
+                if(tp == 0)
+                {
+                    return -LX_ECHILD;
+                }
+                want_pid = (uint32)tp;
+            }
         }
         else if(idtype == (int32)LX_URING_P_PGID)
         {
@@ -43210,8 +44002,20 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             {
                 return -LX_EINVAL;
             }
-            want_pgid = (id == 0) ? (uint32)lx_proc_eff_pgid((int32)arkrtos_current_task_id)
-                                  : (uint32)id;
+            if(id == 0)
+            {
+                want_pgid = (uint32)lx_proc_eff_pgid((int32)arkrtos_current_task_id);
+            }
+            else
+            {
+                int32 tgrp = lx_pid_find(lx_pidns_cur(), id);
+
+                if(tgrp == 0)
+                {
+                    return -LX_ECHILD;
+                }
+                want_pgid = (uint32)tgrp;
+            }
         }
         else if(idtype == (int32)LX_URING_P_PIDFD)
         {
@@ -43255,14 +44059,18 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             {
                 if(infop != 0ul)
                 {
-                    if(lx_uring_wid_info(infop, pid, code, status) < 0)
+                    if(lx_uring_wid_info(infop, lx_pid_nr(lx_pidns_cur(), pid),
+                                         code, status) < 0)
                     {
                         return -LX_EFAULT;  /* 写不进不回收槽 */
                     }
                 }
                 if((options & (uint32)LX_URING_WAITID_WNOWAIT) == 0u)
                 {
-                    uint32 crit = ARKRTOS_ENTER_CRITICAL();
+                    uint32 crit;
+                    int32  reaped = 0;
+
+                    crit = ARKRTOS_ENTER_CRITICAL();
 
                     if(job_kind == 1)
                     {
@@ -43301,8 +44109,14 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                     else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
                     {
                         s_child[(uint32)slot].used = 0u;
+                        reaped = 1;
                     }
                     ARKRTOS_EXIT_CRITICAL(crit);
+                    if(reaped != 0)
+                    {
+                        lx_pidns_clear_task(pid);
+                        lx_pidns_reap();
+                    }
                 }
                 return 0;
             }
@@ -43827,7 +44641,9 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
         {
             if(w->infop != 0ul)
             {
-                if(lx_uring_wid_info(w->infop, pid, code, status) < 0)
+                if(lx_uring_wid_info(w->infop,
+                                     lx_pid_nr(lx_pidns_of_task(w->submitter), pid),
+                                     code, status) < 0)
                 {
                     cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail,
                                                 w->user_data, -LX_EFAULT, 0u);
@@ -43837,7 +44653,10 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
             }
             if((w->options & (uint32)LX_URING_WAITID_WNOWAIT) == 0u)
             {
-                uint32 crit = ARKRTOS_ENTER_CRITICAL();
+                uint32 crit;
+                int32  reaped = 0;
+
+                crit = ARKRTOS_ENTER_CRITICAL();
 
                 if(job_kind == 1)
                 {
@@ -43876,8 +44695,14 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
                 else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
                 {
                     s_child[(uint32)slot].used = 0u;
+                    reaped = 1;
                 }
                 ARKRTOS_EXIT_CRITICAL(crit);
+                if(reaped != 0)
+                {
+                    lx_pidns_clear_task(pid);
+                    lx_pidns_reap();
+                }
             }
             cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
                                         0, 0u);
@@ -45316,7 +46141,8 @@ static int32 lx_pidfd_open(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if(pid > (int32)ARKRTOS_TASK_MAX_NUM)
+    pid = lx_pid_find(lx_pidns_cur(), pid);
+    if(pid == 0)
     {
         return -LX_ESRCH;
     }
@@ -45615,6 +46441,16 @@ static int32 lx_process_vm(void *p_ctx, uint8 write_dir)
     if((lcnt == 0) || (rcnt == 0))
     {
         return 0;
+    }
+    if(pid > 0)
+    {
+        int32 tpid = lx_pid_find(lx_pidns_cur(), pid);
+
+        if(tpid == 0)
+        {
+            return -LX_ESRCH;
+        }
+        pid = tpid;
     }
     if(pid != (int32)arkrtos_current_task_id)
     {
@@ -47040,8 +47876,24 @@ static int32 lx_copy_file_range(void *p_ctx)
  * 目标必须是「本内核认识的、还活着的」任务；否则 -ESRCH（与 kill 一致）。 */
 static int32 lx_sched_target(int32 pid, int32 *p_out)
 {
-    int32 id = (pid == 0) ? (int32)arkrtos_current_task_id : pid;
+    int32 id;
 
+    if(pid == 0)
+    {
+        id = (int32)arkrtos_current_task_id;
+    }
+    else if(pid < 0)
+    {
+        return -LX_EINVAL;
+    }
+    else
+    {
+        id = lx_pid_find(lx_pidns_cur(), pid);
+        if(id == 0)
+        {
+            return -LX_ESRCH;
+        }
+    }
     if(id <= 0)
     {
         return -LX_EINVAL;
@@ -49793,18 +50645,30 @@ static int32 lx_userfaultfd(void *p_ctx)
 /* 本层单程序一条执行流，只按 pid 自查（0=自己）。不依赖 sched 档。 */
 static int32 lx_pid_alive(int32 pid)
 {
-    int32 id = (pid == 0) ? (int32)arkrtos_current_task_id : pid;
+    int32 id;
 
+    if(pid == 0)
+    {
+        id = (int32)arkrtos_current_task_id;
+    }
+    else if(pid < 0)
+    {
+        return -LX_EINVAL;
+    }
+    else
+    {
+        id = lx_pid_find(lx_pidns_cur(), pid);
+        if(id == 0)
+        {
+            return -LX_ESRCH;
+        }
+    }
     if(id <= 0)
     {
         return -LX_EINVAL;
     }
     /* 本层只有一条执行流，无法观测别的 pid 的真实存活；这里只做 pid 号域
      * 自查（不 deref 任务表，宿主各档都能链接）。 */
-    if(id > (int32)ARKRTOS_TASK_MAX_NUM)
-    {
-        return -LX_ESRCH;
-    }
     return 0;
 }
 
@@ -54786,8 +55650,8 @@ static int32 lx_kcmp(void *p_ctx)
     unsigned long idx1 = ARKRTOS_SVC_ARG(p_ctx, 3u);
     unsigned long idx2 = ARKRTOS_SVC_ARG(p_ctx, 4u);
     int32  me = (int32)arkrtos_current_task_id;
-    int32  p1 = (pid1 == 0) ? me : pid1;
-    int32  p2 = (pid2 == 0) ? me : pid2;
+    int32  p1 = (pid1 == 0) ? me : lx_pid_find(lx_pidns_cur(), pid1);
+    int32  p2 = (pid2 == 0) ? me : lx_pid_find(lx_pidns_cur(), pid2);
 
     if((p1 <= 0) || (p2 <= 0) ||
        (p1 > (int32)ARKRTOS_TASK_MAX_NUM) || (p2 > (int32)ARKRTOS_TASK_MAX_NUM))
@@ -59541,6 +60405,7 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 #else
         rc = (int32)arkrtos_current_task_id;
 #endif
+        rc = lx_pid_nr(lx_pidns_cur(), rc);
         break;
     case LX_SYS_GETTID:
         /* T131：线程档关着也回自己的任务号（= getpid）。glibc 的 abort() /
@@ -59550,6 +60415,7 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
          * 表现是任何 abort() 都变成 BRK 异常而不是信号终止。没有线程的
          * 世界里 gettid == getpid == 当前任务号（Linux 单线程进程也如此）。 */
         rc = (int32)arkrtos_current_task_id;
+        rc = lx_pid_nr(lx_pidns_cur(), rc);
         break;
     case LX_SYS_GETUID:
     case LX_SYS_GETEUID:
@@ -59561,6 +60427,7 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
          * 用户内存里写一个字（glibc 传进来的就是它自己的 tid 变量，替它清零
          * 是副作用）。开关关掉时同样如此。 */
         rc = (int32)arkrtos_current_task_id;
+        rc = lx_pid_nr(lx_pidns_cur(), rc);
         break;
     /* T107：登记链头与 futex 档无关（Linux 同，永远成功）。futex 关档时
      * 退出路径不做 robust 清理，但登记本身仍成立、get 仍回读得到。 */
@@ -60595,11 +61462,13 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
 
         if((tslot >= 0) && (lx_proc_others_live((uint32)tslot, task_id) != 0u))
         {
+            lx_pidns_thread_exit(task_id);
             lx_thread_clear_tid(task_id);
             return;
         }
     }
 #endif
+    lx_pidns_exit(task_id);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     /* 套接字的 net 句柄不受 fd 表的临界区保护，也必须在关中断之前投出去。 */
     {
@@ -60695,6 +61564,7 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
         }
     }
 #endif
+    lx_pidns_exit(task_id);
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
@@ -60798,6 +61668,10 @@ void arkrtos_linux_abi_reset(void)
         }
     }
 #endif
+    for(i = 0u; i < (uint32)LX_PIDNS_MAX; i++)
+    {
+        lx_pidns_reset(i);
+    }
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {
